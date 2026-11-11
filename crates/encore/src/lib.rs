@@ -9,3 +9,4 @@ pub mod hypr;
 pub mod model;
 pub mod restore;
 pub mod store;
+pub mod watch;
