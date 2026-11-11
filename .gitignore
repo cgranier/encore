@@ -1,1 +1,27 @@
-/target
+# Rust
+/target/
+**/*.rs.bk
+*.pdb
+
+# Arch packaging (PKGBUILD build dirs and outputs)
+/pkg/
+/src/
+*.pkg.tar.zst
+*.pkg.tar.zst.sig
+
+# Local layout dumps and screenshots used while testing
+/layouts/
+*.layout.json
+*.png
+*.gif
+
+# Editors and tooling
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+.direnv/
+.envrc
+.env
