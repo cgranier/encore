@@ -152,14 +152,20 @@ impl Manager {
             this.update(cx, |this, cx| {
                 this.restoring = false;
                 match result {
-                    Ok(report) => this.set_status(
-                        format!(
+                    Ok(report) => {
+                        let mut text = format!(
                             "launched {} window(s) from `{name}`, skipped {}",
                             report.launched.len(),
                             report.skipped.len()
-                        ),
-                        true,
-                    ),
+                        );
+                        if !report.moved.is_empty() {
+                            text.push_str(&format!(", moved {}", report.moved.len()));
+                        }
+                        if !report.failed.is_empty() {
+                            text.push_str(&format!(", failed {}", report.failed.len()));
+                        }
+                        this.set_status(text, report.failed.is_empty())
+                    }
                     Err(e) => this.set_status(format!("restore failed: {e:#}"), false),
                 }
                 cx.notify();

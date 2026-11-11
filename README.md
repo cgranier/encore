@@ -24,8 +24,16 @@ omarchy/           integration pieces: post-boot hook, autostart line
 - **Restore** launches each window through Hyprland's `exec` dispatcher with
   inline window rules (`exec [workspace 3 silent; float; size …; move …] cmd`),
   so Hyprland places the window itself when it maps. No racing on events.
-- **Watch** follows the event socket and rewrites the `last` layout after a
-  quiet period. Login restore uses `last`.
+- **Watch** follows the event socket and keeps the `last` layout current.
+  It never writes an empty session, holds back a snapshot that lost windows
+  for two minutes (so a logout cannot shrink `last`), stays quiet while a
+  restore is running, and keeps rotated backups `last-1` to `last-3`. Only
+  one watcher runs at a time. Login restore uses `last`.
+- **Terminals** are reopened in the directory of the shell that was running
+  in them. The foreground program is recorded and relaunched only if it is
+  listed under `relaunch_foreground` in the config.
+- **Browsers**: each Chromium web app window gets its own `--app=` command
+  and the normal browser window is launched without one.
 - Hyprland 0.56 routes the IPC command socket through its Lua API, so
   dispatches are sent as `eval return hl.dispatch(hl.dsp.exec_cmd("…"))`.
   JSON queries (`j/clients`) still work as before.
@@ -34,11 +42,18 @@ Layouts are JSON files in `~/.local/state/encore/layouts/<name>.json`, mode
 0600 because launch commands can carry anything that was on an app's command
 line.
 
+Optional settings live in `~/.config/encore/config.toml`: `ignore_classes`,
+`capture_special_workspaces`, `terminal_classes`, `relaunch_foreground`. A
+list in the file replaces the built-in default list.
+
 ## CLI
 
 ```
 encore save [name]              snapshot the live session (default name: last)
-encore restore [name] [--dry-run] [--stagger ms]
+encore restore [name] [--dry-run] [--missing] [--stagger ms] [--fixup s | --no-fixup]
+                                --missing launches only windows not already open;
+                                after launching, windows that landed on the wrong
+                                workspace are moved for up to --fixup seconds
 encore list
 encore show [name]              JSON; with no name, a fresh live snapshot
 encore delete <name>
@@ -56,9 +71,12 @@ encore watch [--debounce s]     keep `last` current; exits when Hyprland does
 - [ ] Omarchy menu entry and bar widget
 - [ ] PKGBUILD + desktop file
 
-Windows that share a process with an earlier window (a second browser
-window) are recorded but not relaunched; the app's own session restore is
-expected to bring them back.
+A second normal window of the same browser is recorded but not relaunched;
+the browser's own session restore is expected to bring it back.
+
+Not yet exercised on a live session: real launches with the new rules, the
+placement fallback, special and named workspaces, multi-monitor float
+positions, and the watcher across a real logout or reboot.
 
 ## Building
 

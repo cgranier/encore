@@ -12,6 +12,7 @@
 //! watches for a while for new windows that belong to a launched entry but
 //! landed elsewhere, and moves them (see [`correspond`]).
 
+use crate::browser::BrowserWindow;
 use crate::hypr::{self, Client};
 use crate::model::{Layout, MonitorInfo, WindowEntry};
 use anyhow::Result;
@@ -266,6 +267,18 @@ pub fn correspond(pending: &[Pending], before: &[Client], now: &[Client]) -> Vec
     out
 }
 
+/// Web app windows launch after everything else (the sort is stable, so the
+/// layout order is otherwise kept). A browser started by a web app launch
+/// does not restore its previous session, and the normal window launched
+/// afterwards is handed to that process and opens empty; starting the normal
+/// window first avoids that.
+fn launches_late(w: &WindowEntry) -> bool {
+    matches!(
+        w.launch.browser,
+        Some(BrowserWindow::WebApp { .. } | BrowserWindow::InstalledApp { .. })
+    )
+}
+
 pub fn restore(layout: &Layout, opts: &Options) -> Result<Report> {
     // Keep `encore watch` from autosaving while windows are still mapping.
     let _guard = if opts.dry_run { None } else { Some(crate::guard::RestoreGuard::acquire()?) };
@@ -313,6 +326,8 @@ pub fn restore(layout: &Layout, opts: &Options) -> Result<Report> {
         }
         candidates = keep;
     }
+
+    candidates.sort_by_key(|w| launches_late(w));
 
     let mut launched: Vec<&WindowEntry> = Vec::new();
     for w in candidates {
@@ -454,6 +469,23 @@ mod tests {
 
     fn rules(w: &WindowEntry) -> String {
         rules_for(w, &[mon("DP-1", 0, 0)], None).unwrap()
+    }
+
+    #[test]
+    fn web_apps_launch_after_everything_else() {
+        let mut app = entry("chrome-x.com__-Default", "X", 2, "2");
+        app.launch.browser = Some(BrowserWindow::WebApp {
+            url: "https://x.com/".into(),
+            url_source: crate::browser::UrlSource::Process,
+            profile: None,
+        });
+        let mut normal = entry("chromium", "tab", 3, "3");
+        normal.launch.browser = Some(BrowserWindow::Normal);
+        let term = entry("kitty", "t", 4, "4");
+        let mut order = [&app, &normal, &term];
+        order.sort_by_key(|w| launches_late(w));
+        let classes: Vec<&str> = order.iter().map(|w| w.class.as_str()).collect();
+        assert_eq!(classes, ["chromium", "kitty", "chrome-x.com__-Default"]);
     }
 
     // ---- rules_for -------------------------------------------------------
