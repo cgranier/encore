@@ -1,0 +1,480 @@
+//! Terminal emulators: which shell belongs to a terminal window, what runs in
+//! its foreground, and how to relaunch the terminal in the shell's directory.
+//!
+//! Everything here is pure; `capture` reads `/proc` and feeds the results in.
+
+use serde::{Deserialize, Serialize};
+
+/// Terminal emulators whose command-line flags Encore knows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TerminalKind {
+    Alacritty,
+    Kitty,
+    Ghostty,
+    Foot,
+    /// A window configured as a terminal whose flags are unknown. Only the
+    /// working directory of the relaunch (`cd`) is adjusted.
+    Other,
+}
+
+impl TerminalKind {
+    /// Identify the emulator from the file name of its argv[0] or exe.
+    pub fn from_program(names: &[&str]) -> Self {
+        for name in names {
+            match basename(name) {
+                "alacritty" => return Self::Alacritty,
+                "kitty" => return Self::Kitty,
+                "ghostty" => return Self::Ghostty,
+                "foot" | "footclient" => return Self::Foot,
+                _ => {}
+            }
+        }
+        Self::Other
+    }
+
+    /// Long and short options that set the working directory.
+    fn dir_flags(self) -> &'static [&'static str] {
+        match self {
+            Self::Alacritty => &["--working-directory"],
+            Self::Kitty => &["--directory", "--working-directory", "-d"],
+            Self::Ghostty => &["--working-directory"],
+            Self::Foot => &["--working-directory", "-D"],
+            Self::Other => &[],
+        }
+    }
+
+    /// Options that take a separate value, so the value is not mistaken for
+    /// the start of a command (only matters for terminals with positional
+    /// command arguments: kitty and foot).
+    fn value_flags(self) -> &'static [&'static str] {
+        match self {
+            Self::Kitty => &[
+                "-c", "--config", "-o", "--override", "--class", "--app-id", "--name", "-T", "--title",
+                "-d", "--directory", "--working-directory", "--session", "--listen-on", "--start-as",
+                "--instance-group", "--watcher", "--logo", "--logo-position", "--logo-alpha",
+                "--detached-log", "--position", "--os-window-tag",
+            ],
+            Self::Foot => &[
+                "-c", "--config", "-o", "--override", "-f", "--font", "-a", "--app-id", "-T", "--title",
+                "-w", "--window-size-pixels", "-W", "--window-size-chars", "-t", "--term", "-D",
+                "--working-directory", "-d", "--log-level", "--toplevel-tag",
+            ],
+            Self::Alacritty => &[
+                "--working-directory", "--config-file", "--class", "-T", "--title", "-o", "--option",
+                "--socket", "--embed",
+            ],
+            Self::Ghostty | Self::Other => &[],
+        }
+    }
+
+    /// Whether a non-option argument starts the command to run.
+    fn positional_command(self) -> bool {
+        matches!(self, Self::Kitty | Self::Foot)
+    }
+}
+
+pub fn basename(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// A terminal's argv split into its own options and the command it runs
+/// (the command part includes its marker, e.g. `-e`).
+#[derive(Debug, PartialEq, Eq)]
+struct Split<'a> {
+    options: Vec<&'a str>,
+    command: Vec<&'a str>,
+}
+
+/// Split `args` (argv without argv[0]) and drop every working-directory option.
+fn split_args(kind: TerminalKind, args: &[String], strip_dir: bool) -> Split<'_> {
+    let dir_flags = if strip_dir { kind.dir_flags() } else { &[] };
+    let value_flags = kind.value_flags();
+    let mut options = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let is_marker = match kind {
+            TerminalKind::Alacritty => a == "-e" || a == "--command",
+            TerminalKind::Ghostty => a == "-e",
+            TerminalKind::Kitty => a == "--",
+            TerminalKind::Foot => a == "-e" || a == "--",
+            TerminalKind::Other => false,
+        };
+        if is_marker || (kind.positional_command() && !a.starts_with('-')) {
+            return Split { options, command: args[i..].iter().map(String::as_str).collect() };
+        }
+        // `--flag=value`, `-Xvalue` and `--flag value` / `-X value`.
+        if let Some(flag) = dir_flags.iter().find(|f| {
+            a == **f || (a.starts_with(**f) && (a[f.len()..].starts_with('=') || !f.starts_with("--")))
+        }) {
+            i += if a == *flag { 2 } else { 1 };
+            continue;
+        }
+        options.push(a);
+        if value_flags.contains(&a) {
+            if let Some(v) = args.get(i + 1) {
+                options.push(v.as_str());
+                i += 1;
+            }
+        }
+        i += 1;
+    }
+    Split { options, command: Vec::new() }
+}
+
+/// Whether the terminal was started with a command of its own (`-e btop`).
+pub fn runs_command(kind: TerminalKind, argv: &[String]) -> bool {
+    argv.len() > 1 && !split_args(kind, &argv[1..], false).command.is_empty()
+}
+
+/// The argv that reopens a terminal in `dir`, optionally running `run` inside
+/// it. Any working-directory option in `argv` is replaced by `dir`; with no
+/// `dir` the original option is kept. `run` is ignored when the terminal was
+/// already started with a command, since relaunching that command reproduces
+/// it.
+pub fn relaunch_argv(kind: TerminalKind, argv: &[String], dir: Option<&str>, run: Option<&[String]>) -> Vec<String> {
+    if argv.is_empty() || kind == TerminalKind::Other {
+        return argv.to_vec();
+    }
+    let split = split_args(kind, &argv[1..], dir.is_some());
+    let mut program = argv[0].clone();
+    let mut options: Vec<String> = split.options.iter().map(|s| s.to_string()).collect();
+    // A foot server hosts every window of its clients; reopen one window
+    // through footclient instead of starting a second server.
+    if kind == TerminalKind::Foot && options.iter().any(|o| o == "--server" || o == "-s" || o.starts_with("--server=")) {
+        program = match argv[0].rsplit_once('/') {
+            Some((dir, _)) => format!("{dir}/footclient"),
+            None => "footclient".to_string(),
+        };
+        options.clear();
+    }
+    let mut out = vec![program];
+    out.extend(options);
+    if let Some(dir) = dir {
+        let flag = kind.dir_flags()[0];
+        out.push(format!("{flag}={dir}"));
+    }
+    if !split.command.is_empty() {
+        out.extend(split.command.iter().map(|s| s.to_string()));
+    } else if let Some(run) = run.filter(|r| !r.is_empty()) {
+        match kind {
+            TerminalKind::Alacritty | TerminalKind::Ghostty => out.push("-e".into()),
+            // kitty and foot take the command as trailing arguments.
+            _ => {}
+        }
+        out.extend(run.iter().cloned());
+    }
+    out
+}
+
+/// The fields of `/proc/<pid>/stat` that capture needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcStat {
+    pub pid: i32,
+    pub comm: String,
+    pub ppid: i32,
+    pub pgrp: i32,
+    pub session: i32,
+    pub tty_nr: i32,
+    /// Foreground process group of the controlling terminal, -1 if none.
+    pub tpgid: i32,
+}
+
+/// Parse `/proc/<pid>/stat`. `comm` is in parentheses and may itself contain
+/// spaces and parentheses, so split after the last `)`.
+pub fn parse_stat(text: &str) -> Option<ProcStat> {
+    let open = text.find('(')?;
+    let close = text.rfind(')')?;
+    let pid = text[..open].trim().parse().ok()?;
+    let comm = text.get(open + 1..close)?.to_string();
+    let rest: Vec<&str> = text[close + 1..].split_whitespace().collect();
+    // rest[0] is the state; then ppid, pgrp, session, tty_nr, tpgid.
+    let field = |i: usize| rest.get(i).and_then(|s| s.parse().ok());
+    Some(ProcStat {
+        pid,
+        comm,
+        ppid: field(1)?,
+        pgrp: field(2)?,
+        session: field(3)?,
+        tty_nr: field(4)?,
+        tpgid: field(5)?,
+    })
+}
+
+/// A process as read from `/proc`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Proc {
+    pub stat: ProcStat,
+    pub argv: Vec<String>,
+    pub cwd: Option<String>,
+}
+
+impl Proc {
+    /// Names to match against the relaunch allowlist.
+    pub fn names(&self) -> [&str; 2] {
+        [self.argv.first().map(|a| basename(a)).unwrap_or(""), self.stat.comm.as_str()]
+    }
+
+    fn name(&self) -> String {
+        let [argv0, comm] = self.names();
+        if argv0.is_empty() { comm } else { argv0 }.to_string()
+    }
+}
+
+/// The shells (pty session leaders) among a terminal's child processes.
+pub fn shells(children: &[Proc]) -> Vec<&Proc> {
+    children.iter().filter(|p| p.stat.tty_nr != 0 && p.stat.session == p.stat.pid).collect()
+}
+
+fn tilde(path: &str, home: Option<&str>) -> Option<String> {
+    let home = home?.trim_end_matches('/');
+    if home.is_empty() {
+        return None;
+    }
+    if path == home {
+        Some("~".into())
+    } else {
+        path.strip_prefix(home).filter(|r| r.starts_with('/')).map(|r| format!("~{r}"))
+    }
+}
+
+/// Pick the shell that belongs to a window. A terminal process with a single
+/// shell is unambiguous. When one process hosts several windows (kitty
+/// `--single-instance`, ghostty, a foot server), fall back to the window title:
+/// the one shell whose directory or foreground program name appears in it.
+pub fn pick_shell<'a>(shells: &[&'a Proc], title: &str, foregrounds: &[Option<&Proc>], home: Option<&str>) -> Option<&'a Proc> {
+    if shells.len() == 1 {
+        return Some(shells[0]);
+    }
+    let matches: Vec<&Proc> = shells
+        .iter()
+        .zip(foregrounds.iter().chain(std::iter::repeat(&None)))
+        .filter(|(shell, fg)| {
+            let by_dir = shell.cwd.as_deref().is_some_and(|cwd| {
+                title.contains(cwd) || tilde(cwd, home).is_some_and(|t| t != "~" && title.contains(&t))
+            });
+            let by_fg = fg.is_some_and(|fg| {
+                let name = fg.name();
+                name.len() > 1 && title.split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_' && c != '.').any(|w| w == name)
+            });
+            by_dir || by_fg
+        })
+        .map(|(shell, _)| *shell)
+        .collect();
+    match matches.as_slice() {
+        [one] => Some(one),
+        _ => None,
+    }
+}
+
+/// The process in the foreground of `shell`'s terminal, if it is not the
+/// shell itself. `candidates` are processes that may lead the foreground
+/// group (normally just `/proc/<tpgid>`); the group leader is preferred, else
+/// any member of the group on the same terminal.
+pub fn pick_foreground<'a>(shell: &ProcStat, candidates: &'a [Proc]) -> Option<&'a Proc> {
+    if shell.tpgid <= 0 || shell.tpgid == shell.pgrp {
+        return None;
+    }
+    let on_tty = |p: &&Proc| p.stat.tty_nr == shell.tty_nr && p.stat.pgrp == shell.tpgid;
+    candidates
+        .iter()
+        .filter(on_tty)
+        .find(|p| p.stat.pid == shell.tpgid)
+        .or_else(|| candidates.iter().filter(on_tty).min_by_key(|p| p.stat.pid))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v(args: &[&str]) -> Vec<String> {
+        args.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn proc(pid: i32, comm: &str, argv: &[&str], cwd: &str, tty: i32, session: i32, pgrp: i32, tpgid: i32) -> Proc {
+        Proc {
+            stat: ProcStat { pid, comm: comm.into(), ppid: 1, pgrp, session, tty_nr: tty, tpgid },
+            argv: v(argv),
+            cwd: Some(cwd.into()),
+        }
+    }
+
+    #[test]
+    fn kind_from_program() {
+        assert_eq!(TerminalKind::from_program(&["alacritty"]), TerminalKind::Alacritty);
+        assert_eq!(TerminalKind::from_program(&["/usr/bin/kitty"]), TerminalKind::Kitty);
+        assert_eq!(TerminalKind::from_program(&["xdg-terminal-exec", "/usr/bin/ghostty"]), TerminalKind::Ghostty);
+        assert_eq!(TerminalKind::from_program(&["/usr/bin/footclient"]), TerminalKind::Foot);
+        assert_eq!(TerminalKind::from_program(&["/usr/bin/wezterm-gui"]), TerminalKind::Other);
+    }
+
+    #[test]
+    fn alacritty_replaces_stale_directory() {
+        let dir = Some("/home/u/Projects/encore");
+        for stale in [&["alacritty", "--working-directory=/home/u"][..], &["alacritty", "--working-directory", "/home/u"]] {
+            assert_eq!(
+                relaunch_argv(TerminalKind::Alacritty, &v(stale), dir, None),
+                v(&["alacritty", "--working-directory=/home/u/Projects/encore"])
+            );
+        }
+        // Other options survive, the command after -e is untouched.
+        assert_eq!(
+            relaunch_argv(
+                TerminalKind::Alacritty,
+                &v(&["alacritty", "--class=TUI.float", "--working-directory=/a", "-e", "btop", "--working-directory=/x"]),
+                dir,
+                Some(&v(&["nvim"])),
+            ),
+            v(&["alacritty", "--class=TUI.float", "--working-directory=/home/u/Projects/encore", "-e", "btop", "--working-directory=/x"])
+        );
+        // Opt-in foreground relaunch.
+        assert_eq!(
+            relaunch_argv(TerminalKind::Alacritty, &v(&["alacritty", "--title", "T"]), dir, Some(&v(&["nvim", "x.rs"]))),
+            v(&["alacritty", "--title", "T", "--working-directory=/home/u/Projects/encore", "-e", "nvim", "x.rs"])
+        );
+        assert!(runs_command(TerminalKind::Alacritty, &v(&["alacritty", "--command", "htop"])));
+        assert!(!runs_command(TerminalKind::Alacritty, &v(&["alacritty", "--class", "x"])));
+    }
+
+    #[test]
+    fn kitty_spellings() {
+        let dir = Some("/w");
+        for stale in [
+            &["kitty", "-d", "/old"][..],
+            &["kitty", "-d/old"],
+            &["kitty", "--directory", "/old"],
+            &["kitty", "--directory=/old"],
+            &["kitty", "--working-directory=/old"],
+        ] {
+            assert_eq!(relaunch_argv(TerminalKind::Kitty, &v(stale), dir, None), v(&["kitty", "--directory=/w"]));
+        }
+        // A value-taking option is not mistaken for the command.
+        let argv = v(&["kitty", "--class", "work", "-1", "--directory", "/old"]);
+        assert!(!runs_command(TerminalKind::Kitty, &argv));
+        assert_eq!(
+            relaunch_argv(TerminalKind::Kitty, &argv, dir, Some(&v(&["htop"]))),
+            v(&["kitty", "--class", "work", "-1", "--directory=/w", "htop"])
+        );
+        // Positional command: kept, the -d inside it untouched, run ignored.
+        let argv = v(&["kitty", "-d", "/old", "ls", "-d", "/tmp"]);
+        assert!(runs_command(TerminalKind::Kitty, &argv));
+        assert_eq!(
+            relaunch_argv(TerminalKind::Kitty, &argv, dir, Some(&v(&["htop"]))),
+            v(&["kitty", "--directory=/w", "ls", "-d", "/tmp"])
+        );
+    }
+
+    #[test]
+    fn ghostty_spellings() {
+        assert_eq!(
+            relaunch_argv(
+                TerminalKind::Ghostty,
+                &v(&["ghostty", "--working-directory=/old", "--font-size=12"]),
+                Some("/w"),
+                Some(&v(&["nvim"])),
+            ),
+            v(&["ghostty", "--font-size=12", "--working-directory=/w", "-e", "nvim"])
+        );
+        assert_eq!(
+            relaunch_argv(TerminalKind::Ghostty, &v(&["ghostty", "-e", "top"]), Some("/w"), Some(&v(&["nvim"]))),
+            v(&["ghostty", "--working-directory=/w", "-e", "top"])
+        );
+    }
+
+    #[test]
+    fn foot_spellings() {
+        for stale in [
+            &["foot", "-D", "/old"][..],
+            &["foot", "-D/old"],
+            &["foot", "--working-directory", "/old"],
+            &["foot", "--working-directory=/old"],
+        ] {
+            assert_eq!(relaunch_argv(TerminalKind::Foot, &v(stale), Some("/w"), None), v(&["foot", "--working-directory=/w"]));
+        }
+        assert_eq!(
+            relaunch_argv(TerminalKind::Foot, &v(&["foot", "-a", "notes", "-D", "/old"]), Some("/w"), Some(&v(&["nvim"]))),
+            v(&["foot", "-a", "notes", "--working-directory=/w", "nvim"])
+        );
+        assert_eq!(
+            relaunch_argv(TerminalKind::Foot, &v(&["foot", "-T", "x", "btop"]), Some("/w"), Some(&v(&["nvim"]))),
+            v(&["foot", "-T", "x", "--working-directory=/w", "btop"])
+        );
+        // A foot server is reopened as a client window.
+        assert_eq!(
+            relaunch_argv(TerminalKind::Foot, &v(&["/usr/bin/foot", "--server", "--log-level=error"]), Some("/w"), None),
+            v(&["/usr/bin/footclient", "--working-directory=/w"])
+        );
+    }
+
+    #[test]
+    fn no_directory_keeps_argv_options() {
+        assert_eq!(
+            relaunch_argv(TerminalKind::Alacritty, &v(&["alacritty", "--working-directory=/old"]), None, None),
+            v(&["alacritty", "--working-directory=/old"])
+        );
+        assert_eq!(
+            relaunch_argv(TerminalKind::Kitty, &v(&["kitty", "-d", "/old"]), None, Some(&v(&["htop"]))),
+            v(&["kitty", "-d", "/old", "htop"])
+        );
+        assert_eq!(
+            relaunch_argv(TerminalKind::Other, &v(&["wezterm", "start", "--cwd", "/old"]), Some("/w"), None),
+            v(&["wezterm", "start", "--cwd", "/old"])
+        );
+    }
+
+    #[test]
+    fn stat_parsing() {
+        let s = parse_stat("5128 (bash) S 5102 5128 5128 34818 3585293 4194560 1 2 3").unwrap();
+        assert_eq!(
+            s,
+            ProcStat { pid: 5128, comm: "bash".into(), ppid: 5102, pgrp: 5128, session: 5128, tty_nr: 34818, tpgid: 3585293 }
+        );
+        let s = parse_stat("42 (a) (b c) R 1 42 42 0 -1 0").unwrap();
+        assert_eq!(s.comm, "a) (b c");
+        assert_eq!(s.tpgid, -1);
+        assert!(parse_stat("garbage").is_none());
+    }
+
+    #[test]
+    fn shell_and_foreground() {
+        let shell = proc(5128, "bash", &["/usr/bin/bash"], "/home/u/p", 34818, 5128, 5128, 900);
+        let helper = proc(5130, "helper", &["helper"], "/", 0, 5102, 5102, -1);
+        let children = vec![shell.clone(), helper];
+        let found = shells(&children);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].stat.pid, 5128);
+
+        let fg = proc(900, "claude", &["/home/u/.local/bin/claude"], "/home/u/p", 34818, 5128, 900, 900);
+        let other_tty = proc(901, "x", &["x"], "/", 1, 1, 900, 900);
+        let cands = vec![other_tty.clone(), fg.clone()];
+        assert_eq!(pick_foreground(&shell.stat, &cands), Some(&fg));
+        assert_eq!(fg.names(), ["claude", "claude"]);
+        // Group leader gone: another member of the group on the same tty.
+        let member = proc(950, "less", &["less"], "/", 34818, 5128, 900, 900);
+        let cands = vec![other_tty, member.clone()];
+        assert_eq!(pick_foreground(&shell.stat, &cands), Some(&member));
+        // Idle shell.
+        let idle = ProcStat { tpgid: 5128, ..shell.stat.clone() };
+        assert_eq!(pick_foreground(&idle, &[fg]), None);
+    }
+
+    #[test]
+    fn shell_by_title_when_shared() {
+        let a = proc(10, "bash", &["bash"], "/home/u/Projects/encore", 1, 10, 10, 10);
+        let b = proc(11, "bash", &["bash"], "/home/u/notes", 2, 11, 11, 20);
+        let fg_b = proc(20, "nvim", &["nvim", "todo.md"], "/home/u/notes", 2, 11, 20, 20);
+        let all = vec![&a, &b];
+        let fgs = vec![None, Some(&fg_b)];
+        let home = Some("/home/u");
+        assert_eq!(pick_shell(&all, "~/Projects/encore", &fgs, home).map(|p| p.stat.pid), Some(10));
+        assert_eq!(pick_shell(&all, "u@host:/home/u/Projects/encore", &fgs, home).map(|p| p.stat.pid), Some(10));
+        assert_eq!(pick_shell(&all, "todo.md - nvim", &fgs, home).map(|p| p.stat.pid), Some(11));
+        // Ambiguous or unrelated titles give no answer rather than a wrong one.
+        assert_eq!(pick_shell(&all, "Alacritty", &fgs, home), None);
+        assert_eq!(pick_shell(&all, "~", &fgs, home), None);
+        // A single shell needs no title.
+        assert_eq!(pick_shell(&[&a], "whatever", &[], home).map(|p| p.stat.pid), Some(10));
+    }
+}
