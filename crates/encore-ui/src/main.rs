@@ -71,6 +71,8 @@ struct Manager {
     selected: usize,
     status: SharedString,
     status_ok: bool,
+    /// True while a restore runs; further Restore clicks are ignored.
+    restoring: bool,
 }
 
 impl Manager {
@@ -81,6 +83,7 @@ impl Manager {
             selected: 0,
             status: "".into(),
             status_ok: true,
+            restoring: false,
         };
         m.load_layouts();
         m
@@ -127,16 +130,27 @@ impl Manager {
     }
 
     fn restore_selected(&mut self, cx: &mut Context<Self>) {
+        if self.restoring {
+            return;
+        }
         let Some(layout) = self.layouts.get(self.selected).cloned() else { return };
+        self.restoring = true;
         self.set_status(format!("restoring `{}`…", layout.name), true);
         cx.notify();
         cx.spawn(async move |this, cx| {
             let name = layout.name.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { restore::restore(&layout, &restore::Options::default()) })
+                .spawn(async move {
+                    // A panic must not leave the button stuck in the busy state.
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        restore::restore(&layout, &restore::Options::default())
+                    }))
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("restore panicked")))
+                })
                 .await;
             this.update(cx, |this, cx| {
+                this.restoring = false;
                 match result {
                     Ok(report) => this.set_status(
                         format!(
@@ -159,6 +173,7 @@ impl Manager {
         let t = self.theme;
         div()
             .w(px(280.))
+            .flex_shrink_0()
             .flex()
             .flex_col()
             .bg(t.bg_dark)
@@ -195,11 +210,13 @@ impl Manager {
                             }))
                             .child(
                                 div()
+                                    .truncate()
                                     .text_color(if selected { t.fg_bright } else { t.fg })
                                     .child(l.name.clone()),
                             )
                             .child(
                                 div()
+                                    .truncate()
                                     .text_xs()
                                     .text_color(t.fg_dim)
                                     .child(format!("{} windows · {when}", l.windows.len())),
@@ -213,6 +230,7 @@ impl Manager {
         let Some(layout) = self.layouts.get(self.selected) else {
             return div()
                 .flex_1()
+                .min_w_0()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -236,6 +254,9 @@ impl Manager {
         div()
             .id("detail")
             .flex_1()
+            // Without this the pane's automatic minimum width is the min-content
+            // width of its rows, i.e. the full untruncated command lines.
+            .min_w_0()
             .overflow_y_scroll()
             .p_4()
             .flex()
@@ -248,13 +269,14 @@ impl Manager {
                     .gap_1()
                     .child(
                         div()
+                            .truncate()
                             .text_lg()
                             .text_color(t.fg_bright)
                             .font_weight(FontWeight::BOLD)
                             .child(layout.name.clone()),
                     )
-                    .child(div().text_xs().text_color(t.fg_dim).child(format!("Saved {saved}")))
-                    .child(div().text_xs().text_color(t.fg_dim).child(format!("Monitors: {monitors}"))),
+                    .child(div().truncate().text_xs().text_color(t.fg_dim).child(format!("Saved {saved}")))
+                    .child(div().truncate().text_xs().text_color(t.fg_dim).child(format!("Monitors: {monitors}"))),
             )
             .children(by_workspace.into_iter().map(|(ws, windows)| {
                 div()
@@ -278,9 +300,16 @@ impl Manager {
             .bg(t.bg_dark)
             .border_t_1()
             .border_color(t.muted)
-            .child(button("refresh", "Refresh", t, false, cx.listener(|this, _, _, cx| this.reload(cx))))
-            .child(button("save", "Save current", t, false, cx.listener(|this, _, _, cx| this.save_snapshot(cx))))
-            .child(button("restore", "Restore", t, true, cx.listener(|this, _, _, cx| this.restore_selected(cx))))
+            .child(button("refresh", "Refresh", t, false, false, cx.listener(|this, _, _, cx| this.reload(cx))))
+            .child(button("save", "Save current", t, false, false, cx.listener(|this, _, _, cx| this.save_snapshot(cx))))
+            .child(button(
+                "restore",
+                if self.restoring { "Restoring…" } else { "Restore" },
+                t,
+                true,
+                self.restoring,
+                cx.listener(|this, _, _, cx| this.restore_selected(cx)),
+            ))
             .child(div().flex_1())
             .child(
                 div()
@@ -322,18 +351,18 @@ fn window_row(t: Theme, w: &WindowEntry) -> impl IntoElement {
                 .flex()
                 .gap_2()
                 .items_baseline()
-                .child(div().text_color(t.fg_bright).child(w.class.clone()))
+                .child(div().flex_shrink_0().text_color(t.fg_bright).child(w.class.clone()))
                 .child(
                     div()
                         .flex_1()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
+                        .min_w_0()
+                        .truncate()
                         .text_color(t.fg)
                         .child(w.title.clone()),
                 )
                 .children(badges.into_iter().map(|b| {
                     div()
+                        .flex_shrink_0()
                         .text_xs()
                         .px_1()
                         .rounded_sm()
@@ -346,9 +375,7 @@ fn window_row(t: Theme, w: &WindowEntry) -> impl IntoElement {
             div()
                 .text_xs()
                 .text_color(t.fg_dim)
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
+                .truncate()
                 .child(command),
         )
 }
@@ -358,6 +385,7 @@ fn button(
     label: &'static str,
     t: Theme,
     primary: bool,
+    busy: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     div()
@@ -365,11 +393,10 @@ fn button(
         .px_3()
         .py_1()
         .rounded_md()
-        .cursor_pointer()
         .bg(if primary { t.accent } else { t.muted })
         .text_color(if primary { t.bg } else { t.fg_bright })
-        .hover(|s| s.opacity(0.85))
-        .on_click(on_click)
+        .when(busy, |d| d.opacity(0.5).cursor_default())
+        .when(!busy, |d| d.cursor_pointer().hover(|s| s.opacity(0.85)).on_click(on_click))
         .child(label)
 }
 
@@ -394,12 +421,19 @@ fn main() {
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                // Only the X11 backend reads this; see set_window_title below.
                 titlebar: Some(TitlebarOptions { title: Some("Encore".into()), ..Default::default() }),
                 app_id: Some("encore-ui".into()),
                 window_min_size: Some(size(px(640.), px(400.))),
                 ..Default::default()
             },
-            |_, cx| cx.new(|_| Manager::new()),
+            |window, cx| {
+                // gpui 0.2.2's Wayland backend ignores `titlebar.title` when it
+                // creates the xdg_toplevel (only `app_id` is applied), so the
+                // title has to be set on the window explicitly.
+                window.set_window_title("Encore");
+                cx.new(|_| Manager::new())
+            },
         )
         .expect("open window");
         cx.on_window_closed(|cx| {
