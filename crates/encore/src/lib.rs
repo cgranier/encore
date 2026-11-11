@@ -6,8 +6,10 @@
 pub mod browser;
 pub mod capture;
 pub mod config;
+pub mod guard;
 pub mod hypr;
 pub mod model;
 pub mod restore;
 pub mod store;
 pub mod terminal;
+pub mod watch;

@@ -267,6 +267,8 @@ pub fn correspond(pending: &[Pending], before: &[Client], now: &[Client]) -> Vec
 }
 
 pub fn restore(layout: &Layout, opts: &Options) -> Result<Report> {
+    // Keep `encore watch` from autosaving while windows are still mapping.
+    let _guard = if opts.dry_run { None } else { Some(crate::guard::RestoreGuard::acquire()?) };
     let mut report = Report::default();
 
     // Live state, read once up front. `--missing` cannot work without the
@@ -428,7 +430,7 @@ mod tests {
             at: [0, 0],
             size: [100, 100],
             pid: 1,
-            launch: Launch { argv: vec![class.to_lowercase()], cwd: None, command: None },
+            launch: Launch { argv: vec![class.to_lowercase()], ..Default::default() },
             secondary: false,
             disabled: false,
         }
