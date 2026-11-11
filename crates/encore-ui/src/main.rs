@@ -159,6 +159,7 @@ impl Manager {
         let t = self.theme;
         div()
             .w(px(280.))
+            .flex_shrink_0()
             .flex()
             .flex_col()
             .bg(t.bg_dark)
@@ -195,11 +196,13 @@ impl Manager {
                             }))
                             .child(
                                 div()
+                                    .truncate()
                                     .text_color(if selected { t.fg_bright } else { t.fg })
                                     .child(l.name.clone()),
                             )
                             .child(
                                 div()
+                                    .truncate()
                                     .text_xs()
                                     .text_color(t.fg_dim)
                                     .child(format!("{} windows · {when}", l.windows.len())),
@@ -213,6 +216,7 @@ impl Manager {
         let Some(layout) = self.layouts.get(self.selected) else {
             return div()
                 .flex_1()
+                .min_w_0()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -236,6 +240,9 @@ impl Manager {
         div()
             .id("detail")
             .flex_1()
+            // Without this the pane's automatic minimum width is the min-content
+            // width of its rows, i.e. the full untruncated command lines.
+            .min_w_0()
             .overflow_y_scroll()
             .p_4()
             .flex()
@@ -248,13 +255,14 @@ impl Manager {
                     .gap_1()
                     .child(
                         div()
+                            .truncate()
                             .text_lg()
                             .text_color(t.fg_bright)
                             .font_weight(FontWeight::BOLD)
                             .child(layout.name.clone()),
                     )
-                    .child(div().text_xs().text_color(t.fg_dim).child(format!("Saved {saved}")))
-                    .child(div().text_xs().text_color(t.fg_dim).child(format!("Monitors: {monitors}"))),
+                    .child(div().truncate().text_xs().text_color(t.fg_dim).child(format!("Saved {saved}")))
+                    .child(div().truncate().text_xs().text_color(t.fg_dim).child(format!("Monitors: {monitors}"))),
             )
             .children(by_workspace.into_iter().map(|(ws, windows)| {
                 div()
@@ -322,18 +330,18 @@ fn window_row(t: Theme, w: &WindowEntry) -> impl IntoElement {
                 .flex()
                 .gap_2()
                 .items_baseline()
-                .child(div().text_color(t.fg_bright).child(w.class.clone()))
+                .child(div().flex_shrink_0().text_color(t.fg_bright).child(w.class.clone()))
                 .child(
                     div()
                         .flex_1()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
+                        .min_w_0()
+                        .truncate()
                         .text_color(t.fg)
                         .child(w.title.clone()),
                 )
                 .children(badges.into_iter().map(|b| {
                     div()
+                        .flex_shrink_0()
                         .text_xs()
                         .px_1()
                         .rounded_sm()
@@ -346,9 +354,7 @@ fn window_row(t: Theme, w: &WindowEntry) -> impl IntoElement {
             div()
                 .text_xs()
                 .text_color(t.fg_dim)
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
+                .truncate()
                 .child(command),
         )
 }
