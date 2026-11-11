@@ -1,0 +1,217 @@
+//! User configuration from `$XDG_CONFIG_HOME/encore/config.toml`
+//! (default `~/.config/encore/config.toml`).
+//!
+//! Every key is optional; a missing file means all defaults. A list given in
+//! the file replaces the default list rather than extending it, so copy the
+//! defaults you want to keep. Class patterns match the whole window class,
+//! case-sensitively; a trailing `*` makes a pattern match any class starting
+//! with what comes before it.
+//!
+//! ```toml
+//! # Windows never captured.
+//! ignore_classes = ["encore-ui", "org.omarchy.screensaver"]
+//! # Capture windows on special (scratchpad) workspaces.
+//! capture_special_workspaces = true
+//! # Windows treated as terminal emulators.
+//! terminal_classes = ["Alacritty", "kitty", "com.mitchellh.ghostty", "foot"]
+//! # Programs that are relaunched inside their terminal on restore when they
+//! # were in the foreground at capture (matched on the program's file name).
+//! relaunch_foreground = ["nvim", "btop"]
+//! ```
+
+use anyhow::{Context, Result};
+use serde::Deserialize;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Transient windows Omarchy opens for itself, plus Encore's own window.
+/// Only windows that are never worth reopening belong here.
+pub const DEFAULT_IGNORE_CLASSES: &[&str] = &[
+    "encore-ui",
+    // Fullscreen screensaver (omarchy-launch-screensaver).
+    "org.omarchy.screensaver",
+    // The fastfetch "About" popup (omarchy-launch-about).
+    "org.omarchy.about",
+    // Floating terminal for package install/remove and other one-off menu actions.
+    "org.omarchy.terminal",
+    // Webcam overlay (omarchy-webcam-overlay), one class per size preset.
+    "WebcamOverlay-*",
+    // Captive portal sign-in; closes itself once the network is up.
+    "chrome-ping.omacom.io__*",
+    // File pickers, screen-share and permission dialogs.
+    "xdg-desktop-portal-gtk",
+    // Nautilus quick-look preview.
+    "org.gnome.NautilusPreviewer",
+];
+
+/// Terminal emulators. Mirrors the `terminal` tag of Omarchy's window rules
+/// (default/hypr/apps/terminals.lua), which also covers the TUIs Omarchy
+/// launches under their own app ids (`org.omarchy.btop`, `TUI.float`, ...).
+pub const DEFAULT_TERMINAL_CLASSES: &[&str] = &[
+    "Alacritty",
+    "kitty",
+    "com.mitchellh.ghostty",
+    "foot",
+    "footclient",
+    "org.codeberg.dnkl.foot",
+    "org.omarchy.*",
+    "TUI.*",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    /// Window classes (or `prefix*` patterns) that are never captured.
+    pub ignore_classes: Vec<String>,
+    /// Capture windows on special (scratchpad) workspaces such as `special:magic`.
+    pub capture_special_workspaces: bool,
+    /// Window classes (or `prefix*` patterns) treated as terminal emulators.
+    pub terminal_classes: Vec<String>,
+    /// Foreground programs relaunched inside their terminal on restore.
+    /// Empty by default: only the shell's directory is restored.
+    pub relaunch_foreground: Vec<String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            ignore_classes: DEFAULT_IGNORE_CLASSES.iter().map(|s| s.to_string()).collect(),
+            capture_special_workspaces: true,
+            terminal_classes: DEFAULT_TERMINAL_CLASSES.iter().map(|s| s.to_string()).collect(),
+            relaunch_foreground: Vec::new(),
+        }
+    }
+}
+
+impl Config {
+    pub fn parse(text: &str) -> Result<Self> {
+        Ok(toml::from_str(text)?)
+    }
+
+    /// Load from `path`; a missing file yields the defaults.
+    pub fn load_from(path: &Path) -> Result<Self> {
+        match fs::read_to_string(path) {
+            Ok(text) => Self::parse(&text).with_context(|| format!("parsing {}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+
+    /// Load from the standard location.
+    pub fn load() -> Result<Self> {
+        Self::load_from(&config_path())
+    }
+
+    pub fn is_ignored(&self, class: &str) -> bool {
+        self.ignore_classes.iter().any(|p| class_matches(p, class))
+    }
+
+    pub fn is_terminal(&self, class: &str) -> bool {
+        self.terminal_classes.iter().any(|p| class_matches(p, class))
+    }
+
+    /// Whether a foreground program may be relaunched. Matches the file name
+    /// of its argv[0] or its kernel `comm` name.
+    pub fn may_relaunch(&self, names: &[&str]) -> bool {
+        self.relaunch_foreground.iter().any(|p| names.iter().any(|n| !n.is_empty() && p == n))
+    }
+}
+
+/// Whole-string match, with a trailing `*` matching any suffix.
+pub fn class_matches(pattern: &str, class: &str) -> bool {
+    match pattern.strip_suffix('*') {
+        Some(prefix) => class.starts_with(prefix),
+        None => pattern == class,
+    }
+}
+
+pub fn config_dir() -> PathBuf {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("encore")
+}
+
+pub fn config_path() -> PathBuf {
+    config_dir().join("config.toml")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_when_file_is_absent() {
+        let dir = std::env::temp_dir().join(format!("encore-config-test-{}", std::process::id()));
+        let cfg = Config::load_from(&dir.join("missing.toml")).unwrap();
+        assert_eq!(cfg, Config::default());
+        assert!(cfg.capture_special_workspaces);
+        assert!(cfg.relaunch_foreground.is_empty());
+        assert!(cfg.is_ignored("encore-ui"));
+        assert!(cfg.is_ignored("WebcamOverlay-small"));
+        assert!(cfg.is_ignored("chrome-ping.omacom.io__-Default"));
+        assert!(!cfg.is_ignored("chromium"));
+        assert!(!cfg.is_ignored("org.omarchy.btop"));
+        assert!(cfg.is_terminal("Alacritty"));
+        assert!(cfg.is_terminal("org.omarchy.btop"));
+        assert!(cfg.is_terminal("TUI.float"));
+        assert!(!cfg.is_terminal("alacritty"));
+        assert!(!cfg.is_terminal("chromium"));
+    }
+
+    #[test]
+    fn empty_file_is_all_defaults() {
+        assert_eq!(Config::parse("").unwrap(), Config::default());
+    }
+
+    #[test]
+    fn partial_file_keeps_other_defaults() {
+        let cfg = Config::parse(
+            "relaunch_foreground = [\"nvim\", \"btop\"]\ncapture_special_workspaces = false\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.relaunch_foreground, vec!["nvim", "btop"]);
+        assert!(!cfg.capture_special_workspaces);
+        assert_eq!(cfg.ignore_classes, Config::default().ignore_classes);
+        assert_eq!(cfg.terminal_classes, Config::default().terminal_classes);
+        assert!(cfg.may_relaunch(&["nvim", "nvim"]));
+        assert!(cfg.may_relaunch(&["", "btop"]));
+        assert!(!cfg.may_relaunch(&["bash", "bash"]));
+    }
+
+    #[test]
+    fn lists_replace_defaults() {
+        let cfg = Config::parse("ignore_classes = [\"steam*\"]\nterminal_classes = [\"wezterm\"]").unwrap();
+        assert!(cfg.is_ignored("steam_app_123"));
+        assert!(!cfg.is_ignored("encore-ui"));
+        assert!(cfg.is_terminal("wezterm"));
+        assert!(!cfg.is_terminal("Alacritty"));
+    }
+
+    #[test]
+    fn rejects_unknown_keys_and_bad_types() {
+        assert!(Config::parse("ignore_class = [\"x\"]").is_err());
+        assert!(Config::parse("capture_special_workspaces = \"yes\"").is_err());
+    }
+
+    #[test]
+    fn load_reports_parse_errors_with_path() {
+        let dir = std::env::temp_dir().join(format!("encore-config-bad-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        fs::write(&path, "ignore_classes = 3").unwrap();
+        let err = Config::load_from(&path).unwrap_err();
+        assert!(format!("{err:#}").contains("config.toml"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn pattern_matching() {
+        assert!(class_matches("foo", "foo"));
+        assert!(!class_matches("foo", "foobar"));
+        assert!(class_matches("foo*", "foobar"));
+        assert!(class_matches("*", "anything"));
+    }
+}
