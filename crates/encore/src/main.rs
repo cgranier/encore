@@ -27,6 +27,16 @@ enum Cmd {
         /// Milliseconds to wait between launches
         #[arg(long, default_value_t = 250)]
         stagger: u64,
+        /// Launch only windows that are not already open (compared by class)
+        #[arg(long)]
+        missing: bool,
+        /// Seconds to watch for windows that ignored their placement rules
+        /// (apps that hand off to a running instance) and move them
+        #[arg(long, default_value_t = 20, value_name = "SECS")]
+        fixup: u64,
+        /// Do not move windows that ignored their placement rules
+        #[arg(long, conflicts_with = "fixup")]
+        no_fixup: bool,
     },
     /// List saved layouts
     List,
@@ -51,15 +61,30 @@ fn main() -> Result<()> {
             let path = store::save(&layout)?;
             println!("saved {} windows to {}", layout.windows.len(), path.display());
         }
-        Cmd::Restore { name, dry_run, stagger } => {
+        Cmd::Restore { name, dry_run, stagger, missing, fixup, no_fixup } => {
             let name = name.unwrap_or_else(|| store::AUTO.to_string());
             let layout = store::load(&name)?;
-            let opts = restore::Options { dry_run, stagger: Duration::from_millis(stagger) };
+            let opts = restore::Options {
+                dry_run,
+                stagger: Duration::from_millis(stagger),
+                missing_only: missing,
+                fixup: if no_fixup { Duration::ZERO } else { Duration::from_secs(fixup) },
+            };
             let report = restore::restore(&layout, &opts)?;
             let verb = if dry_run { "would launch" } else { "launched" };
             println!("{verb} {} window(s) from `{name}`", report.launched.len());
             for (label, why) in &report.skipped {
                 println!("  skipped {label}: {why}");
+            }
+            for (label, ws) in &report.moved {
+                println!("  moved {label} to workspace {ws}");
+            }
+            for (label, why) in &report.failed {
+                eprintln!("  failed {label}: {why}");
+            }
+            if !report.failed.is_empty() {
+                eprintln!("{} window(s) failed", report.failed.len());
+                std::process::exit(1);
             }
         }
         Cmd::List => {
