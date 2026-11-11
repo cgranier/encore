@@ -3,8 +3,11 @@
 //! The library holds everything the CLI and the UI share: the Hyprland IPC
 //! client, the layout model, on-disk storage, and the capture/restore logic.
 
+pub mod browser;
 pub mod capture;
+pub mod config;
 pub mod hypr;
 pub mod model;
 pub mod restore;
 pub mod store;
+pub mod terminal;
