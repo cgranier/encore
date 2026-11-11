@@ -394,12 +394,19 @@ fn main() {
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                // Only the X11 backend reads this; see set_window_title below.
                 titlebar: Some(TitlebarOptions { title: Some("Encore".into()), ..Default::default() }),
                 app_id: Some("encore-ui".into()),
                 window_min_size: Some(size(px(640.), px(400.))),
                 ..Default::default()
             },
-            |_, cx| cx.new(|_| Manager::new()),
+            |window, cx| {
+                // gpui 0.2.2's Wayland backend ignores `titlebar.title` when it
+                // creates the xdg_toplevel (only `app_id` is applied), so the
+                // title has to be set on the window explicitly.
+                window.set_window_title("Encore");
+                cx.new(|_| Manager::new())
+            },
         )
         .expect("open window");
         cx.on_window_closed(|cx| {
