@@ -1,0 +1,19 @@
+[package]
+name = "encore-ui"
+description = "Layout manager window for Encore"
+version.workspace = true
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "encore-ui"
+path = "src/main.rs"
+
+[dependencies]
+encore = { path = "../encore" }
+anyhow.workspace = true
+serde.workspace = true
+gpui = "0.2.2"
+toml = "1"
+chrono.workspace = true

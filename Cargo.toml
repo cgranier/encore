@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = ["crates/encore", "crates/encore-ui"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "http://gitex:3000/carlos/encore"
+
+[workspace.dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+clap = { version = "4", features = ["derive"] }
+chrono = { version = "0.4", features = ["serde"] }
+
+# gpui 0.2.2 -> zed-async-tar -> xattr 0.2.3 breaks on libc >= 0.2.189
+# (ENOATTR was removed). Cargo.lock pins libc 0.2.188; re-pin after
+# `cargo update` with:  cargo update -p libc --precise 0.2.188
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1
