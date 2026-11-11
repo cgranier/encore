@@ -1,0 +1,31 @@
+# systemd user unit for `encore watch`. See omarchy/README.md.
+#
+# Started with the graphical session and stopped with it. Omarchy runs
+# Hyprland under UWSM, which exports HYPRLAND_INSTANCE_SIGNATURE (and
+# XDG_RUNTIME_DIR) into the user manager before graphical-session.target is
+# reached, so the watcher finds the Hyprland sockets.
+#
+# On logout the unit is stopped with SIGTERM; the watcher writes nothing on
+# the way out, so `last` keeps the session as it was before windows closed.
+
+[Unit]
+Description=Encore: keep the last Hyprland session layout current
+PartOf=graphical-session.target
+Requires=graphical-session.target
+After=graphical-session.target
+ConditionEnvironment=HYPRLAND_INSTANCE_SIGNATURE
+# Give up instead of looping if Hyprland's socket stays unreachable.
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=exec
+# Adjust if encore is installed elsewhere (e.g. /usr/bin/encore).
+ExecStart=%h/.local/bin/encore watch
+# A clean exit means Hyprland went away; only errors are restarted.
+Restart=on-failure
+RestartSec=5
+Slice=session.slice
+
+[Install]
+WantedBy=graphical-session.target
