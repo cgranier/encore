@@ -4,6 +4,7 @@
 //! client, the layout model, on-disk storage, and the capture/restore logic.
 
 pub mod capture;
+pub mod guard;
 pub mod hypr;
 pub mod model;
 pub mod restore;

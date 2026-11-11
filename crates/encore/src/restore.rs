@@ -53,6 +53,8 @@ pub fn rules_for(w: &WindowEntry) -> String {
 }
 
 pub fn restore(layout: &Layout, opts: &Options) -> Result<Report> {
+    // Keep `encore watch` from autosaving while windows are still mapping.
+    let _guard = if opts.dry_run { None } else { Some(crate::guard::RestoreGuard::acquire()?) };
     let mut report = Report { launched: Vec::new(), skipped: Vec::new() };
     for w in &layout.windows {
         let label = if w.title.is_empty() { w.class.clone() } else { format!("{} ({})", w.class, w.title) };
