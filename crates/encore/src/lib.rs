@@ -12,4 +12,5 @@ pub mod model;
 pub mod restore;
 pub mod store;
 pub mod terminal;
+pub mod tiling;
 pub mod watch;
