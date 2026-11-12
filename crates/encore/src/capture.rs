@@ -218,6 +218,10 @@ pub fn snapshot(name: &str) -> Result<Layout> {
 pub fn snapshot_with(name: &str, cfg: &Config) -> Result<Layout> {
     let monitors = hypr::monitors()?;
     let clients = hypr::clients()?;
+    // Older Hyprland has no `tiledLayout`; leave it unrecorded then.
+    let layouts: Vec<(i32, String)> = hypr::workspaces()
+        .map(|ws| ws.into_iter().filter(|w| !w.tiled_layout.is_empty()).map(|w| (w.id, w.tiled_layout)).collect())
+        .unwrap_or_default();
 
     let monitor_name = |id: i32| {
         monitors
@@ -243,6 +247,7 @@ pub fn snapshot_with(name: &str, cfg: &Config) -> Result<Layout> {
             let urls = desktop_urls.get_or_insert_with(read_desktop_webapp_urls);
             launch.browser = Some(browser::classify(&c.class, &launch.argv, urls));
         }
+        let tiled_layout = layouts.iter().find(|(id, _)| *id == c.workspace.id).map(|(_, l)| l.clone());
         windows.push(WindowEntry {
             class: c.class,
             initial_class: c.initial_class,
@@ -259,6 +264,7 @@ pub fn snapshot_with(name: &str, cfg: &Config) -> Result<Layout> {
             launch,
             secondary: false,
             disabled: false,
+            tiled_layout,
         });
     }
     mark_secondary(&mut windows);

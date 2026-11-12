@@ -24,6 +24,20 @@ omarchy/           integration pieces: post-boot hook, autostart line
 - **Restore** launches each window through Hyprland's `exec` dispatcher with
   inline window rules (`exec [workspace 3 silent; float; size …; move …] cmd`),
   so Hyprland places the window itself when it maps. No racing on events.
+- **Tiling**: the `workspace` rule only picks the workspace; inside it,
+  dwindle splits whichever tile is under the pointer, so tiled windows come
+  back in the wrong places (and relaunching one window into an otherwise
+  intact workspace can never put it beside a split, only inside a tile).
+  After the windows have mapped, restore rebuilds the tiling of each dwindle
+  workspace it launched into: it infers the saved split tree from the saved
+  rectangles, then, in one Lua eval, floats all windows but one and
+  un-floats them in order, resizing splits so that the right tile is under
+  the pointer and has the right shape, and finally sets the saved ratios.
+  It never moves the pointer or focus, and leaves alone workspaces that are
+  on screen, use another layout, hold windows that are not in the layout,
+  or have fullscreen or grouped windows. Some trees cannot be built with
+  the pointer where it is (for example a stack in the left column while
+  the pointer is far right); those are reported, not forced.
 - **Watch** follows the event socket and keeps the `last` layout current.
   It never writes an empty session, holds back a snapshot that lost windows
   for two minutes (so a logout cannot shrink `last`), stays quiet while a
@@ -51,9 +65,11 @@ list in the file replaces the built-in default list.
 ```
 encore save [name]              snapshot the live session (default name: last)
 encore restore [name] [--dry-run] [--missing] [--stagger ms] [--fixup s | --no-fixup]
-                                --missing launches only windows not already open;
+               [--no-arrange]   --missing launches only windows not already open;
                                 after launching, windows that landed on the wrong
-                                workspace are moved for up to --fixup seconds
+                                workspace are moved for up to --fixup seconds, then
+                                the tiling of those workspaces is rebuilt (not with
+                                --no-arrange or --no-fixup)
 encore list
 encore show [name]              JSON; with no name, a fresh live snapshot
 encore delete <name>

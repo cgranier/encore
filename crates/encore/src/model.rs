@@ -55,6 +55,11 @@ pub struct WindowEntry {
     /// Set from the UI to skip this window on restore without deleting it.
     #[serde(default)]
     pub disabled: bool,
+    /// Tiled layout of the window's workspace at capture (`dwindle`,
+    /// `master`, ...). Restore only rebuilds the tiling of dwindle
+    /// workspaces. Absent in layouts saved before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tiled_layout: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -190,7 +195,7 @@ mod tests {
     fn old_layout_deserializes_unchanged() {
         let layout: Layout = serde_json::from_str(OLD_LAYOUT).unwrap();
         let w = &layout.windows[0];
-        assert!(!w.secondary && !w.disabled);
+        assert!(!w.secondary && !w.disabled && w.tiled_layout.is_none());
         assert!(w.launch.terminal.is_none() && w.launch.browser.is_none() && w.launch.command.is_none());
         assert_eq!(
             w.launch.shell_command().as_deref(),
@@ -202,7 +207,11 @@ mod tests {
     fn new_fields_round_trip_and_stay_out_when_unset() {
         let mut layout: Layout = serde_json::from_str(OLD_LAYOUT).unwrap();
         let plain = serde_json::to_string(&layout).unwrap();
-        assert!(!plain.contains("\"terminal\"") && !plain.contains("\"browser\""));
+        assert!(!plain.contains("\"terminal\"") && !plain.contains("\"browser\"") && !plain.contains("tiled_layout"));
+        layout.windows[0].tiled_layout = Some("dwindle".into());
+        let back: Layout = serde_json::from_str(&serde_json::to_string(&layout).unwrap()).unwrap();
+        assert_eq!(back.windows[0].tiled_layout.as_deref(), Some("dwindle"));
+        layout.windows[0].tiled_layout = None;
 
         layout.windows[0].launch.terminal = Some(TerminalHint {
             kind: TerminalKind::Alacritty,

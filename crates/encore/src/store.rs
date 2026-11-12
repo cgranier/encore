@@ -290,6 +290,7 @@ pub(crate) mod testutil {
             launch: Launch { argv: vec![class.into()], ..Default::default() },
             secondary: false,
             disabled: false,
+            tiled_layout: None,
         }
     }
 
