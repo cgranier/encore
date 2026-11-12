@@ -192,37 +192,7 @@ pub fn desktop_webapp_url(desktop: &str) -> Option<String> {
 /// Split a desktop-entry `Exec` value: double quotes group, backslash escapes
 /// inside quotes, field codes (`%u`, `%F`, ...) dropped.
 fn split_exec(exec: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut in_word = false;
-    let mut quoted = false;
-    let mut chars = exec.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => {
-                quoted = !quoted;
-                in_word = true;
-            }
-            '\\' if quoted => {
-                if let Some(n) = chars.next() {
-                    cur.push(n);
-                }
-            }
-            c if c.is_whitespace() && !quoted => {
-                if in_word {
-                    out.push(std::mem::take(&mut cur));
-                    in_word = false;
-                }
-            }
-            c => {
-                cur.push(c);
-                in_word = true;
-            }
-        }
-    }
-    if in_word {
-        out.push(cur);
-    }
+    let mut out = crate::desktop::split_exec(exec);
     out.retain(|a| !(a.len() == 2 && a.starts_with('%')));
     out
 }

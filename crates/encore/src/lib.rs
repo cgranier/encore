@@ -6,6 +6,7 @@
 pub mod browser;
 pub mod capture;
 pub mod config;
+pub mod desktop;
 pub mod guard;
 pub mod hypr;
 pub mod model;

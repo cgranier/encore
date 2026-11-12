@@ -1,6 +1,7 @@
 //! The on-disk shape of a saved layout.
 
 use crate::browser::{self, BrowserWindow};
+use crate::desktop::DesktopLaunch;
 use crate::terminal::{self, TerminalKind};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -108,6 +109,12 @@ pub struct Launch {
     /// saved before it was recorded.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    /// The app's desktop entry, and whether to relaunch through it instead
+    /// of `argv` (AppImages, Flatpaks, Steam; see [`crate::desktop`]).
+    /// Absent when no entry matched and in layouts saved before it was
+    /// recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop: Option<DesktopLaunch>,
 }
 
 /// What ran inside a terminal window at capture.
@@ -178,10 +185,21 @@ impl Launch {
 
     /// Shell command that recreates the process with `env` set. This is the
     /// one place a captured window becomes a command. An override in
-    /// `command` is used as it is, without `env`.
+    /// `command` is used as it is, without `env`; then a desktop entry
+    /// marked `relaunch`, also without `env`; then `argv`.
     pub fn shell_command_with_env(&self, env: &BTreeMap<String, String>) -> Option<String> {
         if let Some(cmd) = &self.command {
             return Some(cmd.clone());
+        }
+        // Through the desktop entry: the entry is the app's launcher and
+        // sets up its own environment, so `env` is not applied.
+        if let Some(cmd) = self
+            .desktop
+            .as_ref()
+            .filter(|d| d.relaunch)
+            .and_then(DesktopLaunch::shell_command)
+        {
+            return Some(cmd);
         }
         let argv = self.effective_argv();
         if argv.is_empty() {
@@ -425,6 +443,74 @@ mod tests {
         };
         assert_eq!(launch.shell_command().as_deref(), Some("foot"));
         assert_eq!(Launch::default().shell_command(), None);
+    }
+
+    fn steam_game() -> DesktopLaunch {
+        DesktopLaunch {
+            kind: crate::desktop::DesktopKind::SteamGame,
+            id: None,
+            file: None,
+            argv: vec!["steam".into(), "steam://rungameid/570".into()],
+            cwd: None,
+            terminal: false,
+            relaunch: true,
+        }
+    }
+
+    #[test]
+    fn desktop_entry_relaunches_only_when_marked() {
+        let mut launch = Launch {
+            argv: vec!["/x/game/dota2".into(), "-steam".into()],
+            cwd: Some("/x/game".into()),
+            env: [("CHROME_DESKTOP".to_string(), "x.desktop".to_string())].into(),
+            desktop: Some(steam_game()),
+            ..Default::default()
+        };
+        // Marked: the entry's command, without the recorded cwd and env.
+        assert_eq!(
+            launch.shell_command().as_deref(),
+            Some("steam steam://rungameid/570")
+        );
+        // Recorded for the UI only: argv as before.
+        launch.desktop.as_mut().unwrap().relaunch = false;
+        assert_eq!(
+            launch.shell_command().as_deref(),
+            Some("cd /x/game && CHROME_DESKTOP=x.desktop exec /x/game/dota2 -steam")
+        );
+        // An empty entry command falls back to argv too.
+        launch.desktop = Some(DesktopLaunch {
+            argv: Vec::new(),
+            ..steam_game()
+        });
+        assert!(launch
+            .shell_command()
+            .unwrap()
+            .ends_with("/x/game/dota2 -steam"));
+        // The override wins over the entry.
+        launch.desktop = Some(steam_game());
+        launch.command = Some("gamescope -- steam".into());
+        assert_eq!(
+            launch.shell_command().as_deref(),
+            Some("gamescope -- steam")
+        );
+    }
+
+    #[test]
+    fn desktop_round_trips_and_stays_out_when_unset() {
+        let mut layout: Layout = serde_json::from_str(OLD_LAYOUT).unwrap();
+        assert!(layout.windows[0].launch.desktop.is_none());
+        assert!(!serde_json::to_string(&layout).unwrap().contains("desktop"));
+        layout.windows[0].launch.desktop = Some(steam_game());
+        let json = serde_json::to_string(&layout).unwrap();
+        assert!(json.contains(
+            r#""desktop":{"kind":"steam_game","argv":["steam","steam://rungameid/570"],"relaunch":true}"#
+        ));
+        let back: Layout = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.windows[0].launch.desktop, Some(steam_game()));
+        // `relaunch` absent reads as off.
+        let json = json.replace(r#","relaunch":true"#, "");
+        let back: Layout = serde_json::from_str(&json).unwrap();
+        assert!(!back.windows[0].launch.desktop.as_ref().unwrap().relaunch);
     }
 
     #[test]
