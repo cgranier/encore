@@ -1,6 +1,8 @@
 #!/bin/bash
 # Omarchy post-boot hook: restore the last session, then keep tracking it.
-# Install with:  omarchy hook install post-boot omarchy/post-boot-restore.sh
+# Install with:  omarchy hook install post-boot /usr/share/encore/omarchy/post-boot-restore.sh
+# (from a source checkout: omarchy/post-boot-restore.sh). `encore` is found
+# on PATH, so /usr/bin and ~/.local/bin both work.
 # Opt out of restore for one boot by creating ~/.local/state/encore/skip-restore.
 set -u
 

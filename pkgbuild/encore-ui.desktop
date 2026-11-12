@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Encore
+GenericName=Session Manager
+Comment=Save and restore Hyprland window layouts
+Exec=encore-ui
+Icon=encore
+Terminal=false
+Categories=Utility;
+Keywords=session;layout;restore;hyprland;windows;workspace;
+StartupWMClass=encore-ui

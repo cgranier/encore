@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <title>Encore</title>
+  <desc>A tiled workspace: one tall window on the left and two on the right. The bottom-right tile is an empty dashed outline with a circular arrow in it, the window coming back.</desc>
+  <rect width="512" height="512" rx="112" fill="#16161e"/>
+  <rect x="72" y="72" width="176" height="368" rx="20" fill="#c0caf5"/>
+  <rect x="272" y="72" width="168" height="172" rx="20" fill="#c0caf5"/>
+  <rect x="280" y="276" width="152" height="156" rx="14" fill="none"
+        stroke="#ffd60a" stroke-width="16" stroke-dasharray="28 16"/>
+  <path d="M356 310 A44 44 0 1 1 312 354" fill="none"
+        stroke="#ffd60a" stroke-width="16" stroke-linecap="round"/>
+  <path d="M312 324 L292 358 L332 358 Z" fill="#ffd60a"/>
+</svg>

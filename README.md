@@ -11,7 +11,8 @@ and how they were launched, then puts them back.
 ```
 crates/encore      daemon + CLI (no GUI deps)
 crates/encore-ui   GPUI layout manager window, follows the Omarchy theme
-omarchy/           integration pieces: post-boot hook, autostart line
+omarchy/           integration pieces: post-boot hook, watcher unit
+pkgbuild/          Arch package: PKGBUILD, desktop file, icon
 ```
 
 ## How it works
@@ -130,7 +131,7 @@ encore watch [--debounce s]     keep `last` current; exits when Hyprland does
 - [ ] edit launch command / disable a window from the UI
 - [ ] theme hot-reload on `theme-set` (currently read at start and on Refresh)
 - [ ] Omarchy menu entry and bar widget
-- [ ] PKGBUILD + desktop file
+- [x] PKGBUILD + desktop file
 
 A second normal window of the same browser is recorded but not relaunched;
 the browser's own session restore is expected to bring it back.
@@ -139,9 +140,83 @@ Not yet exercised on a live session: real launches with the new rules, the
 placement fallback, special and named workspaces, multi-monitor float
 positions, and the watcher across a real logout or reboot.
 
+## Installing
+
+Encore installs as an Arch package, the way Omarchy's own apps do. The
+PKGBUILD builds the checkout it sits in (the repository is private, so there
+is no tarball to download), with `cargo build --release --locked` so the
+pinned `Cargo.lock` is used as is:
+
+```
+cd pkgbuild
+makepkg -fi          # add -d if Rust comes from rustup rather than pacman
+```
+
+The package installs:
+
+```
+/usr/bin/encore
+/usr/bin/encore-ui
+/usr/share/applications/encore-ui.desktop        "Encore" in the app launcher
+/usr/share/icons/hicolor/scalable/apps/encore.svg
+/usr/lib/systemd/user/encore-watch.service       ExecStart=/usr/bin/encore watch
+/usr/share/encore/omarchy/post-boot-restore.sh   the login hook, to install yourself
+/usr/share/doc/encore/                           this README and omarchy/README.md
+/usr/share/licenses/encore/LICENSE
+```
+
+It does not install the post-boot hook into `~/.config/omarchy/hooks/` and
+does not enable the watcher unit; both are per user. After installing the
+package, run once:
+
+```
+omarchy hook install post-boot /usr/share/encore/omarchy/post-boot-restore.sh
+systemctl --user daemon-reload
+systemctl --user enable --now encore-watch.service
+```
+
+`omarchy hook install` copies the script, so run it again after an upgrade
+that changes it. Details in [omarchy/README.md](omarchy/README.md).
+
+### Moving from a manual install to the package
+
+Before the package, `encore` and `encore-ui` were copied into `~/.local/bin`,
+the unit into `~/.config/systemd/user/` with
+`ExecStart=%h/.local/bin/encore watch`, and the hook installed from the
+checkout. A unit in `~/.config/systemd/user/` takes precedence over the
+packaged `/usr/lib/systemd/user/encore-watch.service`, so it has to go:
+
+```
+cd pkgbuild && makepkg -fdi                   # build and install (-d: Rust from rustup)
+systemctl --user disable --now encore-watch.service
+rm ~/.config/systemd/user/encore-watch.service
+systemctl --user daemon-reload
+systemctl --user enable --now encore-watch.service
+systemctl --user show -P FragmentPath encore-watch.service   # /usr/lib/systemd/user/...
+rm ~/.local/bin/encore ~/.local/bin/encore-ui
+hash -r; command -v encore encore-ui           # /usr/bin/encore, /usr/bin/encore-ui
+omarchy hook install post-boot /usr/share/encore/omarchy/post-boot-restore.sh
+```
+
+The `disable` removes the `graphical-session.target.wants` link to the old
+file and `enable` creates one to the packaged unit. Stopping the watcher for
+the switch is harmless: it writes nothing on the way out, and the new one
+picks up from the same `~/.local/state/encore`. The hook re-install replaces
+the old copy of the same name (the script only differs in its header
+comment), so the installed copy matches the package. Layouts, config and logs are untouched.
+
 ## Building
+
+For development, without the package:
 
 ```
 cargo build --release -p encore       # fast
 cargo build --release -p encore-ui    # pulls in GPUI; several minutes cold
 ```
+
+The binaries are in `target/release/`. Do not run `cargo update` without
+re-pinning libc (see the comment in `Cargo.toml`).
+
+## License
+
+MIT, see [LICENSE](LICENSE).

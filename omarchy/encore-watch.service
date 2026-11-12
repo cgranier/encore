@@ -1,4 +1,6 @@
 # systemd user unit for `encore watch`. See omarchy/README.md.
+# The package installs it as /usr/lib/systemd/user/encore-watch.service; a
+# copy in ~/.config/systemd/user/ takes precedence over that one.
 #
 # Started with the graphical session and stopped with it. Omarchy runs
 # Hyprland under UWSM, which exports HYPRLAND_INSTANCE_SIGNATURE (and
@@ -20,8 +22,10 @@ StartLimitBurst=5
 
 [Service]
 Type=exec
-# Adjust if encore is installed elsewhere (e.g. /usr/bin/encore).
-ExecStart=%h/.local/bin/encore watch
+# The package installs this file as is. For a from-source install in
+# ~/.local/bin, omarchy/README.md installs a copy with this path rewritten
+# to %h/.local/bin/encore.
+ExecStart=/usr/bin/encore watch
 # A clean exit means Hyprland went away; only errors are restarted.
 Restart=on-failure
 RestartSec=5
