@@ -264,6 +264,24 @@ pub fn classify(class: &str, process_argv: &[String], desktop_urls: &[String]) -
     }
 }
 
+/// `CHROME_DESKTOP` for relaunching a normal browser window of class
+/// `class`. Distribution launchers (`/usr/bin/chromium` on Arch,
+/// `google-chrome-stable`, `brave-browser`, ...) set it to their desktop file
+/// before running the real binary, and on Wayland the browser takes its
+/// windows' class from it (`chromium.desktop` gives `chromium`); without it
+/// Chromium falls back to `chromium-browser`. Web app windows get a class
+/// from their URL and are left alone. `None` when the class is not a plain
+/// lowercase file name, as an X11 class like `Chromium` would be.
+pub fn desktop_env(class: &str, window: &BrowserWindow) -> Option<(&'static str, String)> {
+    let plain = !class.is_empty()
+        && !class.starts_with('.')
+        && class
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._-".contains(c));
+    (*window == BrowserWindow::Normal && plain)
+        .then(|| ("CHROME_DESKTOP", format!("{class}.desktop")))
+}
+
 /// The argv that reopens one window: the browser's argv without any
 /// `--app=`/`--app-id=` or URL arguments it was started with, plus this
 /// window's own.
@@ -507,5 +525,32 @@ mod tests {
             ])
         );
         assert!(relaunch_argv(&[], &BrowserWindow::Normal).is_empty());
+    }
+
+    #[test]
+    fn desktop_env_from_class() {
+        let n = BrowserWindow::Normal;
+        assert_eq!(
+            desktop_env("chromium", &n),
+            Some(("CHROME_DESKTOP", "chromium.desktop".into()))
+        );
+        assert_eq!(
+            desktop_env("google-chrome", &n),
+            Some(("CHROME_DESKTOP", "google-chrome.desktop".into()))
+        );
+        // Already the fallback class: the same class again.
+        assert_eq!(
+            desktop_env("chromium-browser", &n).map(|(_, v)| v),
+            Some("chromium-browser.desktop".into())
+        );
+        for odd in ["", "Chromium", "a/b", ".hidden", "with space"] {
+            assert_eq!(desktop_env(odd, &n), None, "{odd}");
+        }
+        let app = BrowserWindow::WebApp {
+            url: "https://x.com/".into(),
+            url_source: UrlSource::Process,
+            profile: None,
+        };
+        assert_eq!(desktop_env("chrome-x.com__-Default", &app), None);
     }
 }

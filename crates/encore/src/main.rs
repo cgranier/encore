@@ -115,6 +115,9 @@ fn main() -> Result<()> {
             for (what, why) in &report.not_arranged {
                 println!("  not arranged {what}: {why}");
             }
+            for (label, why) in &report.notes {
+                println!("  note {label}: {why}");
+            }
             for (label, why) in &report.failed {
                 eprintln!("  failed {label}: {why}");
             }

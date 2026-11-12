@@ -8,12 +8,21 @@ set -u
 STATE="${XDG_STATE_HOME:-$HOME/.local/state}/encore"
 LAYOUTS="$STATE/layouts"
 LOG="$STATE/watch.log"
+# What each login restore reported: launched, skipped, moved, failed, ...
+RESTORE_LOG="$STATE/restore.log"
 # Restores started whose Hyprland session did not survive STABLE_AFTER s.
 ATTEMPTS="$STATE/restore-attempts"
 STABLE_AFTER=60
 MAX_UNSTABLE=2
 
 mkdir -p -m 700 "$STATE"
+
+# Keep a log from growing without bound: past 1 MiB, keep its last 256 KiB.
+trim_log() {
+  if [[ -f $1 ]] && (( $(stat -c %s "$1") > 1048576 )); then
+    tail -c 262144 "$1" >"$1.tmp" && mv -f "$1.tmp" "$1"
+  fi
+}
 
 notify() {
   command -v notify-send >/dev/null && notify-send -a Encore "$@" >/dev/null 2>&1
@@ -40,7 +49,12 @@ elif [[ -f "$LAYOUTS/last.json" ]]; then
       "The last $unstable restores ended within a minute. The layout is kept as last-skipped; run 'encore restore last-skipped' to try again."
   else
     echo $((unstable + 1)) >"$ATTEMPTS"
-    encore restore last
+    trim_log "$RESTORE_LOG"
+    {
+      echo "=== $(date '+%F %T %z') encore restore last"
+      encore restore last
+      echo "=== exit status $?"
+    } >>"$RESTORE_LOG" 2>&1
     # Clear the counter once this session has survived. If Hyprland dies
     # first, hyprctl fails (or this is killed with it) and the count stays.
     setsid -f bash -c 'sleep "$1"; hyprctl -j version >/dev/null 2>&1 && rm -f "$2"' \
@@ -54,10 +68,8 @@ fi
 if systemctl --user is-enabled --quiet encore-watch.service 2>/dev/null; then
   systemctl --user start encore-watch.service
 else
-  # Fallback without the unit. Keep the log from growing without bound.
-  if [[ -f $LOG ]] && (( $(stat -c %s "$LOG") > 1048576 )); then
-    tail -c 262144 "$LOG" >"$LOG.tmp" && mv -f "$LOG.tmp" "$LOG"
-  fi
+  # Fallback without the unit.
+  trim_log "$LOG"
   # A second watcher exits on its own (single-instance lock).
   setsid -f encore watch </dev/null >>"$LOG" 2>&1
 fi

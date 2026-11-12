@@ -4,6 +4,7 @@ use crate::browser::{self, BrowserWindow};
 use crate::terminal::{self, TerminalKind};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Current schema version. Bump when the shape changes incompatibly.
 pub const SCHEMA: u32 = 1;
@@ -62,6 +63,29 @@ pub struct WindowEntry {
     pub tiled_layout: Option<String>,
 }
 
+impl WindowEntry {
+    /// Environment the relaunch sets: what capture recorded, plus, for a
+    /// normal Chromium-family browser window, `CHROME_DESKTOP` from the
+    /// window's class when it was not recorded (layouts saved before the
+    /// environment was, or a browser started without its launcher). On
+    /// Wayland that variable decides the class of the browser's windows.
+    pub fn effective_env(&self) -> BTreeMap<String, String> {
+        let mut env = self.launch.env.clone();
+        if let Some(b) = &self.launch.browser {
+            if let Some((k, v)) = browser::desktop_env(&self.class, b) {
+                env.entry(k.to_string()).or_insert(v);
+            }
+        }
+        env
+    }
+
+    /// Shell command that relaunches this window, with [`Self::effective_env`].
+    /// Restore and the UI both use this.
+    pub fn shell_command(&self) -> Option<String> {
+        self.launch.shell_command_with_env(&self.effective_env())
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Launch {
     /// argv as read from `/proc/<pid>/cmdline`. Empty when the process was gone.
@@ -79,6 +103,11 @@ pub struct Launch {
     /// all windows: what this particular window is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser: Option<BrowserWindow>,
+    /// Environment variables from the process that the relaunch sets again
+    /// (only those in [`crate::capture::CAPTURED_ENV`]). Absent in layouts
+    /// saved before it was recorded.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
 }
 
 /// What ran inside a terminal window at capture.
@@ -140,10 +169,17 @@ impl Launch {
             .or(self.cwd.as_deref())
     }
 
-    /// Shell command that recreates the process, or `None` if we know nothing.
-    /// This is the one place a captured window becomes a command; restore and
-    /// the UI both call it.
+    /// Shell command that recreates the process with the recorded `env`, or
+    /// `None` if we know nothing. See [`WindowEntry::shell_command`], which
+    /// restore and the UI use.
     pub fn shell_command(&self) -> Option<String> {
+        self.shell_command_with_env(&self.env)
+    }
+
+    /// Shell command that recreates the process with `env` set. This is the
+    /// one place a captured window becomes a command. An override in
+    /// `command` is used as it is, without `env`.
+    pub fn shell_command_with_env(&self, env: &BTreeMap<String, String>) -> Option<String> {
         if let Some(cmd) = &self.command {
             return Some(cmd.clone());
         }
@@ -151,16 +187,38 @@ impl Launch {
         if argv.is_empty() {
             return None;
         }
-        let exec = argv
+        let mut exec = argv
             .iter()
             .map(|a| shell_quote(a))
             .collect::<Vec<_>>()
             .join(" ");
+        // `K=v exec cmd` exports K to cmd. Only the value may be quoted: a
+        // quoted `'K=v'` is a command name, not an assignment.
+        let assignments: Vec<String> = env
+            .iter()
+            .filter(|(k, _)| is_env_name(k))
+            .map(|(k, v)| format!("{k}={}", shell_quote(v)))
+            .collect();
+        if !assignments.is_empty() {
+            exec = format!("{} exec {exec}", assignments.join(" "));
+        } else if self.effective_cwd().is_some() {
+            exec = format!("exec {exec}");
+        }
         Some(match self.effective_cwd() {
-            Some(cwd) => format!("cd {} && exec {exec}", shell_quote(cwd)),
+            Some(cwd) => format!("cd {} && {exec}", shell_quote(cwd)),
             None => exec,
         })
     }
+}
+
+/// Whether `s` can be assigned in sh: a letter or `_`, then letters,
+/// digits and `_`.
+fn is_env_name(s: &str) -> bool {
+    let mut chars = s.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// Quote a string for POSIX sh.
@@ -254,6 +312,107 @@ mod tests {
             back.windows[1].launch.browser,
             layout.windows[1].launch.browser
         );
+    }
+
+    fn chromium_argv() -> Vec<String> {
+        vec![
+            "/usr/lib/chromium/chromium".into(),
+            "--ozone-platform=wayland".into(),
+        ]
+    }
+
+    #[test]
+    fn old_browser_window_gets_desktop_env_from_class() {
+        // A normal browser window saved before `env` was recorded.
+        let json = OLD_LAYOUT.replace(
+            r#""launch": {"argv": ["alacritty", "--working-directory=/home/u"], "cwd": "/home/u"}"#,
+            r#""launch": {"argv": ["/usr/lib/chromium/chromium", "--ozone-platform=wayland"], "cwd": "/home/u", "browser": {"kind": "normal"}}"#,
+        )
+        .replace(r#""class": "Alacritty", "initial_class": "Alacritty""#, r#""class": "chromium", "initial_class": "chromium""#);
+        let layout: Layout = serde_json::from_str(&json).unwrap();
+        let w = &layout.windows[0];
+        assert!(w.launch.env.is_empty());
+        assert_eq!(
+            w.shell_command().as_deref(),
+            Some("cd /home/u && CHROME_DESKTOP=chromium.desktop exec /usr/lib/chromium/chromium --ozone-platform=wayland")
+        );
+        // The bare launch command stays as recorded.
+        assert_eq!(
+            w.launch.shell_command().as_deref(),
+            Some("cd /home/u && exec /usr/lib/chromium/chromium --ozone-platform=wayland")
+        );
+    }
+
+    #[test]
+    fn recorded_env_is_set_and_wins() {
+        let mut w = WindowEntry {
+            class: "chromium-browser".into(),
+            launch: Launch {
+                argv: chromium_argv(),
+                browser: Some(BrowserWindow::Normal),
+                env: [
+                    ("CHROME_DESKTOP", "chromium.desktop"),
+                    ("CHROME_VERSION_EXTRA", "Arch Linux"),
+                    ("CHROME_WRAPPER", "/usr/bin/chromium"),
+                ]
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            w.shell_command().as_deref(),
+            Some("CHROME_DESKTOP=chromium.desktop CHROME_VERSION_EXTRA='Arch Linux' CHROME_WRAPPER=/usr/bin/chromium exec /usr/lib/chromium/chromium --ozone-platform=wayland")
+        );
+        // A web app window of the same process gets the recorded env only.
+        w.class = "chrome-x.com__-Default".into();
+        w.launch.env.remove("CHROME_DESKTOP");
+        w.launch.browser = Some(BrowserWindow::WebApp {
+            url: "https://x.com/".into(),
+            url_source: UrlSource::Process,
+            profile: None,
+        });
+        assert!(!w.shell_command().unwrap().contains("CHROME_DESKTOP"));
+        // Names sh cannot assign are dropped rather than run as a command.
+        w.launch.env = [("BAD-NAME".to_string(), "x".to_string())].into();
+        assert_eq!(
+            w.shell_command().as_deref(),
+            Some("/usr/lib/chromium/chromium --ozone-platform=wayland --app=https://x.com/")
+        );
+    }
+
+    #[test]
+    fn env_reaches_the_program() {
+        let launch = Launch {
+            argv: vec![
+                "sh".into(),
+                "-c".into(),
+                r#"printf '%s|%s' "$CHROME_VERSION_EXTRA" "$PWD""#.into(),
+            ],
+            cwd: Some("/".into()),
+            env: [("CHROME_VERSION_EXTRA".to_string(), "it's Arch".to_string())].into(),
+            ..Default::default()
+        };
+        let cmd = launch.shell_command().unwrap();
+        let out = std::process::Command::new("sh")
+            .args(["-c", &cmd])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "it's Arch|/");
+    }
+
+    #[test]
+    fn env_round_trips_and_stays_out_when_empty() {
+        let mut layout: Layout = serde_json::from_str(OLD_LAYOUT).unwrap();
+        assert!(!serde_json::to_string(&layout).unwrap().contains("\"env\""));
+        layout.windows[0]
+            .launch
+            .env
+            .insert("CHROME_DESKTOP".into(), "chromium.desktop".into());
+        let back: Layout = serde_json::from_str(&serde_json::to_string(&layout).unwrap()).unwrap();
+        assert_eq!(back.windows[0].launch.env, layout.windows[0].launch.env);
     }
 
     #[test]

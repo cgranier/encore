@@ -58,7 +58,18 @@ omarchy/           integration pieces: post-boot hook, autostart line
   in them. The foreground program is recorded and relaunched only if it is
   listed under `relaunch_foreground` in the config.
 - **Browsers**: each Chromium web app window gets its own `--app=` command
-  and the normal browser window is launched without one.
+  and the normal browser window is launched without one. The normal window
+  is launched first; each later window of the same browser process waits
+  until that browser has shown a window (up to 30 s), since Chromium drops
+  a hand-off that arrives while it is still starting, and is launched once
+  more if its own window does not appear within 10 s.
+- **Environment**: capture records a few variables that browser launchers
+  such as Arch's `/usr/bin/chromium` set before running the real binary
+  (`CHROME_DESKTOP`, `CHROME_WRAPPER`, `CHROME_VERSION_EXTRA`), and restore
+  sets them again; `CHROME_DESKTOP` decides the window class on Wayland
+  (`chromium`, not `chromium-browser`). Chromium blanks its own
+  `/proc/<pid>/environ`, so they are read from its crash handler. Layouts
+  saved before this get `CHROME_DESKTOP` from the saved class.
 - Hyprland 0.56 routes the IPC command socket through its Lua API, so
   dispatches are sent as `eval return hl.dispatch(hl.dsp.exec_cmd("…"))`.
   JSON queries (`j/clients`) still work as before.

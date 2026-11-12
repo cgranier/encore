@@ -17,6 +17,15 @@
 //! right windows in the wrong places. Once the windows have mapped, restore
 //! rebuilds the tiling of each workspace it launched into (see
 //! [`crate::tiling`] and [`arrange`]).
+//!
+//! Windows recorded in one process (a browser's normal and web app windows)
+//! are relaunched as one command each, and every command after the first
+//! hands its window to the process the first one started. Chromium cannot
+//! take that hand-off until it has finished starting: a second command that
+//! arrives earlier may conclude the profile is unlocked, lose the race for
+//! the lock and quit without a window (see [`handoff_leader`]). So such a
+//! launch first waits for a window of the process launched before it, and
+//! is launched once more if its own window does not appear.
 
 use crate::browser::BrowserWindow;
 use crate::hypr::{self, Client};
@@ -24,6 +33,7 @@ use crate::model::{Layout, MonitorInfo, WindowEntry};
 use crate::tiling::{self, Rect};
 use anyhow::Result;
 use std::collections::HashSet;
+use std::fs;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -76,6 +86,9 @@ pub struct Report {
     /// Workspaces, or windows in them, whose saved tiled geometry could not
     /// be restored, with the reason.
     pub not_arranged: Vec<(String, String)>,
+    /// Things that did not go as planned but were worked around, such as a
+    /// window launched a second time because the first launch showed none.
+    pub notes: Vec<(String, String)>,
 }
 
 /// How often the placement fallback polls the client list.
@@ -87,6 +100,15 @@ const ARRANGE_ATTEMPTS: usize = 3;
 /// Pixels a tiled window may be off its saved geometry and still count as
 /// in place (rounding of fractional tiles).
 const TILE_TOLERANCE: f64 = 3.0;
+/// How long a launch that hands its window to a process started earlier in
+/// the same restore waits for that process to show a window. A browser
+/// restoring its session on a machine that just booted can take a while.
+const HANDOFF_READY_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a handed-off launch waits for its own window before it is
+/// launched once more.
+const HANDOFF_WINDOW_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often those waits poll the client list.
+const HANDOFF_POLL: Duration = Duration::from_millis(200);
 
 /// Special workspaces get ids in -99..=-2 (`SPECIAL_WORKSPACE_START` is -99
 /// in Hyprland 0.56); named workspaces are allocated downwards from -1337.
@@ -321,6 +343,111 @@ pub fn correspond(pending: &[Pending], before: &[Client], now: &[Client]) -> Vec
     out
 }
 
+/// For the `k`-th launch of `order`, the earlier entry (an index into
+/// `order`) it hands its window to: the first one launched from the same
+/// recorded process. `launched[j]` says whether entry `j` was launched.
+///
+/// The process launched for that entry has to be up before this launch can
+/// hand off to it. Chromium in particular cannot take a hand-off while it is
+/// still starting: the second process finds no socket to connect to, and
+/// when its executable is not named `chrome` (Arch's is `chromium`) it takes
+/// the first process's profile lock for a stale one, removes it, and then
+/// either loses the race to create its own and quits ("Failed to create a
+/// ProcessSingleton for your profile directory", no window) or runs as a
+/// second browser on the same profile.
+pub fn handoff_leader(order: &[&WindowEntry], launched: &[bool], k: usize) -> Option<usize> {
+    let pid = order[k].pid;
+    if pid <= 0 {
+        return None;
+    }
+    (0..k).find(|&j| launched[j] && order[j].pid == pid)
+}
+
+/// What the window of a launched entry looks like, to spot it among the
+/// windows that appear.
+#[derive(Debug, Clone, Copy)]
+pub struct Expect<'a> {
+    pub class: &'a str,
+    pub initial_class: &'a str,
+    /// Also accept any window whose process runs this executable (argv[0]
+    /// as recorded), whatever its class.
+    pub exe: Option<&'a str>,
+}
+
+impl<'a> Expect<'a> {
+    fn of(w: &'a WindowEntry, any_window_of_exe: bool) -> Self {
+        Expect {
+            class: &w.class,
+            initial_class: &w.initial_class,
+            // Not with a command override: argv is not what runs then.
+            exe: (any_window_of_exe && w.launch.command.is_none())
+                .then(|| w.launch.argv.first().map(String::as_str))
+                .flatten(),
+        }
+    }
+}
+
+/// Whether the executable `actual` (from `/proc/<pid>/exe`) is `recorded`
+/// (argv[0]: a path, or a bare name looked up in `PATH`).
+fn same_exe(recorded: &str, actual: &str) -> bool {
+    let actual = actual.trim_end_matches(" (deleted)");
+    if recorded.contains('/') {
+        actual == recorded
+    } else {
+        crate::terminal::basename(actual) == recorded
+    }
+}
+
+/// The first mapped window in `now` that is not in `known` and looks like
+/// `want`. A class match wins over an executable match. `exe_of` gives the
+/// executable of a pid.
+pub fn find_new_window(
+    want: &Expect,
+    known: &HashSet<String>,
+    now: &[Client],
+    exe_of: &dyn Fn(i32) -> Option<String>,
+) -> Option<String> {
+    let fresh = || {
+        now.iter()
+            .filter(|c| c.mapped && !c.class.is_empty() && !known.contains(&c.address))
+    };
+    fresh()
+        .find(|c| same_class(want.class, want.initial_class, c))
+        .or_else(|| {
+            let exe = want.exe?;
+            fresh().find(|c| exe_of(c.pid).is_some_and(|e| same_exe(exe, &e)))
+        })
+        .map(|c| c.address.clone())
+}
+
+fn read_exe(pid: i32) -> Option<String> {
+    fs::read_link(format!("/proc/{pid}/exe"))
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+/// Poll for up to `timeout` for a new window like `want`. A window found is
+/// added to `known`, so that it is not taken for another entry's.
+fn wait_for_window(
+    want: &Expect,
+    known: &mut HashSet<String>,
+    timeout: Duration,
+) -> Option<String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(now) = hypr::clients() {
+            if let Some(a) = find_new_window(want, known, &now, &read_exe) {
+                known.insert(a.clone());
+                return Some(a);
+            }
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        thread::sleep(HANDOFF_POLL);
+    }
+}
+
 /// Web app windows launch after everything else (the sort is stable, so the
 /// layout order is otherwise kept). A browser started by a web app launch
 /// does not restore its previous session, and the normal window launched
@@ -367,7 +494,7 @@ pub fn restore(layout: &Layout, opts: &Options) -> Result<Report> {
             report
                 .skipped
                 .push((label(w), "shares a process with an earlier window".into()));
-        } else if w.launch.shell_command().is_none() {
+        } else if w.shell_command().is_none() {
             report
                 .skipped
                 .push((label(w), "no launch command recorded".into()));
@@ -401,9 +528,28 @@ pub fn restore(layout: &Layout, opts: &Options) -> Result<Report> {
 
     candidates.sort_by_key(|w| launches_late(w));
 
+    // Windows that are not the window of a launch: those open before it,
+    // and those already found for one. `None` (dry run, or the client list
+    // could not be read) turns the hand-off waits off.
+    let mut known: Option<HashSet<String>> = if opts.dry_run {
+        None
+    } else {
+        baseline
+            .as_ref()
+            .map(|b| b.iter().map(|c| c.address.clone()).collect())
+            .or_else(|| {
+                hypr::clients()
+                    .ok()
+                    .map(|cs| cs.into_iter().map(|c| c.address).collect())
+            })
+    };
     let mut launched: Vec<&WindowEntry> = Vec::new();
-    for w in candidates {
-        let Some(cmd) = w.launch.shell_command() else {
+    // Per candidate: launched, and its process known to be up.
+    let mut started = vec![false; candidates.len()];
+    let mut up = vec![false; candidates.len()];
+    for k in 0..candidates.len() {
+        let w = candidates[k];
+        let Some(cmd) = w.shell_command() else {
             continue;
         };
         let rules = match rules_for(w, &layout.monitors, connected.as_deref()) {
@@ -413,6 +559,30 @@ pub fn restore(layout: &Layout, opts: &Options) -> Result<Report> {
                 continue;
             }
         };
+        let leader = handoff_leader(&candidates, &started, k);
+        if let Some(j) = leader {
+            if opts.dry_run {
+                println!("# after a window of {} has appeared", label(candidates[j]));
+            } else if let (false, Some(known)) = (up[j], known.as_mut()) {
+                if wait_for_window(
+                    &Expect::of(candidates[j], true),
+                    known,
+                    HANDOFF_READY_TIMEOUT,
+                )
+                .is_none()
+                {
+                    report.notes.push((
+                        label(w),
+                        format!(
+                            "{} showed no window within {} s; launched anyway",
+                            label(candidates[j]),
+                            HANDOFF_READY_TIMEOUT.as_secs()
+                        ),
+                    ));
+                }
+                up[j] = true;
+            }
+        }
         if opts.dry_run {
             println!("exec [{rules}] {cmd}");
         } else {
@@ -420,8 +590,34 @@ pub fn restore(layout: &Layout, opts: &Options) -> Result<Report> {
                 report.failed.push((label(w), format!("{e:#}")));
                 continue;
             }
+            if let (Some(_), Some(known)) = (leader, known.as_mut()) {
+                // Handed off: check that the window came, and try once more
+                // if it did not.
+                let want = Expect::of(w, false);
+                if wait_for_window(&want, known, HANDOFF_WINDOW_TIMEOUT).is_none() {
+                    let again = hypr::exec_with_rules(&rules, &cmd)
+                        .map(|()| wait_for_window(&want, known, HANDOFF_WINDOW_TIMEOUT).is_some());
+                    let secs = HANDOFF_WINDOW_TIMEOUT.as_secs();
+                    report.notes.push((
+                        label(w),
+                        match again {
+                            Ok(true) => {
+                                format!("no window within {secs} s; launched again, which worked")
+                            }
+                            Ok(false) => format!(
+                                "no window within {secs} s; launched again, still no window after {secs} s"
+                            ),
+                            Err(e) => format!(
+                                "no window within {secs} s; launching it again failed: {e:#}"
+                            ),
+                        },
+                    ));
+                }
+                up[k] = true;
+            }
             thread::sleep(opts.stagger);
         }
+        started[k] = true;
         report.launched.push(label(w));
         launched.push(w);
     }
@@ -911,6 +1107,114 @@ mod tests {
         order.sort_by_key(|w| launches_late(w));
         let classes: Vec<&str> = order.iter().map(|w| w.class.as_str()).collect();
         assert_eq!(classes, ["chromium", "kitty", "chrome-x.com__-Default"]);
+    }
+
+    // ---- hand-off ----------------------------------------------------------
+
+    fn browser_entry(class: &str, pid: i32, app: Option<&str>) -> WindowEntry {
+        let mut w = entry(class, "", 2, "2");
+        w.pid = pid;
+        w.launch.argv = vec!["/usr/lib/chromium/chromium".into()];
+        w.launch.browser = Some(match app {
+            Some(url) => BrowserWindow::WebApp {
+                url: url.into(),
+                url_source: crate::browser::UrlSource::Process,
+                profile: None,
+            },
+            None => BrowserWindow::Normal,
+        });
+        w
+    }
+
+    #[test]
+    fn handoff_follows_the_first_launched_window_of_the_process() {
+        let normal = browser_entry("chromium", 7, None);
+        let x = browser_entry("chrome-x.com__-Default", 7, Some("https://x.com/"));
+        let maps = browser_entry(
+            "chrome-maps.google.com__-Default",
+            7,
+            Some("https://maps.google.com/"),
+        );
+        let other = browser_entry("chromium", 8, None);
+        let term = entry("kitty", "", 1, "1");
+        let mut unknown = entry("foo", "", 1, "1");
+        unknown.pid = 0;
+        let mut unknown2 = unknown.clone();
+        unknown2.class = "bar".into();
+        let order = [&normal, &term, &other, &unknown, &x, &unknown2, &maps];
+        let all = [true; 7];
+        let leaders: Vec<Option<usize>> = (0..order.len())
+            .map(|k| handoff_leader(&order, &all, k))
+            .collect();
+        assert_eq!(
+            leaders,
+            vec![None, None, None, None, Some(0), None, Some(0)]
+        );
+        // The normal window failed to launch: the first web app starts the
+        // browser and the second one waits for it.
+        let mut launched = all;
+        launched[0] = false;
+        assert_eq!(handoff_leader(&order, &launched, 4), None);
+        assert_eq!(handoff_leader(&order, &launched, 6), Some(4));
+    }
+
+    #[test]
+    fn new_window_by_class_then_executable() {
+        let mut known: HashSet<String> = ["0x1".to_string()].into();
+        let mut a = client("0x1", "chromium", "", 3, "3");
+        a.pid = 10;
+        let mut b = client("0x2", "chromium-browser", "", 3, "3");
+        b.pid = 11;
+        let mut c = client("0x3", "kitty", "", 3, "3");
+        c.pid = 12;
+        let now = [a, b, c];
+        let exe_of = |pid: i32| match pid {
+            10 | 11 => Some("/usr/lib/chromium/chromium".to_string()),
+            12 => Some("/usr/bin/kitty (deleted)".to_string()),
+            _ => None,
+        };
+        let by_class = Expect {
+            class: "chromium",
+            initial_class: "chromium",
+            exe: None,
+        };
+        // 0x1 is not new; nothing else has the class.
+        assert_eq!(find_new_window(&by_class, &known, &now, &exe_of), None);
+        let by_exe = Expect {
+            exe: Some("/usr/lib/chromium/chromium"),
+            ..by_class
+        };
+        assert_eq!(
+            find_new_window(&by_exe, &known, &now, &exe_of).as_deref(),
+            Some("0x2")
+        );
+        // A bare argv[0] matches the file name of the executable.
+        let kitty = Expect {
+            class: "other",
+            initial_class: "",
+            exe: Some("kitty"),
+        };
+        assert_eq!(
+            find_new_window(&kitty, &known, &now, &exe_of).as_deref(),
+            Some("0x3")
+        );
+        known.insert("0x2".into());
+        assert_eq!(find_new_window(&by_exe, &known, &now, &exe_of), None);
+        // Unmapped windows and windows without a class yet do not count.
+        let mut d = client("0x4", "chromium", "", 3, "3");
+        d.mapped = false;
+        let e = client("0x5", "", "", 3, "3");
+        assert_eq!(find_new_window(&by_class, &known, &[d, e], &exe_of), None);
+    }
+
+    #[test]
+    fn expect_uses_executable_only_for_the_process_leader() {
+        let w = browser_entry("chromium", 7, None);
+        assert_eq!(Expect::of(&w, true).exe, Some("/usr/lib/chromium/chromium"));
+        assert_eq!(Expect::of(&w, false).exe, None);
+        let mut custom = w.clone();
+        custom.launch.command = Some("my-browser".into());
+        assert_eq!(Expect::of(&custom, true).exe, None);
     }
 
     // ---- rules_for -------------------------------------------------------
