@@ -21,10 +21,21 @@
 //! # cleanly exited so it restores its tabs without the "Restore pages?"
 //! # prompt. Only done while that browser is not running.
 //! mark_browser_clean_exit = true
+//!
+//! # Commands that open one more window of an app whose windows share one
+//! # process, run on restore for its second and later windows once the
+//! # first is up. Keyed by class pattern; added to the built-in entries
+//! # (`org.gnome.Nautilus`, `firefox`), replacing one with the same
+//! # pattern. An empty command turns a built-in off. `hyprctl clients`
+//! # shows an app's class.
+//! [new_window_commands]
+//! "code" = ["code", "--new-window"]
+//! "firefox" = []
 //! ```
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -78,6 +89,10 @@ pub struct Config {
     /// Chromium-family browser before restore relaunches it (see
     /// [`crate::profile`]).
     pub mark_browser_clean_exit: bool,
+    /// Per class pattern, the argv that opens another window of an app
+    /// whose windows share one process. Merged over
+    /// [`crate::new_window::BUILTIN`]; empty by default.
+    pub new_window_commands: BTreeMap<String, Vec<String>>,
 }
 
 impl Default for Config {
@@ -94,6 +109,7 @@ impl Default for Config {
                 .collect(),
             relaunch_foreground: Vec::new(),
             mark_browser_clean_exit: true,
+            new_window_commands: BTreeMap::new(),
         }
     }
 }
@@ -217,6 +233,22 @@ mod tests {
         assert!(!cfg.is_ignored("encore-ui"));
         assert!(cfg.is_terminal("wezterm"));
         assert!(!cfg.is_terminal("Alacritty"));
+    }
+
+    #[test]
+    fn new_window_commands_table() {
+        assert!(Config::default().new_window_commands.is_empty());
+        let cfg = Config::parse(
+            "[new_window_commands]\n\"code\" = [\"code\", \"--new-window\"]\n\"firefox\" = []\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.new_window_commands["code"],
+            vec!["code", "--new-window"]
+        );
+        assert!(cfg.new_window_commands["firefox"].is_empty());
+        assert_eq!(cfg.ignore_classes, Config::default().ignore_classes);
+        assert!(Config::parse("[new_window_commands]\ncode = \"code -n\"").is_err());
     }
 
     #[test]

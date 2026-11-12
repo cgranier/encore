@@ -127,6 +127,9 @@ const HANDOFF_READY_TIMEOUT: Duration = Duration::from_secs(30);
 const HANDOFF_WINDOW_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often those waits poll the client list.
 const HANDOFF_POLL: Duration = Duration::from_millis(200);
+/// After the first window of an app shows, how long to give the app to
+/// reopen its other windows by itself before asking it for them.
+const SELF_REOPEN_SETTLE: Duration = Duration::from_secs(2);
 
 /// Special workspaces get ids in -99..=-2 (`SPECIAL_WORKSPACE_START` is -99
 /// in Hyprland 0.56); named workspaces are allocated downwards from -1337.
@@ -691,11 +694,34 @@ fn wait_for_window(
 /// does not restore its previous session, and the normal window launched
 /// afterwards is handed to that process and opens empty; starting the normal
 /// window first avoids that.
-fn launches_late(w: &WindowEntry) -> bool {
-    matches!(
-        w.launch.browser,
-        Some(BrowserWindow::WebApp { .. } | BrowserWindow::InstalledApp { .. })
-    )
+///
+/// Secondary windows that are launched (a new-window command or a command
+/// override; see [`crate::new_window::relaunched`]) launch late too: their
+/// command asks the process started for the first window of the same
+/// recorded process for another one, so that window has to be launched
+/// first, and the layout is sorted by position, not by process.
+pub fn launches_late(w: &WindowEntry) -> bool {
+    w.secondary
+        || matches!(
+            w.launch.browser,
+            Some(BrowserWindow::WebApp { .. } | BrowserWindow::InstalledApp { .. })
+        )
+}
+
+/// Why an entry is not launched, or `None` if it is. A secondary window is
+/// launched when it has a new-window command or a command override (see
+/// [`crate::new_window::relaunched`]); `encore watch` expects back the same
+/// windows (see [`crate::watch::launchable`]).
+pub fn skip_reason(w: &WindowEntry) -> Option<&'static str> {
+    if w.disabled {
+        Some("disabled")
+    } else if !crate::new_window::relaunched(w) {
+        Some("shares a process with an earlier window")
+    } else if w.shell_command().is_none() {
+        Some("no launch command recorded")
+    } else {
+        None
+    }
 }
 
 pub fn restore(layout: &Layout, opts: &Options) -> Result<Report> {
@@ -726,18 +752,9 @@ pub fn restore(layout: &Layout, opts: &Options) -> Result<Report> {
     // Entries that would be launched, in layout order.
     let mut candidates: Vec<&WindowEntry> = Vec::new();
     for w in &layout.windows {
-        if w.disabled {
-            report.skipped.push((label(w), "disabled".into()));
-        } else if w.secondary {
-            report
-                .skipped
-                .push((label(w), "shares a process with an earlier window".into()));
-        } else if w.shell_command().is_none() {
-            report
-                .skipped
-                .push((label(w), "no launch command recorded".into()));
-        } else {
-            candidates.push(w);
+        match skip_reason(w) {
+            Some(why) => report.skipped.push((label(w), why.into())),
+            None => candidates.push(w),
         }
     }
 
@@ -801,10 +818,12 @@ pub fn restore(layout: &Layout, opts: &Options) -> Result<Report> {
         let rules = exec_rules(&effects);
         clean_exit.before_launch(w, opts.dry_run, &mut report);
         let leader = handoff_leader(&candidates, &started, k);
+        let mut leader_just_up = false;
         if let Some(j) = leader {
             if opts.dry_run {
                 println!("# after a window of {} has appeared", label(candidates[j]));
             } else if let (false, Some(known)) = (up[j], known.as_mut()) {
+                leader_just_up = true;
                 if wait_for_window(
                     &Expect::of(candidates[j], true),
                     known,
@@ -824,6 +843,29 @@ pub fn restore(layout: &Layout, opts: &Options) -> Result<Report> {
                 up[j] = true;
             }
         }
+        // A secondary window asks the app this restore just started for one
+        // more window. Apps that reopen their windows by themselves (VS
+        // Code, or Firefox set to restore its session) may already have
+        // done so; then that window is this entry's, and asking for another
+        // would make a duplicate. It is left to the placement fallback,
+        // like a browser's other windows.
+        if let (true, Some(_)) = (w.secondary, leader) {
+            if opts.dry_run {
+                println!("# unless {} has reopened it by itself", w.class);
+            } else if let Some(known) = known.as_mut() {
+                if leader_just_up {
+                    thread::sleep(SELF_REOPEN_SETTLE);
+                }
+                let now = hypr::clients().unwrap_or_default();
+                if let Some(a) = find_new_window(&Expect::of(w, false), known, &now, &read_exe) {
+                    known.insert(a);
+                    report
+                        .skipped
+                        .push((label(w), "the app reopened it by itself".into()));
+                    continue;
+                }
+            }
+        }
         // Handed off: the window will be mapped by the leader's process, out
         // of reach of the exec rules. A temporary rule on its class places
         // it instead, from just before the launch until its window has been
@@ -831,9 +873,12 @@ pub fn restore(layout: &Layout, opts: &Options) -> Result<Report> {
         // every way out of this iteration). Without the waits (no client
         // list) there is nothing to bound it by, so there is no rule then.
         // If it cannot be installed, the placement fallback moves the window
-        // after it maps, as before.
+        // after it maps, as before. A secondary window's command is always
+        // handed off: to the process launched for the first window, or to
+        // one already running (`--missing`).
+        let handed_off = leader.is_some() || w.secondary;
         let mut handoff_rule = None;
-        if leader.is_some() {
+        if handed_off {
             if opts.dry_run {
                 println!("# window rule {}", handoff_rule_preview(w, &effects));
             } else if known.is_some() {
@@ -855,14 +900,22 @@ pub fn restore(layout: &Layout, opts: &Options) -> Result<Report> {
                 report.failed.push((label(w), format!("{e:#}")));
                 continue;
             }
-            if let (Some(_), Some(known)) = (leader, known.as_mut()) {
+            if let (true, Some(known)) = (handed_off, known.as_mut()) {
                 // Handed off: check that the window came, and try once more
-                // if it did not.
+                // if it did not. Not for a secondary window: it asked a
+                // running app for a window, which only takes long when the
+                // app is busy, and asking twice could open two.
                 let want = Expect::of(w, false);
-                if wait_for_window(&want, known, HANDOFF_WINDOW_TIMEOUT).is_none() {
+                let secs = HANDOFF_WINDOW_TIMEOUT.as_secs();
+                let found = wait_for_window(&want, known, HANDOFF_WINDOW_TIMEOUT).is_some();
+                if !found && w.secondary {
+                    report.notes.push((
+                        label(w),
+                        format!("no window within {secs} s; not launched again, so that it cannot open twice"),
+                    ));
+                } else if !found {
                     let again = hypr::exec_with_rules(&rules, &cmd)
                         .map(|()| wait_for_window(&want, known, HANDOFF_WINDOW_TIMEOUT).is_some());
-                    let secs = HANDOFF_WINDOW_TIMEOUT.as_secs();
                     report.notes.push((
                         label(w),
                         match again {
@@ -995,8 +1048,9 @@ fn index_of(layout: &Layout, w: &WindowEntry) -> usize {
 
 /// Placement fallback: for up to `timeout`, move windows of launched entries
 /// that mapped outside their workspace. Also covers the `secondary` entries
-/// of a launched process (a browser's other windows that its own session
-/// restore reopens). Returns the window found for each entry, as (entry
+/// of a launched process that were not launched themselves (a browser's
+/// other windows that its own session restore reopens, or an app's that it
+/// reopened by itself). Returns the window found for each entry, as (entry
 /// index, address).
 fn fix_placement(
     layout: &Layout,
@@ -1007,12 +1061,15 @@ fn fix_placement(
 ) -> Vec<(usize, String)> {
     let launched_pids: HashSet<i32> = launched.iter().map(|w| w.pid).filter(|p| *p > 0).collect();
     let mut pending: Vec<Pending> = Vec::new();
-    let expected = launched.iter().copied().chain(
-        layout
-            .windows
-            .iter()
-            .filter(|w| w.secondary && !w.disabled && launched_pids.contains(&w.pid)),
-    );
+    let expected = launched
+        .iter()
+        .copied()
+        .chain(layout.windows.iter().filter(|w| {
+            w.secondary
+                && !w.disabled
+                && launched_pids.contains(&w.pid)
+                && !launched.iter().any(|l| std::ptr::eq(*l, *w))
+        }));
     for w in expected {
         // Entries whose selector fails were reported when launching.
         if let Ok(selector) = workspace_selector(w) {
@@ -1502,6 +1559,65 @@ mod tests {
         launched[0] = false;
         assert_eq!(handoff_leader(&order, &launched, 4), None);
         assert_eq!(handoff_leader(&order, &launched, 6), Some(4));
+    }
+
+    fn nautilus(pid: i32, ws: i32, secondary: bool, cmd: bool) -> WindowEntry {
+        let mut w = entry("org.gnome.Nautilus", "", ws, &ws.to_string());
+        w.pid = pid;
+        w.launch.argv = vec!["nautilus".into(), "--new-window".into()];
+        w.secondary = secondary;
+        if cmd {
+            w.launch.new_window = Some(crate::model::NewWindow {
+                argv: vec!["nautilus".into(), "--new-window".into()],
+            });
+        }
+        w
+    }
+
+    #[test]
+    fn secondary_windows_launch_with_a_new_window_command_or_an_override() {
+        let first = nautilus(5, 1, false, false);
+        let known = nautilus(5, 2, true, true);
+        let unknown = nautilus(5, 3, true, false);
+        assert_eq!(skip_reason(&first), None);
+        assert_eq!(skip_reason(&known), None);
+        assert_eq!(
+            skip_reason(&unknown),
+            Some("shares a process with an earlier window")
+        );
+        let mut custom = unknown.clone();
+        custom.launch.command = Some("nautilus -w /tmp".into());
+        assert_eq!(skip_reason(&custom), None);
+        let mut off = known.clone();
+        off.disabled = true;
+        assert_eq!(skip_reason(&off), Some("disabled"));
+        // Restore and the watcher agree on what comes back.
+        for w in [&first, &known, &unknown, &custom, &off] {
+            assert_eq!(skip_reason(w).is_none(), crate::watch::launchable(w));
+        }
+    }
+
+    #[test]
+    fn secondary_windows_follow_the_first_window_of_their_process() {
+        // Sorted by position, a second window may come before the first.
+        let second = nautilus(5, 1, true, true);
+        let first = nautilus(5, 2, false, false);
+        let third = nautilus(5, 3, true, true);
+        let other = entry("kitty", "", 4, "4");
+        let mut order = vec![&second, &first, &other, &third];
+        order.sort_by_key(|w| launches_late(w));
+        assert!(std::ptr::eq(order[0], &first) && std::ptr::eq(order[1], &other));
+        assert!(std::ptr::eq(order[2], &second) && std::ptr::eq(order[3], &third));
+        let all = [true; 4];
+        let leaders: Vec<Option<usize>> = (0..order.len())
+            .map(|k| handoff_leader(&order, &all, k))
+            .collect();
+        assert_eq!(leaders, vec![None, None, Some(0), Some(0)]);
+        // The first window was not launched (disabled, `--missing` found it
+        // running, or it failed): the second goes to whatever runs.
+        let mut launched = all;
+        launched[0] = false;
+        assert_eq!(handoff_leader(&order, &launched, 2), None);
     }
 
     #[test]

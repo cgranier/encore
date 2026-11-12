@@ -291,8 +291,9 @@ pub fn should_capture(c: &hypr::Client, cfg: &Config) -> bool {
 /// browser web app windows are each relaunched on their own. Of the normal
 /// windows of a browser process only the first is launched (the browser's
 /// session restore brings back the rest), and for any other process only its
-/// first window is. Independent of where web app and normal windows sit in
-/// the list.
+/// first window is by its command line; the rest come back only through an
+/// app's new-window command (see [`crate::new_window::assign`]). Independent
+/// of where web app and normal windows sit in the list.
 pub fn mark_secondary(windows: &mut [WindowEntry]) {
     #[derive(Hash, PartialEq, Eq)]
     enum Key {
@@ -409,6 +410,7 @@ pub fn snapshot_with(name: &str, cfg: &Config) -> Result<Layout> {
         });
     }
     mark_secondary(&mut windows);
+    crate::new_window::assign(&mut windows, cfg);
     windows.sort_by_key(|w| (w.workspace_id, w.at));
 
     Ok(Layout {
@@ -660,6 +662,46 @@ mod tests {
         assert_eq!(
             flags,
             vec![false, false, true, false, false, false, true, false, false]
+        );
+    }
+
+    #[test]
+    fn later_windows_of_a_known_app_get_its_new_window_command() {
+        let plain = |class: &str, pid: i32| WindowEntry {
+            class: class.into(),
+            initial_class: class.into(),
+            pid,
+            launch: Launch {
+                argv: v(&["nautilus", "--gapplication-service"]),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut ws = vec![
+            plain("org.gnome.Nautilus", 3),
+            plain("org.gnome.Nautilus", 3),
+            plain("org.gnome.Nautilus", 3),
+            plain("com.anthropic.Claude", 9),
+            plain("com.anthropic.Claude", 9),
+        ];
+        mark_secondary(&mut ws);
+        crate::new_window::assign(&mut ws, &Config::default());
+        let cmds: Vec<Option<String>> = ws.iter().map(|w| w.shell_command()).collect();
+        assert_eq!(
+            cmds,
+            vec![
+                Some("nautilus --gapplication-service".into()),
+                Some("nautilus --new-window".into()),
+                Some("nautilus --new-window".into()),
+                Some("nautilus --gapplication-service".into()),
+                Some("nautilus --gapplication-service".into()),
+            ]
+        );
+        assert_eq!(
+            ws.iter()
+                .map(crate::new_window::relaunched)
+                .collect::<Vec<_>>(),
+            vec![true, true, true, true, false]
         );
     }
 

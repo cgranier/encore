@@ -232,9 +232,10 @@ impl Watcher {
     }
 }
 
-/// A window restore would relaunch.
+/// A window restore would relaunch (see [`crate::new_window::relaunched`]
+/// for the secondary windows that are).
 pub fn launchable(w: &WindowEntry) -> bool {
-    !w.secondary && !w.disabled && w.launch.shell_command().is_some()
+    crate::new_window::relaunched(w) && !w.disabled && w.launch.shell_command().is_some()
 }
 
 pub fn launchable_count(l: &Layout) -> usize {
@@ -473,6 +474,26 @@ mod tests {
         let mut snap = layout("x", &["kitty", "kitty"]);
         snap.windows[1].secondary = true;
         assert_eq!(missing_windows(&last, &snap), 0);
+    }
+
+    #[test]
+    fn relaunched_secondary_windows_are_expected_back() {
+        // Two windows of one process: the second comes back through a
+        // new-window command or a command override, so losing it counts.
+        let mut last = layout("last", &["org.gnome.Nautilus", "org.gnome.Nautilus"]);
+        last.windows[1].secondary = true;
+        let one = layout("x", &["org.gnome.Nautilus"]);
+        assert_eq!(missing_windows(&last, &one), 0);
+        last.windows[1].launch.new_window = Some(crate::model::NewWindow {
+            argv: vec!["nautilus".into(), "--new-window".into()],
+        });
+        assert_eq!(missing_windows(&last, &one), 1);
+        assert_eq!(launchable_count(&last), 2);
+        last.windows[1].launch.new_window = None;
+        last.windows[1].launch.command = Some("nautilus -w".into());
+        assert_eq!(missing_windows(&last, &one), 1);
+        last.windows[1].disabled = true;
+        assert_eq!(missing_windows(&last, &one), 0);
     }
 
     #[test]
