@@ -43,8 +43,7 @@ pub struct Options {
     /// windows so that tiled windows get their saved position and size.
     pub arrange: bool,
     /// Also rebuild the workspace being looked at (the focused monitor's
-    /// active one). Planned and unit-tested but not yet run on a live
-    /// screen, so off by default.
+    /// active one). Login restore needs it for the workspace it starts on.
     pub arrange_on_screen: bool,
 }
 
@@ -56,7 +55,7 @@ impl Default for Options {
             missing_only: false,
             fixup: Duration::from_secs(20),
             arrange: true,
-            arrange_on_screen: false,
+            arrange_on_screen: true,
         }
     }
 }
@@ -562,9 +561,7 @@ fn arrange_workspace(
         // the oldest node of the tree.
         let shown = monitors.iter().find(|m| m.focused && m.active_workspace.id == ws.id);
         if shown.is_some() && !on_screen {
-            return Err("it is the workspace on screen; rebuilding it there is not verified live yet \
-                        (--arrange-on-screen turns it on)"
-                .into());
+            return Err("it is the workspace on screen and --no-arrange-on-screen was given".into());
         }
         let live: Vec<&Client> =
             clients.iter().filter(|c| c.mapped && !c.floating && c.workspace.id == ws.id).collect();

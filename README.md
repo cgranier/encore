@@ -44,9 +44,9 @@ omarchy/           integration pieces: post-boot hook, autostart line
   pointer; for the rest (three columns of stacks, for example) the
   pointer's position is used, with split ratios steered so the right tile
   is under it. On the workspace being looked at, the last window put back
-  would go next to the window under the pointer; that path is planned and
-  unit-tested but not yet run on a live screen, so it is off unless
-  `--arrange-on-screen` is given. It never moves the pointer or
+  would go next to the window under the pointer, so the plan steers split
+  ratios to put the right tile there; `--no-arrange-on-screen` leaves that
+  workspace alone. It never moves the pointer or
   focus, and leaves alone workspaces that use another layout, hold windows
   that are not in the layout, or have fullscreen or grouped windows.
 - **Watch** follows the event socket and keeps the `last` layout current.
@@ -76,7 +76,7 @@ list in the file replaces the built-in default list.
 ```
 encore save [name]              snapshot the live session (default name: last)
 encore restore [name] [--dry-run] [--missing] [--stagger ms] [--fixup s | --no-fixup]
-               [--no-arrange | --arrange-on-screen]
+               [--no-arrange | --no-arrange-on-screen]
                                 --missing launches only windows not already open;
                                 after launching, windows that landed on the wrong
                                 workspace are moved for up to --fixup seconds, then
