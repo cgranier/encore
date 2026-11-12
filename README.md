@@ -132,6 +132,15 @@ encore watch [--debounce s]     keep `last` current; exits when Hyprland does
 - [ ] theme hot-reload on `theme-set` (currently read at start and on Refresh)
 - [ ] Omarchy menu entry and bar widget
 - [x] PKGBUILD + desktop file
+- [ ] graceful quit before logout, reboot and shutdown: ask apps to close
+      cleanly from the power menu so they save their own state first
+- [ ] mark Chromium-family profiles as cleanly exited before relaunch, so
+      the browser restores its tabs without the "restore pages?" prompt
+- [ ] relaunch through the desktop entry when the command line cannot be
+      replayed (Steam, AppImages, Flatpaks)
+
+The last three are borrowed from
+[omarchy-last-session](https://github.com/asmyshlyaev177/omarchy-last-session).
 
 A second normal window of the same browser is recorded but not relaunched;
 the browser's own session restore is expected to bring it back.
