@@ -20,7 +20,7 @@ use std::time::{Duration, SystemTime};
 pub const RESTORE_LOCK: &str = "restore.lock";
 pub const WATCH_LOCK: &str = "watch.lock";
 
-fn open_lock(dir: &Path, name: &str) -> Result<File> {
+pub(crate) fn open_lock(dir: &Path, name: &str) -> Result<File> {
     store::ensure_dir(dir)?;
     let path = dir.join(name);
     OpenOptions::new()

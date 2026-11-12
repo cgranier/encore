@@ -133,6 +133,130 @@ pub fn move_to_workspace_silent(address: &str, workspace: &str) -> Result<()> {
     Ok(())
 }
 
+/// Quote `s` for a regular expression (Hyprland matches rules with RE2) so
+/// that it matches exactly itself, as RE2's `QuoteMeta` does: ASCII
+/// characters other than letters, digits and `_` get a backslash, NUL is
+/// written `\x00`, and everything else is left alone. Non-ASCII characters
+/// must stay unescaped: RE2 rejects a backslash before one, and a rule whose
+/// pattern does not compile matches nothing.
+pub fn regex_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 2);
+    for c in s.chars() {
+        if c == '\0' {
+            out.push_str("\\x00");
+        } else if c.is_ascii() && !c.is_ascii_alphanumeric() && c != '_' {
+            out.push('\\');
+            out.push(c);
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The value of a window rule field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuleValue {
+    /// A flag such as `float = true`.
+    On,
+    /// A string such as `workspace = "3 silent"` or `size = "640 480"`.
+    Str(String),
+}
+
+impl RuleValue {
+    fn lua(&self) -> String {
+        match self {
+            RuleValue::On => "true".into(),
+            RuleValue::Str(s) => lua_string(s),
+        }
+    }
+}
+
+/// Global Lua table, inside Hyprland, with the generation of the latest
+/// install of each temporary rule by name (see [`temp_rule_install_lua`]).
+const TEMP_RULE_GENERATIONS: &str = "encore_temp_rules";
+
+/// The `hl.window_rule` call that declares the named rule `name`, enabled,
+/// for windows whose `match_key` (e.g. `initial_class`) matches `pattern`.
+///
+/// Redeclaring a rule by name on 0.56.2 merges into the earlier declaration:
+/// fields and match keys left out keep their old values. Callers that reuse
+/// a name must therefore always give it the same fields and match key.
+pub fn window_rule_lua(
+    name: &str,
+    match_key: &str,
+    pattern: &str,
+    fields: &[(&str, RuleValue)],
+) -> String {
+    let mut spec = format!(
+        "name = {}, enabled = true, match = {{ {match_key} = {} }}",
+        lua_string(name),
+        lua_string(pattern)
+    );
+    for (k, v) in fields {
+        spec.push_str(&format!(", {k} = {}", v.lua()));
+    }
+    format!("hl.window_rule({{ {spec} }})")
+}
+
+/// Lua that turns the named rule off. The rule itself stays declared (and
+/// off) until the config is reloaded.
+pub fn rule_disable_lua(name: &str) -> String {
+    format!(
+        "hl.window_rule({{ name = {}, enabled = false }})",
+        lua_string(name)
+    )
+}
+
+/// Lua that declares a temporary rule (see [`window_rule_lua`]) and has
+/// Hyprland itself turn it off after `expire`, in case whoever installed it
+/// dies before doing so. Each install bumps a generation kept in a global
+/// table, and the timer only turns the rule off if no later install of the
+/// same name happened since: a timer left over from an earlier holder of
+/// the name must not cut a newer rule short.
+pub fn temp_rule_install_lua(
+    name: &str,
+    match_key: &str,
+    pattern: &str,
+    fields: &[(&str, RuleValue)],
+    expire: std::time::Duration,
+) -> String {
+    let g = TEMP_RULE_GENERATIONS;
+    let n = lua_string(name);
+    format!(
+        "{g} = {g} or {{}} local g = ({g}[{n}] or 0) + 1 {g}[{n}] = g \
+         {rule} \
+         hl.timer(function() if {g}[{n}] == g then {off} end end, {{ type = \"oneshot\", timeout = {ms} }})",
+        rule = window_rule_lua(name, match_key, pattern, fields),
+        off = rule_disable_lua(name),
+        ms = expire.as_millis().max(1)
+    )
+}
+
+/// Install a temporary rule (see [`temp_rule_install_lua`]). If the eval
+/// fails part-way, the rule is turned off again before the error returns.
+pub fn install_temp_rule(
+    name: &str,
+    match_key: &str,
+    pattern: &str,
+    fields: &[(&str, RuleValue)],
+    expire: std::time::Duration,
+) -> Result<()> {
+    if let Err(e) = eval(&temp_rule_install_lua(
+        name, match_key, pattern, fields, expire,
+    )) {
+        let _ = disable_rule(name);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Turn a named rule off.
+pub fn disable_rule(name: &str) -> Result<()> {
+    eval(&rule_disable_lua(name))?;
+    Ok(())
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceRef {
@@ -685,6 +809,69 @@ mod tests {
             Some(2.0)
         );
         assert_eq!(v(r#"{"option": "general:layout", "str": "dwindle"}"#), None);
+    }
+
+    #[test]
+    fn regex_quote_escapes_ascii_punctuation_only() {
+        assert_eq!(regex_quote("chromium"), "chromium");
+        assert_eq!(regex_quote("Alacritty_2"), "Alacritty_2");
+        assert_eq!(
+            regex_quote("chrome-x.com__-Default"),
+            r"chrome\-x\.com__\-Default"
+        );
+        assert_eq!(
+            regex_quote("a.c(1)+[a]{2}|*?$^ \\/"),
+            r"a\.c\(1\)\+\[a\]\{2\}\|\*\?\$\^\ \\\/"
+        );
+        // RE2 refuses a backslash before a non-ASCII character.
+        assert_eq!(regex_quote("ünï ✳"), "ünï\\ ✳");
+        assert_eq!(regex_quote("a\0b"), "a\\x00b");
+        assert_eq!(regex_quote(""), "");
+    }
+
+    #[test]
+    fn window_rule_spec() {
+        let fields = [
+            (
+                "workspace",
+                RuleValue::Str("name:my \"notes\" silent".into()),
+            ),
+            ("float", RuleValue::On),
+            ("size", RuleValue::Str("640 480".into())),
+        ];
+        assert_eq!(
+            window_rule_lua("encore-handoff-0-x", "initial_class", r"^a\.b$", &fields),
+            r#"hl.window_rule({ name = "encore-handoff-0-x", enabled = true, match = { initial_class = "^a\\.b$" }, workspace = "name:my \"notes\" silent", float = true, size = "640 480" })"#
+        );
+        assert_eq!(
+            rule_disable_lua("encore-handoff-0-x"),
+            r#"hl.window_rule({ name = "encore-handoff-0-x", enabled = false })"#
+        );
+    }
+
+    #[test]
+    fn temp_rule_expires_unless_reinstalled() {
+        let fields = [("workspace", RuleValue::Str("2 silent".into()))];
+        let lua = temp_rule_install_lua(
+            "r",
+            "initial_class",
+            "^x$",
+            &fields,
+            std::time::Duration::from_secs(30),
+        );
+        assert_eq!(
+            lua,
+            "encore_temp_rules = encore_temp_rules or {} \
+             local g = (encore_temp_rules[\"r\"] or 0) + 1 encore_temp_rules[\"r\"] = g \
+             hl.window_rule({ name = \"r\", enabled = true, match = { initial_class = \"^x$\" }, workspace = \"2 silent\" }) \
+             hl.timer(function() if encore_temp_rules[\"r\"] == g then \
+             hl.window_rule({ name = \"r\", enabled = false }) end end, { type = \"oneshot\", timeout = 30000 })"
+        );
+        // A zero expiry still makes a valid timer.
+        assert!(
+            temp_rule_install_lua("r", "class", "^x$", &[], std::time::Duration::ZERO)
+                .contains("timeout = 1 }")
+        );
     }
 
     #[test]

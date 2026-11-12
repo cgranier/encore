@@ -63,6 +63,28 @@ omarchy/           integration pieces: post-boot hook, autostart line
   until that browser has shown a window (up to 30 s), since Chromium drops
   a hand-off that arrives while it is still starting, and is launched once
   more if its own window does not appear within 10 s.
+- **Hand-off placement**: a window handed to a process that is already
+  running (a web app given to the browser launched just before it) is
+  mapped by that process, so the `exec` rules miss it. For each such launch
+  restore installs a temporary named window rule, through
+  `hl.window_rule({ name = "encore-handoff-<slot>-<fields>", match =
+  { initial_class = "^<escaped class>$" }, workspace = "N silent", … })`,
+  just before launching, and turns it off (`enabled = false`) as soon as the
+  window has been found or the 10 s waits have run out, on every path.
+  Hyprland then opens the window on its workspace directly, with no flash on
+  the workspace being looked at. The rule carries `workspace` (silent),
+  `float`, `size`, `move`/`center`, `maximize` and `fullscreen` from the same
+  source as the `exec` rules; `monitor` and `pin` are left to the existing
+  paths (not verifiable on a single monitor, and a pinned test window would
+  show on screen). A one-shot `hl.timer` set in the same eval turns the rule
+  off after 30 s in case encore is killed; a generation counter keeps a
+  stale timer from cutting short a newer rule of the same name. The slot is
+  an `flock` on `$XDG_RUNTIME_DIR/encore/handoff-rule-<n>.lock` (one per
+  concurrent restore, up to 8), and since redeclaring a rule by name merges
+  into its old fields, each name is only used with one set of fields: at
+  most 9 names per slot, which stay declared (off) until Hyprland reloads
+  its config. If the rule cannot be installed, the window is moved after it
+  maps as before, and the report says so.
 - **Environment**: capture records a few variables that browser launchers
   such as Arch's `/usr/bin/chromium` set before running the real binary
   (`CHROME_DESKTOP`, `CHROME_WRAPPER`, `CHROME_VERSION_EXTRA`), and restore
