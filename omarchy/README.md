@@ -1,10 +1,28 @@
 # Omarchy integration
 
-Nothing here is installed automatically. Once `encore` is on `PATH`:
+Neither the package nor a source build installs anything here on its own:
+the hook and the watcher unit are turned on by you. With the package
+installed (see the top-level README), the hook script is in
+`/usr/share/encore/omarchy/`:
+
+```
+omarchy hook install post-boot /usr/share/encore/omarchy/post-boot-restore.sh
+```
+
+From a source checkout, with `encore` on `PATH` (for example in
+`~/.local/bin`):
 
 ```
 omarchy hook install post-boot omarchy/post-boot-restore.sh
 ```
+
+`omarchy hook install` copies the script to
+`~/.config/omarchy/hooks/post-boot.d/post-boot-restore.sh`, so run it again
+after an upgrade that changes the script. The script calls `encore` through
+`PATH`; the hook runs from Hyprland's autostart with the login `PATH`,
+which includes `/usr/bin` (and `~/.local/bin`, after it). Leftover copies
+in `~/.local/bin` are therefore not used once the package is installed, but
+remove them anyway so `encore` means one thing in every shell.
 
 That restores the `last` layout at login and starts `encore watch`. What the
 restore reported (windows launched, skipped, moved, failed, workspaces
@@ -29,14 +47,28 @@ target is reached, so the unit can find Hyprland's sockets. Check with:
 systemctl --user show-environment | grep HYPRLAND_INSTANCE_SIGNATURE
 ```
 
-Install (edit `ExecStart` first if `encore` is not in `~/.local/bin`):
+With the package, the unit is `/usr/lib/systemd/user/encore-watch.service`
+(`ExecStart=/usr/bin/encore watch`). It is installed but not enabled:
 
 ```
-install -Dm644 omarchy/encore-watch.service ~/.config/systemd/user/encore-watch.service
 systemctl --user daemon-reload
 systemctl --user enable --now encore-watch.service
 journalctl --user -u encore-watch -f      # what it writes, and why it waits
 ```
+
+From a source checkout with `encore` in `~/.local/bin`, install a copy with
+`ExecStart` pointed there, then enable it the same way:
+
+```
+sed 's|^ExecStart=/usr/bin/encore |ExecStart=%h/.local/bin/encore |' omarchy/encore-watch.service \
+  | install -Dm644 /dev/stdin ~/.config/systemd/user/encore-watch.service
+systemctl --user daemon-reload
+systemctl --user enable --now encore-watch.service
+```
+
+A unit in `~/.config/systemd/user/` takes precedence over the packaged one
+of the same name, so remove that copy when moving to the package (see the
+top-level README).
 
 The post-boot hook sees the unit is enabled and does not start a second
 watcher. Without the unit, the hook starts the watcher itself and logs to
