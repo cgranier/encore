@@ -93,6 +93,20 @@ pkgbuild/          Arch package: PKGBUILD, desktop file, icon
   (`chromium`, not `chromium-browser`). Chromium blanks its own
   `/proc/<pid>/environ`, so they are read from its crash handler. Layouts
   saved before this get `CHROME_DESKTOP` from the saved class.
+- **Desktop entries**: AppImages (running from a temporary `/.mount_*`),
+  Flatpaks (argv from inside the sandbox) and Steam cannot be relaunched
+  from their command line. For these, capture finds the app's `.desktop`
+  entry (by the process's `APPIMAGE`, its `FLATPAK_ID` or `/.flatpak-info`,
+  then `StartupWMClass` or the file name against the window class) and
+  records its `Exec=` with field codes expanded under `launch.desktop`,
+  marked `relaunch`. Without an entry it falls back to the AppImage file
+  itself, `flatpak run <id>`, or `steam`. Steam games (class
+  `steam_app_<id>` or `SteamAppId`) are relaunched with
+  `steam steam://rungameid/<id>` (or a shortcut entry that runs it). Other
+  windows get their matching entry recorded with `relaunch` off, so their
+  command is unchanged; a `command` override still wins over everything.
+  Flatpak export directories are searched even when they are not in
+  `XDG_DATA_DIRS`.
 - Hyprland 0.56 routes the IPC command socket through its Lua API, so
   dispatches are sent as `eval return hl.dispatch(hl.dsp.exec_cmd("…"))`.
   JSON queries (`j/clients`) still work as before.
@@ -136,8 +150,9 @@ encore watch [--debounce s]     keep `last` current; exits when Hyprland does
       cleanly from the power menu so they save their own state first
 - [ ] mark Chromium-family profiles as cleanly exited before relaunch, so
       the browser restores its tabs without the "restore pages?" prompt
-- [ ] relaunch through the desktop entry when the command line cannot be
-      replayed (Steam, AppImages, Flatpaks)
+- [x] relaunch through the desktop entry when the command line cannot be
+      replayed (Steam, AppImages, Flatpaks; not yet exercised on a live
+      session)
 
 The last three are borrowed from
 [omarchy-last-session](https://github.com/asmyshlyaev177/omarchy-last-session).
