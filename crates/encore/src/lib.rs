@@ -9,6 +9,7 @@ pub mod config;
 pub mod guard;
 pub mod hypr;
 pub mod model;
+pub mod new_window;
 pub mod restore;
 pub mod store;
 pub mod terminal;

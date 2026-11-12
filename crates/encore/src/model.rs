@@ -108,6 +108,19 @@ pub struct Launch {
     /// saved before it was recorded.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    /// Set by capture on a `secondary` window of an app that can be asked
+    /// for another window (see [`crate::new_window`]): the relaunch runs
+    /// this instead of `argv`, after the process's first window is up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_window: Option<NewWindow>,
+}
+
+/// A command that asks an app for one more window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewWindow {
+    /// e.g. `["nautilus", "--new-window"]`. Opens a plain new window: what
+    /// the window showed is not known per window at capture.
+    pub argv: Vec<String>,
 }
 
 /// What ran inside a terminal window at capture.
@@ -145,8 +158,12 @@ pub struct ForegroundProcess {
 impl Launch {
     /// The argv a relaunch runs: `argv`, adjusted per window for terminals
     /// (shell directory, optional foreground program) and browsers (this
-    /// window's `--app=`, or none for a normal window).
+    /// window's `--app=`, or none for a normal window), or the app's
+    /// new-window command.
     pub fn effective_argv(&self) -> Vec<String> {
+        if let Some(n) = &self.new_window {
+            return n.argv.clone();
+        }
         if let Some(t) = &self.terminal {
             let run = t
                 .foreground
@@ -413,6 +430,33 @@ mod tests {
             .insert("CHROME_DESKTOP".into(), "chromium.desktop".into());
         let back: Layout = serde_json::from_str(&serde_json::to_string(&layout).unwrap()).unwrap();
         assert_eq!(back.windows[0].launch.env, layout.windows[0].launch.env);
+    }
+
+    #[test]
+    fn new_window_command_round_trips_and_stays_out_when_unset() {
+        let mut layout: Layout = serde_json::from_str(OLD_LAYOUT).unwrap();
+        assert!(!serde_json::to_string(&layout)
+            .unwrap()
+            .contains("new_window"));
+        let w = &mut layout.windows[0];
+        w.secondary = true;
+        w.launch.new_window = Some(NewWindow {
+            argv: vec!["nautilus".into(), "--new-window".into()],
+        });
+        let json = serde_json::to_string(&layout).unwrap();
+        assert!(json.contains(r#""new_window":{"argv":["nautilus","--new-window"]}"#));
+        let back: Layout = serde_json::from_str(&json).unwrap();
+        let w = &back.windows[0];
+        assert_eq!(w.launch.new_window, layout.windows[0].launch.new_window);
+        // It replaces argv; cwd and env stay.
+        assert_eq!(
+            w.shell_command().as_deref(),
+            Some("cd /home/u && exec nautilus --new-window")
+        );
+        // A command override still wins.
+        let mut w = w.clone();
+        w.launch.command = Some("nautilus -w /tmp".into());
+        assert_eq!(w.shell_command().as_deref(), Some("nautilus -w /tmp"));
     }
 
     #[test]
