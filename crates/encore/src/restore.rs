@@ -42,6 +42,10 @@ pub struct Options {
     /// Afterwards, rebuild the tiling of the dwindle workspaces that got
     /// windows so that tiled windows get their saved position and size.
     pub arrange: bool,
+    /// Also rebuild the workspace being looked at (the focused monitor's
+    /// active one). Planned and unit-tested but not yet run on a live
+    /// screen, so off by default.
+    pub arrange_on_screen: bool,
 }
 
 impl Default for Options {
@@ -52,6 +56,7 @@ impl Default for Options {
             missing_only: false,
             fixup: Duration::from_secs(20),
             arrange: true,
+            arrange_on_screen: false,
         }
     }
 }
@@ -386,7 +391,7 @@ pub fn restore(layout: &Layout, opts: &Options) -> Result<Report> {
         let resolved = fix_placement(layout, &launched, before, opts.fixup, &mut report);
         if opts.arrange && !launched.is_empty() {
             assigned.extend(resolved);
-            arrange(layout, &launched, &assigned, &mut report);
+            arrange(layout, &launched, &assigned, opts.arrange_on_screen, &mut report);
         }
     }
     Ok(report)
@@ -483,7 +488,7 @@ fn same_workspace(w: &WindowEntry, id: i32, name: &str) -> bool {
 /// Rebuild the tiling of every workspace that got a tiled window, so that
 /// the tiled windows match their saved geometry. Only acts on dwindle
 /// workspaces that are not on screen; see [`crate::tiling`] for how.
-fn arrange(layout: &Layout, launched: &[&WindowEntry], assigned: &[(usize, String)], report: &mut Report) {
+fn arrange(layout: &Layout, launched: &[&WindowEntry], assigned: &[(usize, String)], on_screen: bool, report: &mut Report) {
     let mut targets: Vec<(i32, String)> = Vec::new();
     for w in launched.iter().filter(|w| !w.floating) {
         let key = (w.workspace_id, w.workspace_name.clone());
@@ -504,7 +509,7 @@ fn arrange(layout: &Layout, launched: &[&WindowEntry], assigned: &[(usize, Strin
     };
     for (id, name) in targets {
         let ws = format!("workspace {}", if id >= 0 { id.to_string() } else { name.clone() });
-        match arrange_workspace(layout, id, &name, assigned, &cfg) {
+        match arrange_workspace(layout, id, &name, assigned, &cfg, on_screen) {
             Ok((done, off)) => {
                 report.arranged.push((ws.clone(), done));
                 for (label, why) in off {
@@ -524,6 +529,7 @@ fn arrange_workspace(
     name: &str,
     assigned: &[(usize, String)],
     cfg: &tiling::DwindleConfig,
+    on_screen: bool,
 ) -> Result<(String, Vec<(String, String)>), String> {
     let saved: Vec<usize> = (0..layout.windows.len())
         .filter(|&i| {
@@ -555,6 +561,11 @@ fn arrange_workspace(
         // goes next to the window under the pointer; anywhere else next to
         // the oldest node of the tree.
         let shown = monitors.iter().find(|m| m.focused && m.active_workspace.id == ws.id);
+        if shown.is_some() && !on_screen {
+            return Err("it is the workspace on screen; rebuilding it there is not verified live yet \
+                        (--arrange-on-screen turns it on)"
+                .into());
+        }
         let live: Vec<&Client> =
             clients.iter().filter(|c| c.mapped && !c.floating && c.workspace.id == ws.id).collect();
         if live.iter().any(|c| !c.grouped.is_empty()) {
