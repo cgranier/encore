@@ -382,6 +382,7 @@ pub fn snapshot_with(name: &str, cfg: &Config) -> Result<Layout> {
                 appimage: vars.get("APPIMAGE").map(String::as_str),
                 flatpak_id: flatpak_id.as_deref(),
                 steam_app_id: vars.get("SteamAppId").map(String::as_str),
+                dbus_service: launch.argv.iter().any(|a| a == "--gapplication-service"),
             };
             let entries = desktop_entries.get_or_insert_with(desktop::load_entries);
             launch.desktop = desktop::resolve(&facts, entries);

@@ -620,10 +620,13 @@ impl<'a> Expect<'a> {
         Expect {
             class: &w.class,
             initial_class: &w.initial_class,
-            // Not with a command override: argv is not what runs then.
-            exe: (any_window_of_exe && w.launch.command.is_none())
-                .then(|| w.launch.argv.first().map(String::as_str))
-                .flatten(),
+            // Not with a command override or through a desktop entry: argv
+            // is not what runs then.
+            exe: (any_window_of_exe
+                && w.launch.command.is_none()
+                && !w.launch.desktop.as_ref().is_some_and(|d| d.relaunch))
+            .then(|| w.launch.argv.first().map(String::as_str))
+            .flatten(),
         }
     }
 }
@@ -1010,6 +1013,11 @@ impl CleanExit {
             return;
         };
         if !self.done.insert(dir.clone()) {
+            return;
+        }
+        // The browser is already up (`--missing`, or a web app of a running
+        // browser): nothing to do, and nothing to report.
+        if crate::profile::browser_running(&dir, home) {
             return;
         }
         let program = argv.first().map(String::as_str).unwrap_or("");

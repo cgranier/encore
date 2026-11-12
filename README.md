@@ -104,7 +104,10 @@ pkgbuild/          Arch package: PKGBUILD, desktop file, icon
   `steam_app_<id>` or `SteamAppId`) are relaunched with
   `steam steam://rungameid/<id>` (or a shortcut entry that runs it). Other
   windows get their matching entry recorded with `relaunch` off, so their
-  command is unchanged; a `command` override still wins over everything.
+  command is unchanged, except an app started by D-Bus activation
+  (`--gapplication-service`, e.g. Nautilus opened from another app), whose
+  command line would show no window; a `command` override still wins over
+  everything.
   Flatpak export directories are searched even when they are not in
   `XDG_DATA_DIRS`.
 - **Clean exit**: before the first launch of each browser user-data
@@ -112,7 +115,9 @@ pkgbuild/          Arch package: PKGBUILD, desktop file, icon
   browser's default under `~/.config`), restore sets `profile.exit_type` to
   `Normal` in every profile's `Preferences` (it is `Crashed` after a reboot,
   logout or crash), so the browser reopens its tabs without the "Restore
-  pages?" prompt. Nothing is touched while a browser uses that directory
+  pages?" prompt. Only profiles set to "Continue where you left off" are
+  marked; with another startup setting the prompt is the way back to the
+  tabs and is kept. Nothing is touched while a browser uses that directory
   (a live `SingletonLock`, or a running browser process with that
   directory); files that do not parse are left alone; the write is atomic
   and keeps the file's permissions. `--dry-run` only reports it. Turn it

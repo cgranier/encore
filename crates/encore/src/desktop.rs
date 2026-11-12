@@ -221,8 +221,9 @@ pub fn expand_exec(e: &DesktopEntry) -> Option<Vec<String>> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DesktopKind {
-    /// An ordinary app whose argv replays fine; its entry was found by
-    /// window class and is recorded for the UI only.
+    /// An ordinary app, its entry found by window class. Recorded for the
+    /// UI only, except for a process started by D-Bus activation, which is
+    /// relaunched through it.
     Class,
     /// An AppImage: relaunched through its entry, or the image file.
     AppImage,
@@ -321,6 +322,10 @@ pub struct WindowFacts<'a> {
     pub flatpak_id: Option<&'a str>,
     /// The process's `SteamAppId`.
     pub steam_app_id: Option<&'a str>,
+    /// The process was started by D-Bus activation
+    /// (`--gapplication-service`): run again, that command line waits for
+    /// an activation and shows no window.
+    pub dbus_service: bool,
 }
 
 /// The Flatpak app id of the Steam client.
@@ -423,7 +428,10 @@ fn exec_has_word(e: &DesktopEntry, word: &str) -> bool {
 /// 4. the Steam client (class `steam`, or a program from Steam's runtime):
 ///    its entry by class, else `steam`.
 ///
-/// Any other window gets its entry by class with `relaunch` off, or `None`.
+/// Any other window gets its entry by class, or `None`, with `relaunch` off
+/// unless the process was started by D-Bus activation (`dbus_service`: a
+/// GTK app such as Nautilus opened from another app), whose command line
+/// would start a service that shows no window.
 pub fn resolve(w: &WindowFacts, entries: &[DesktopEntry]) -> Option<DesktopLaunch> {
     let all: Vec<&DesktopEntry> = entries.iter().filter(|e| launchable(e)).collect();
     let classes = [w.class, w.initial_class];
@@ -515,7 +523,7 @@ pub fn resolve(w: &WindowFacts, entries: &[DesktopEntry]) -> Option<DesktopLaunc
     }
 
     by_class(&all, w.class, w.initial_class)
-        .and_then(|e| DesktopLaunch::from_entry(DesktopKind::Class, e, false))
+        .and_then(|e| DesktopLaunch::from_entry(DesktopKind::Class, e, w.dbus_service))
 }
 
 /// The app name in a Flatpak sandbox's `/.flatpak-info`
@@ -929,6 +937,29 @@ mod tests {
             steam_app_id: Some("0"),
             ..facts("other", &["/x/y"])
         };
+        assert_eq!(resolve(&w, &[]), None);
+    }
+
+    #[test]
+    fn dbus_activated_app_relaunches_through_its_entry() {
+        let es = [entry(
+            "org.gnome.Nautilus",
+            "[Desktop Entry]\nType=Application\nName=Files\nExec=nautilus --new-window %U\nDBusActivatable=true\n",
+        )];
+        // Started from a launcher: argv replays, the entry is only recorded.
+        let plain = facts("org.gnome.Nautilus", &["/usr/bin/nautilus"]);
+        let d = resolve(&plain, &es).unwrap();
+        assert_eq!((d.kind, d.relaunch), (DesktopKind::Class, false));
+        // Started by D-Bus activation: `nautilus --gapplication-service`
+        // would show no window.
+        let w = WindowFacts {
+            dbus_service: true,
+            ..plain
+        };
+        let d = resolve(&w, &es).unwrap();
+        assert_eq!((d.kind, d.relaunch), (DesktopKind::Class, true));
+        assert_eq!(d.shell_command().as_deref(), Some("nautilus --new-window"));
+        // Without an entry there is nothing better than the argv.
         assert_eq!(resolve(&w, &[]), None);
     }
 
