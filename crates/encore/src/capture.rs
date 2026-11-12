@@ -6,6 +6,7 @@
 
 use crate::browser::{self, BrowserWindow};
 use crate::config::Config;
+use crate::desktop::{self, DesktopEntry, WindowFacts};
 use crate::hypr;
 use crate::model::{
     ForegroundProcess, Launch, Layout, MonitorInfo, TerminalHint, WindowEntry, SCHEMA,
@@ -178,15 +179,22 @@ pub fn build_hint(
 /// the browser's windows on Wayland.
 pub const CAPTURED_ENV: &[&str] = &["CHROME_DESKTOP", "CHROME_WRAPPER", "CHROME_VERSION_EXTRA"];
 
+/// Environment variables read only to find a window's desktop entry (see
+/// [`crate::desktop::resolve`]); never set on relaunch.
+pub const DESKTOP_ENV: &[&str] = &["APPIMAGE", "FLATPAK_ID", "SteamAppId"];
+
 /// The [`CAPTURED_ENV`] variables in raw `/proc/<pid>/environ` bytes.
 pub fn pick_env(raw: &[u8]) -> BTreeMap<String, String> {
+    pick_vars(raw, CAPTURED_ENV)
+}
+
+/// The variables named in `names` in raw `/proc/<pid>/environ` bytes.
+pub fn pick_vars(raw: &[u8], names: &[&str]) -> BTreeMap<String, String> {
     raw.split(|b| *b == 0)
         .filter_map(|kv| {
             let kv = std::str::from_utf8(kv).ok()?;
             let (k, v) = kv.split_once('=')?;
-            CAPTURED_ENV
-                .contains(&k)
-                .then(|| (k.to_string(), v.to_string()))
+            names.contains(&k).then(|| (k.to_string(), v.to_string()))
         })
         .collect()
 }
@@ -210,18 +218,23 @@ pub fn crashpad_handler_pid<'a>(children: impl IntoIterator<Item = &'a [String]>
     })
 }
 
-/// [`CAPTURED_ENV`] of process `pid`; for a process whose environment is
-/// blank, that of its crash handler.
-fn read_env(pid: i32) -> BTreeMap<String, String> {
+/// Raw `/proc/<pid>/environ` of process `pid`; for a process whose
+/// environment is blank, that of its crash handler.
+fn read_environ(pid: i32) -> Vec<u8> {
     let raw = fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
     if !environ_blank(&raw) {
-        return pick_env(&raw);
+        return raw;
     }
     let children = read_children(pid);
     crashpad_handler_pid(children.iter().map(|c| c.argv.as_slice()))
         .and_then(|h| fs::read(format!("/proc/{h}/environ")).ok())
-        .map(|raw| pick_env(&raw))
         .unwrap_or_default()
+}
+
+/// The Flatpak app a process runs in, from its sandbox's `/.flatpak-info`.
+fn read_flatpak_app(pid: i32) -> Option<String> {
+    let text = fs::read_to_string(format!("/proc/{pid}/root/.flatpak-info")).ok()?;
+    desktop::flatpak_info_app(&text)
 }
 
 /// Web app URLs from the desktop files in the XDG data directories.
@@ -327,17 +340,19 @@ pub fn snapshot_with(name: &str, cfg: &Config) -> Result<Layout> {
     };
 
     let mut desktop_urls: Option<Vec<String>> = None;
-    let mut envs: HashMap<i32, BTreeMap<String, String>> = HashMap::new();
+    let mut desktop_entries: Option<Vec<DesktopEntry>> = None;
+    let mut envs: HashMap<i32, Vec<u8>> = HashMap::new();
     let mut windows = Vec::new();
     for c in clients {
         if !should_capture(&c, cfg) {
             continue;
         }
         let exe = read_exe(c.pid);
+        let environ = envs.entry(c.pid).or_insert_with(|| read_environ(c.pid));
         let mut launch = Launch {
             argv: read_argv(c.pid),
             cwd: read_cwd(c.pid),
-            env: envs.entry(c.pid).or_insert_with(|| read_env(c.pid)).clone(),
+            env: pick_env(environ),
             ..Default::default()
         };
         let program_names: Vec<&str> = launch
@@ -353,6 +368,22 @@ pub fn snapshot_with(name: &str, cfg: &Config) -> Result<Layout> {
         } else if browser::is_chromium_browser(&program_names) {
             let urls = desktop_urls.get_or_insert_with(read_desktop_webapp_urls);
             launch.browser = Some(browser::classify(&c.class, &launch.argv, urls));
+        } else {
+            let vars = pick_vars(environ, DESKTOP_ENV);
+            let flatpak_id = vars
+                .get("FLATPAK_ID")
+                .cloned()
+                .or_else(|| read_flatpak_app(c.pid));
+            let facts = WindowFacts {
+                class: &c.class,
+                initial_class: &c.initial_class,
+                programs: &program_names,
+                appimage: vars.get("APPIMAGE").map(String::as_str),
+                flatpak_id: flatpak_id.as_deref(),
+                steam_app_id: vars.get("SteamAppId").map(String::as_str),
+            };
+            let entries = desktop_entries.get_or_insert_with(desktop::load_entries);
+            launch.desktop = desktop::resolve(&facts, entries);
         }
         let tiled_layout = layouts
             .iter()
