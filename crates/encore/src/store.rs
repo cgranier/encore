@@ -70,7 +70,9 @@ pub fn ensure_dir(dir: &Path) -> Result<()> {
 pub fn validate(name: &str) -> Result<()> {
     if name.is_empty()
         || name.len() > 64
-        || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     {
         return Err(anyhow!(
             "layout name `{name}` must be 1-64 characters of [A-Za-z0-9_-]"
@@ -127,7 +129,11 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     // Launch commands can carry anything that was on an app's command line,
     // so the file is created 0600 rather than chmod-ed after the write.
     let result = (|| -> std::io::Result<()> {
-        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         fs::rename(&tmp, path)
@@ -152,7 +158,11 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 pub fn rotate_backups(dir: &Path, now: SystemTime) -> Result<()> {
     for n in (1..=BACKUPS).rev() {
         let dst = path_in(dir, &backup_name(n))?;
-        let src = if n == 1 { path_in(dir, AUTO)? } else { path_in(dir, &backup_name(n - 1))? };
+        let src = if n == 1 {
+            path_in(dir, AUTO)?
+        } else {
+            path_in(dir, &backup_name(n - 1))?
+        };
         if !src.exists() || !older_than(&dst, now, BACKUP_SPACING[n - 1]) {
             continue;
         }
@@ -216,18 +226,25 @@ pub fn list() -> Result<Vec<Layout>> {
 
 pub fn list_in(dir: &Path) -> Result<Vec<Layout>> {
     let mut out = Vec::new();
-    let Ok(entries) = fs::read_dir(dir) else { return Ok(out) };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Ok(out);
+    };
     for entry in entries {
         let path = entry?.path();
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
         // Only files `load` can open by name are listed, under that name.
-        let Some(name) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+        let Some(name) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
         if validate(name).is_err() {
             continue;
         }
-        match fs::read(&path).map_err(anyhow::Error::from).and_then(|b| decode(&b)) {
+        match fs::read(&path)
+            .map_err(anyhow::Error::from)
+            .and_then(|b| decode(&b))
+        {
             Ok(mut layout) => {
                 layout.name = name.to_string();
                 out.push(layout)
@@ -287,7 +304,10 @@ pub(crate) mod testutil {
             at: [0, 0],
             size: [800, 600],
             pid,
-            launch: Launch { argv: vec![class.into()], ..Default::default() },
+            launch: Launch {
+                argv: vec![class.into()],
+                ..Default::default()
+            },
             secondary: false,
             disabled: false,
             tiled_layout: None,
@@ -301,7 +321,11 @@ pub(crate) mod testutil {
             name: name.into(),
             saved_at: chrono::Utc::now(),
             monitors: Vec::new(),
-            windows: classes.iter().enumerate().map(|(i, c)| window(c, 100 + i as i32)).collect(),
+            windows: classes
+                .iter()
+                .enumerate()
+                .map(|(i, c)| window(c, 100 + i as i32))
+                .collect(),
         }
     }
 }
@@ -334,7 +358,10 @@ mod tests {
             state_dir_from(Some("relative".into()), Some("/home/u".into())),
             PathBuf::from("/home/u/.local/state/encore")
         );
-        assert_eq!(state_dir_from(None, Some("/home/u".into())), PathBuf::from("/home/u/.local/state/encore"));
+        assert_eq!(
+            state_dir_from(None, Some("/home/u".into())),
+            PathBuf::from("/home/u/.local/state/encore")
+        );
     }
 
     #[test]
@@ -417,7 +444,10 @@ mod tests {
         save_in(dir, &layout("work", &["a"])).unwrap();
         save_in(dir, &layout("work", &["b"])).unwrap();
         save_in(dir, &layout(AUTO, &["a"])).unwrap();
-        assert!(!dir.join("last-1.json").exists(), "nothing to rotate on the first save");
+        assert!(
+            !dir.join("last-1.json").exists(),
+            "nothing to rotate on the first save"
+        );
         save_in(dir, &layout(AUTO, &["b"])).unwrap();
         let mut names: Vec<_> = list_in(dir).unwrap().into_iter().map(|l| l.name).collect();
         names.sort();
@@ -466,9 +496,15 @@ mod tests {
             while t < bad_start + guaranteed {
                 save_at(dir, &layout(AUTO, &["bad"]), t0 + Duration::from_secs(t)).unwrap();
                 let good = (1..=BACKUPS).any(|n| {
-                    load_in(dir, &backup_name(n)).map(|l| l.windows[0].class == "good").unwrap_or(false)
+                    load_in(dir, &backup_name(n))
+                        .map(|l| l.windows[0].class == "good")
+                        .unwrap_or(false)
                 });
-                assert!(good, "phase {phase}: no good generation {}s into the burst", t - bad_start);
+                assert!(
+                    good,
+                    "phase {phase}: no good generation {}s into the burst",
+                    t - bad_start
+                );
                 t += 30;
             }
         }

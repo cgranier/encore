@@ -44,7 +44,9 @@ const BROWSERS: &[&str] = &[
 ];
 
 pub fn is_chromium_browser(program_names: &[&str]) -> bool {
-    program_names.iter().any(|n| BROWSERS.contains(&crate::terminal::basename(n)))
+    program_names
+        .iter()
+        .any(|n| BROWSERS.contains(&crate::terminal::basename(n)))
 }
 
 /// Where a web app URL came from, most exact first.
@@ -103,11 +105,18 @@ pub fn parse_app_class(class: &str) -> Option<AppClass<'_>> {
     if app_name.is_empty() || profile.is_empty() {
         return None;
     }
-    let is_url_app = app_name
-        .split_once('_')
-        .is_some_and(|(host, _)| !host.is_empty() && host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-'));
+    let is_url_app = app_name.split_once('_').is_some_and(|(host, _)| {
+        !host.is_empty()
+            && host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+    });
     if is_url_app || is_app_id(app_name) {
-        Some(AppClass { prefix, app_name, profile })
+        Some(AppClass {
+            prefix,
+            app_name,
+            profile,
+        })
     } else {
         None
     }
@@ -137,10 +146,20 @@ pub fn app_name_for_url(url: &str) -> Option<String> {
     }
     let after = &rest[end..];
     let path_end = after.find(['?', '#']).unwrap_or(after.len());
-    let path = if after[..path_end].is_empty() { "/" } else { &after[..path_end] };
+    let path = if after[..path_end].is_empty() {
+        "/"
+    } else {
+        &after[..path_end]
+    };
     let path: String = path
         .chars()
-        .map(|c| if "/\\:*?\"<>|".contains(c) || c.is_control() { '_' } else { c })
+        .map(|c| {
+            if "/\\:*?\"<>|".contains(c) || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
         .collect();
     Some(format!("{}_{path}", host.to_ascii_lowercase()))
 }
@@ -162,8 +181,12 @@ pub fn desktop_webapp_url(desktop: &str) -> Option<String> {
     if let Some(url) = args.iter().find_map(|a| a.strip_prefix("--app=")) {
         return Some(url.to_string());
     }
-    let launcher = args.iter().position(|a| crate::terminal::basename(a) == "omarchy-launch-webapp")?;
-    args.get(launcher + 1).filter(|u| u.contains("://")).cloned()
+    let launcher = args
+        .iter()
+        .position(|a| crate::terminal::basename(a) == "omarchy-launch-webapp")?;
+    args.get(launcher + 1)
+        .filter(|u| u.contains("://"))
+        .cloned()
 }
 
 /// Split a desktop-entry `Exec` value: double quotes group, backslash escapes
@@ -213,10 +236,17 @@ pub fn classify(class: &str, process_argv: &[String], desktop_urls: &[String]) -
     };
     let profile = (app.profile != "Default").then(|| app.profile.to_string());
     if is_app_id(app.app_name) {
-        return BrowserWindow::InstalledApp { app_id: app.app_name.to_string(), profile };
+        return BrowserWindow::InstalledApp {
+            app_id: app.app_name.to_string(),
+            profile,
+        };
     }
     let encodes_to_class = |url: &&String| app_name_for_url(url).as_deref() == Some(app.app_name);
-    let from_process: Vec<String> = process_argv.iter().filter_map(|a| a.strip_prefix("--app=")).map(str::to_string).collect();
+    let from_process: Vec<String> = process_argv
+        .iter()
+        .filter_map(|a| a.strip_prefix("--app="))
+        .map(str::to_string)
+        .collect();
     let (url, url_source) = if let Some(u) = from_process.iter().find(encodes_to_class) {
         (u.clone(), UrlSource::Process)
     } else if let Some(u) = desktop_urls.iter().find(encodes_to_class) {
@@ -227,7 +257,11 @@ pub fn classify(class: &str, process_argv: &[String], desktop_urls: &[String]) -
             None => return BrowserWindow::Normal,
         }
     };
-    BrowserWindow::WebApp { url, url_source, profile }
+    BrowserWindow::WebApp {
+        url,
+        url_source,
+        profile,
+    }
 }
 
 /// The argv that reopens one window: the browser's argv without any
@@ -240,7 +274,11 @@ pub fn relaunch_argv(argv: &[String], window: &BrowserWindow) -> Vec<String> {
     let mut out = vec![program.clone()];
     out.extend(
         args.iter()
-            .filter(|a| !a.starts_with("--app=") && !a.starts_with("--app-id=") && !(!a.starts_with('-') && a.contains("://")))
+            .filter(|a| {
+                !a.starts_with("--app=")
+                    && !a.starts_with("--app-id=")
+                    && !(!a.starts_with('-') && a.contains("://"))
+            })
             .cloned(),
     );
     let profile = match window {
@@ -277,26 +315,44 @@ mod tests {
         assert!(is_chromium_browser(&["/opt/brave.com/brave/brave"]));
         assert!(is_chromium_browser(&["/opt/microsoft/msedge/msedge"]));
         assert!(is_chromium_browser(&["/opt/vivaldi/vivaldi-bin"]));
-        assert!(!is_chromium_browser(&["/usr/lib/claude-desktop/claude-desktop"]));
+        assert!(!is_chromium_browser(&[
+            "/usr/lib/claude-desktop/claude-desktop"
+        ]));
         assert!(!is_chromium_browser(&["/opt/Grok Bot/grok-bot"]));
-        assert!(!is_chromium_browser(&["/usr/lib/electron36/electron", "/usr/lib/code/out/cli.js"]));
+        assert!(!is_chromium_browser(&[
+            "/usr/lib/electron36/electron",
+            "/usr/lib/code/out/cli.js"
+        ]));
     }
 
     #[test]
     fn app_class_parsing() {
         assert_eq!(
             parse_app_class("chrome-x.com__-Default"),
-            Some(AppClass { prefix: "chrome", app_name: "x.com__", profile: "Default" })
+            Some(AppClass {
+                prefix: "chrome",
+                app_name: "x.com__",
+                profile: "Default"
+            })
         );
         assert_eq!(
-            parse_app_class("brave-discord.com__channels_@me-Profile 1").map(|a| (a.app_name, a.profile)),
+            parse_app_class("brave-discord.com__channels_@me-Profile 1")
+                .map(|a| (a.app_name, a.profile)),
             Some(("discord.com__channels_@me", "Profile 1"))
         );
         assert_eq!(
             parse_app_class("chrome-abcdefghijklmnopabcdefghijklmnop-Default").map(|a| a.app_name),
             Some("abcdefghijklmnopabcdefghijklmnop")
         );
-        for normal in ["chromium", "Chromium", "google-chrome", "brave-browser", "microsoft-edge", "Vivaldi-stable", "chromium-browser"] {
+        for normal in [
+            "chromium",
+            "Chromium",
+            "google-chrome",
+            "brave-browser",
+            "microsoft-edge",
+            "Vivaldi-stable",
+            "chromium-browser",
+        ] {
             assert_eq!(parse_app_class(normal), None, "{normal}");
         }
     }
@@ -304,29 +360,60 @@ mod tests {
     #[test]
     fn url_to_class_encoding() {
         // Matches what Chromium and the Omarchy desktop files produce.
-        assert_eq!(app_name_for_url("https://x.com/").as_deref(), Some("x.com__"));
-        assert_eq!(app_name_for_url("https://maps.google.com").as_deref(), Some("maps.google.com__"));
-        assert_eq!(app_name_for_url("https://discord.com/channels/@me").as_deref(), Some("discord.com__channels_@me"));
-        assert_eq!(app_name_for_url("https://App.Hey.com:443/x?y=1#z").as_deref(), Some("app.hey.com__x"));
+        assert_eq!(
+            app_name_for_url("https://x.com/").as_deref(),
+            Some("x.com__")
+        );
+        assert_eq!(
+            app_name_for_url("https://maps.google.com").as_deref(),
+            Some("maps.google.com__")
+        );
+        assert_eq!(
+            app_name_for_url("https://discord.com/channels/@me").as_deref(),
+            Some("discord.com__channels_@me")
+        );
+        assert_eq!(
+            app_name_for_url("https://App.Hey.com:443/x?y=1#z").as_deref(),
+            Some("app.hey.com__x")
+        );
         assert_eq!(app_name_for_url("not a url"), None);
     }
 
     #[test]
     fn class_to_url_decoding_is_lossy() {
-        assert_eq!(url_from_app_name("x.com__").as_deref(), Some("https://x.com/"));
-        assert_eq!(url_from_app_name("discord.com__channels_@me").as_deref(), Some("https://discord.com/channels/@me"));
+        assert_eq!(
+            url_from_app_name("x.com__").as_deref(),
+            Some("https://x.com/")
+        );
+        assert_eq!(
+            url_from_app_name("discord.com__channels_@me").as_deref(),
+            Some("https://discord.com/channels/@me")
+        );
         // An underscore in the original path cannot be told apart from `/`.
-        assert_eq!(url_from_app_name("example.com__a_b").as_deref(), Some("https://example.com/a/b"));
+        assert_eq!(
+            url_from_app_name("example.com__a_b").as_deref(),
+            Some("https://example.com/a/b")
+        );
     }
 
     #[test]
     fn desktop_file_urls() {
         let omarchy = "[Desktop Entry]\nName=X\nExec=omarchy-launch-webapp https://x.com/\nStartupWMClass=chrome-x.com__-Default\n";
-        assert_eq!(desktop_webapp_url(omarchy).as_deref(), Some("https://x.com/"));
-        let quoted = "[Desktop Entry]\nExec=omarchy-launch-webapp \"https://teams.cloud.microsoft/\"\n";
-        assert_eq!(desktop_webapp_url(quoted).as_deref(), Some("https://teams.cloud.microsoft/"));
+        assert_eq!(
+            desktop_webapp_url(omarchy).as_deref(),
+            Some("https://x.com/")
+        );
+        let quoted =
+            "[Desktop Entry]\nExec=omarchy-launch-webapp \"https://teams.cloud.microsoft/\"\n";
+        assert_eq!(
+            desktop_webapp_url(quoted).as_deref(),
+            Some("https://teams.cloud.microsoft/")
+        );
         let plain = "[Desktop Entry]\nExec=chromium --new-window --app=https://a.example/x %U\n";
-        assert_eq!(desktop_webapp_url(plain).as_deref(), Some("https://a.example/x"));
+        assert_eq!(
+            desktop_webapp_url(plain).as_deref(),
+            Some("https://a.example/x")
+        );
         let handler = "[Desktop Entry]\nExec=omarchy-webapp-handler-hey %u\n";
         assert_eq!(desktop_webapp_url(handler), None);
         let action_only = "[Desktop Entry]\nExec=foo\n\n[Desktop Action new]\nExec=chromium --app=https://b.example/\n";
@@ -335,40 +422,89 @@ mod tests {
 
     #[test]
     fn classify_prefers_exact_sources() {
-        let argv = v(&["/usr/lib/chromium/chromium", "--ozone-platform=wayland", "--app=https://x.com/"]);
-        let desktop = v(&["https://maps.google.com/", "https://discord.com/channels/@me"]);
+        let argv = v(&[
+            "/usr/lib/chromium/chromium",
+            "--ozone-platform=wayland",
+            "--app=https://x.com/",
+        ]);
+        let desktop = v(&[
+            "https://maps.google.com/",
+            "https://discord.com/channels/@me",
+        ]);
         assert_eq!(classify("chromium", &argv, &desktop), BrowserWindow::Normal);
         assert_eq!(
             classify("chrome-x.com__-Default", &argv, &desktop),
-            BrowserWindow::WebApp { url: "https://x.com/".into(), url_source: UrlSource::Process, profile: None }
+            BrowserWindow::WebApp {
+                url: "https://x.com/".into(),
+                url_source: UrlSource::Process,
+                profile: None
+            }
         );
         assert_eq!(
             classify("chrome-discord.com__channels_@me-Default", &argv, &desktop),
-            BrowserWindow::WebApp { url: "https://discord.com/channels/@me".into(), url_source: UrlSource::Desktop, profile: None }
+            BrowserWindow::WebApp {
+                url: "https://discord.com/channels/@me".into(),
+                url_source: UrlSource::Desktop,
+                profile: None
+            }
         );
         assert_eq!(
             classify("chrome-app.hey.com__-Profile 2", &argv, &desktop),
-            BrowserWindow::WebApp { url: "https://app.hey.com/".into(), url_source: UrlSource::Class, profile: Some("Profile 2".into()) }
+            BrowserWindow::WebApp {
+                url: "https://app.hey.com/".into(),
+                url_source: UrlSource::Class,
+                profile: Some("Profile 2".into())
+            }
         );
         assert_eq!(
-            classify("chrome-abcdefghijklmnopabcdefghijklmnop-Default", &argv, &desktop),
-            BrowserWindow::InstalledApp { app_id: "abcdefghijklmnopabcdefghijklmnop".into(), profile: None }
+            classify(
+                "chrome-abcdefghijklmnopabcdefghijklmnop-Default",
+                &argv,
+                &desktop
+            ),
+            BrowserWindow::InstalledApp {
+                app_id: "abcdefghijklmnopabcdefghijklmnop".into(),
+                profile: None
+            }
         );
     }
 
     #[test]
     fn per_window_commands() {
-        let argv = v(&["/usr/lib/chromium/chromium", "--ozone-platform=wayland", "--app=https://x.com/", "https://example.org/"]);
-        assert_eq!(relaunch_argv(&argv, &BrowserWindow::Normal), v(&["/usr/lib/chromium/chromium", "--ozone-platform=wayland"]));
-        let maps = BrowserWindow::WebApp { url: "https://maps.google.com/".into(), url_source: UrlSource::Desktop, profile: None };
+        let argv = v(&[
+            "/usr/lib/chromium/chromium",
+            "--ozone-platform=wayland",
+            "--app=https://x.com/",
+            "https://example.org/",
+        ]);
+        assert_eq!(
+            relaunch_argv(&argv, &BrowserWindow::Normal),
+            v(&["/usr/lib/chromium/chromium", "--ozone-platform=wayland"])
+        );
+        let maps = BrowserWindow::WebApp {
+            url: "https://maps.google.com/".into(),
+            url_source: UrlSource::Desktop,
+            profile: None,
+        };
         assert_eq!(
             relaunch_argv(&argv, &maps),
-            v(&["/usr/lib/chromium/chromium", "--ozone-platform=wayland", "--app=https://maps.google.com/"])
+            v(&[
+                "/usr/lib/chromium/chromium",
+                "--ozone-platform=wayland",
+                "--app=https://maps.google.com/"
+            ])
         );
-        let other_profile = BrowserWindow::InstalledApp { app_id: "a".repeat(32), profile: Some("Profile 1".into()) };
+        let other_profile = BrowserWindow::InstalledApp {
+            app_id: "a".repeat(32),
+            profile: Some("Profile 1".into()),
+        };
         assert_eq!(
             relaunch_argv(&v(&["chrome"]), &other_profile),
-            v(&["chrome", &format!("--app-id={}", "a".repeat(32)), "--profile-directory=Profile 1"])
+            v(&[
+                "chrome",
+                &format!("--app-id={}", "a".repeat(32)),
+                "--profile-directory=Profile 1"
+            ])
         );
         assert!(relaunch_argv(&[], &BrowserWindow::Normal).is_empty());
     }

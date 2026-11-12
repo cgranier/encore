@@ -151,7 +151,11 @@ impl Launch {
         if argv.is_empty() {
             return None;
         }
-        let exec = argv.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" ");
+        let exec = argv
+            .iter()
+            .map(|a| shell_quote(a))
+            .collect::<Vec<_>>()
+            .join(" ");
         Some(match self.effective_cwd() {
             Some(cwd) => format!("cd {} && exec {exec}", shell_quote(cwd)),
             None => exec,
@@ -162,7 +166,8 @@ impl Launch {
 /// Quote a string for POSIX sh.
 pub fn shell_quote(s: &str) -> String {
     if !s.is_empty()
-        && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_./=:,+@%".contains(c))
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./=:,+@%".contains(c))
     {
         s.to_string()
     } else {
@@ -196,7 +201,9 @@ mod tests {
         let layout: Layout = serde_json::from_str(OLD_LAYOUT).unwrap();
         let w = &layout.windows[0];
         assert!(!w.secondary && !w.disabled && w.tiled_layout.is_none());
-        assert!(w.launch.terminal.is_none() && w.launch.browser.is_none() && w.launch.command.is_none());
+        assert!(
+            w.launch.terminal.is_none() && w.launch.browser.is_none() && w.launch.command.is_none()
+        );
         assert_eq!(
             w.launch.shell_command().as_deref(),
             Some("cd /home/u && exec alacritty --working-directory=/home/u")
@@ -207,7 +214,11 @@ mod tests {
     fn new_fields_round_trip_and_stay_out_when_unset() {
         let mut layout: Layout = serde_json::from_str(OLD_LAYOUT).unwrap();
         let plain = serde_json::to_string(&layout).unwrap();
-        assert!(!plain.contains("\"terminal\"") && !plain.contains("\"browser\"") && !plain.contains("tiled_layout"));
+        assert!(
+            !plain.contains("\"terminal\"")
+                && !plain.contains("\"browser\"")
+                && !plain.contains("tiled_layout")
+        );
         layout.windows[0].tiled_layout = Some("dwindle".into());
         let back: Layout = serde_json::from_str(&serde_json::to_string(&layout).unwrap()).unwrap();
         assert_eq!(back.windows[0].tiled_layout.as_deref(), Some("dwindle"));
@@ -217,7 +228,11 @@ mod tests {
             kind: TerminalKind::Alacritty,
             shell_cwd: Some("/home/u/p".into()),
             shell: Some("bash".into()),
-            foreground: Some(ForegroundProcess { name: "nvim".into(), argv: vec!["nvim".into()], cwd: None }),
+            foreground: Some(ForegroundProcess {
+                name: "nvim".into(),
+                argv: vec!["nvim".into()],
+                cwd: None,
+            }),
             relaunch_foreground: false,
         });
         let mut second = layout.windows[0].clone();
@@ -231,8 +246,14 @@ mod tests {
         let json = serde_json::to_string_pretty(&layout).unwrap();
         assert!(json.contains("\"kind\": \"alacritty\"") && json.contains("\"kind\": \"web_app\""));
         let back: Layout = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.windows[0].launch.terminal, layout.windows[0].launch.terminal);
-        assert_eq!(back.windows[1].launch.browser, layout.windows[1].launch.browser);
+        assert_eq!(
+            back.windows[0].launch.terminal,
+            layout.windows[0].launch.terminal
+        );
+        assert_eq!(
+            back.windows[1].launch.browser,
+            layout.windows[1].launch.browser
+        );
     }
 
     #[test]

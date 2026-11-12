@@ -4,7 +4,11 @@ use encore::{capture, guard, hypr, restore, store, watch};
 use std::time::{Duration, Instant};
 
 #[derive(Parser)]
-#[command(name = "encore", version, about = "Session save and restore for Hyprland on Omarchy")]
+#[command(
+    name = "encore",
+    version,
+    about = "Session save and restore for Hyprland on Omarchy"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -66,16 +70,33 @@ fn main() -> Result<()> {
             let name = name.unwrap_or_else(|| store::AUTO.to_string());
             let layout = capture::snapshot(&name)?;
             let path = store::save(&layout)?;
-            println!("saved {} windows to {}", layout.windows.len(), path.display());
+            println!(
+                "saved {} windows to {}",
+                layout.windows.len(),
+                path.display()
+            );
         }
-        Cmd::Restore { name, dry_run, stagger, missing, fixup, no_fixup, no_arrange, no_arrange_on_screen } => {
+        Cmd::Restore {
+            name,
+            dry_run,
+            stagger,
+            missing,
+            fixup,
+            no_fixup,
+            no_arrange,
+            no_arrange_on_screen,
+        } => {
             let name = name.unwrap_or_else(|| store::AUTO.to_string());
             let layout = store::load(&name)?;
             let opts = restore::Options {
                 dry_run,
                 stagger: Duration::from_millis(stagger),
                 missing_only: missing,
-                fixup: if no_fixup { Duration::ZERO } else { Duration::from_secs(fixup) },
+                fixup: if no_fixup {
+                    Duration::ZERO
+                } else {
+                    Duration::from_secs(fixup)
+                },
                 arrange: !no_arrange,
                 arrange_on_screen: !no_arrange_on_screen,
             };
@@ -112,7 +133,9 @@ fn main() -> Result<()> {
                     "{:<20} {:>3} windows  {}",
                     l.name,
                     l.windows.len(),
-                    l.saved_at.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M")
+                    l.saved_at
+                        .with_timezone(&chrono::Local)
+                        .format("%Y-%m-%d %H:%M")
                 );
             }
         }
@@ -135,7 +158,10 @@ fn main() -> Result<()> {
 fn watch(debounce: Duration) -> Result<()> {
     // One watcher per user; the lock is released when this process exits.
     let _lock = guard::WatchLock::acquire()?;
-    let timing = watch::Timing { debounce, ..Default::default() };
+    let timing = watch::Timing {
+        debounce,
+        ..Default::default()
+    };
     let mut w = watch::Watcher::new(timing, Instant::now());
     let events = hypr::Events::connect(Duration::from_millis(500))
         .context("subscribing to Hyprland events")?;
@@ -166,7 +192,11 @@ fn autosave(w: &mut watch::Watcher) {
     let now = Instant::now();
     match w.decide(now, &snap, last.as_ref()) {
         watch::Decision::Write => match store::save(&snap) {
-            Ok(path) => eprintln!("encore: wrote {} window(s) to {}", snap.windows.len(), path.display()),
+            Ok(path) => eprintln!(
+                "encore: wrote {} window(s) to {}",
+                snap.windows.len(),
+                path.display()
+            ),
             Err(e) => {
                 eprintln!("encore: autosave failed: {e:#}");
                 w.failed(now);

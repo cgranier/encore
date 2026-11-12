@@ -95,7 +95,10 @@ impl Rect {
 
     /// Inside, at least `m` from every edge (a negative `m` grows the box).
     pub fn holds(&self, p: (f64, f64), m: f64) -> bool {
-        p.0 >= self.x + m && p.0 <= self.right() - m && p.1 >= self.y + m && p.1 <= self.bottom() - m
+        p.0 >= self.x + m
+            && p.0 <= self.right() - m
+            && p.1 >= self.y + m
+            && p.1 <= self.bottom() - m
     }
 
     /// Squared distance from a point to the rectangle, zero inside or on it.
@@ -116,8 +119,14 @@ impl Rect {
     fn bounding(rects: &[Rect]) -> Rect {
         let x = rects.iter().map(|r| r.x).fold(f64::INFINITY, f64::min);
         let y = rects.iter().map(|r| r.y).fold(f64::INFINITY, f64::min);
-        let r = rects.iter().map(|r| r.right()).fold(f64::NEG_INFINITY, f64::max);
-        let b = rects.iter().map(|r| r.bottom()).fold(f64::NEG_INFINITY, f64::max);
+        let r = rects
+            .iter()
+            .map(|r| r.right())
+            .fold(f64::NEG_INFINITY, f64::max);
+        let b = rects
+            .iter()
+            .map(|r| r.bottom())
+            .fold(f64::NEG_INFINITY, f64::max);
         Rect::new(x, y, r - x, b - y)
     }
 }
@@ -167,13 +176,23 @@ impl DwindleConfig {
     /// The settings in force while a plan runs: `preserve_split` on (so the
     /// forced directions stay), `smart_split` off.
     fn during_plan(&self) -> DwindleConfig {
-        DwindleConfig { preserve_split: true, smart_split: false, use_active_for_splits: false, ..*self }
+        DwindleConfig {
+            preserve_split: true,
+            smart_split: false,
+            use_active_for_splits: false,
+            ..*self
+        }
     }
 }
 #[derive(Debug, Clone, PartialEq)]
 pub enum Tree {
     Leaf(usize),
-    Split { side_by_side: bool, ratio: f64, first: Box<Tree>, second: Box<Tree> },
+    Split {
+        side_by_side: bool,
+        ratio: f64,
+        first: Box<Tree>,
+        second: Box<Tree>,
+    },
 }
 
 impl Tree {
@@ -198,13 +217,21 @@ impl Tree {
     pub fn prune(self, keep: &dyn Fn(usize) -> bool) -> Option<Tree> {
         match self {
             Tree::Leaf(w) => keep(w).then_some(Tree::Leaf(w)),
-            Tree::Split { side_by_side, ratio, first, second } => {
-                match (first.prune(keep), second.prune(keep)) {
-                    (Some(a), Some(b)) => Some(Tree::Split { side_by_side, ratio, first: Box::new(a), second: Box::new(b) }),
-                    (Some(a), None) => Some(a),
-                    (None, b) => b,
-                }
-            }
+            Tree::Split {
+                side_by_side,
+                ratio,
+                first,
+                second,
+            } => match (first.prune(keep), second.prune(keep)) {
+                (Some(a), Some(b)) => Some(Tree::Split {
+                    side_by_side,
+                    ratio,
+                    first: Box::new(a),
+                    second: Box::new(b),
+                }),
+                (Some(a), None) => Some(a),
+                (None, b) => b,
+            },
         }
     }
 
@@ -212,7 +239,12 @@ impl Tree {
     pub fn map_leaves(self, f: &dyn Fn(usize) -> usize) -> Tree {
         match self {
             Tree::Leaf(w) => Tree::Leaf(f(w)),
-            Tree::Split { side_by_side, ratio, first, second } => Tree::Split {
+            Tree::Split {
+                side_by_side,
+                ratio,
+                first,
+                second,
+            } => Tree::Split {
                 side_by_side,
                 ratio,
                 first: Box::new(first.map_leaves(f)),
@@ -226,17 +258,29 @@ impl Tree {
 fn split_box(b: &Rect, side_by_side: bool, ratio: f64) -> (Rect, Rect) {
     if side_by_side {
         let first = b.w / 2.0 * ratio;
-        (Rect::new(b.x, b.y, first, b.h), Rect::new(b.x + first, b.y, b.w - first, b.h))
+        (
+            Rect::new(b.x, b.y, first, b.h),
+            Rect::new(b.x + first, b.y, b.w - first, b.h),
+        )
     } else {
         let first = b.h / 2.0 * ratio;
-        (Rect::new(b.x, b.y, b.w, first), Rect::new(b.x, b.y + first, b.w, b.h - first))
+        (
+            Rect::new(b.x, b.y, b.w, first),
+            Rect::new(b.x, b.y + first, b.w, b.h - first),
+        )
     }
 }
 
 /// The window rectangle (`at`/`size`) of a tile: the border all round, plus
 /// `gaps_in` on every edge that is not on the edge of the work area.
 fn window_rect(tile: &Rect, work: &Rect, cfg: &DwindleConfig) -> Rect {
-    let inner = |a: f64, b: f64| if (a - b).abs() > 0.5 { cfg.gaps_in } else { 0.0 };
+    let inner = |a: f64, b: f64| {
+        if (a - b).abs() > 0.5 {
+            cfg.gaps_in
+        } else {
+            0.0
+        }
+    };
     let l = cfg.border + inner(tile.x, work.x);
     let t = cfg.border + inner(tile.y, work.y);
     let r = cfg.border + inner(tile.right(), work.right());
@@ -268,7 +312,11 @@ fn infer(rects: &[Rect], ids: &[usize], tile: Rect, cfg: &DwindleConfig) -> Opti
         return Some(Tree::Leaf(ids[0]));
     }
     let prefer_side = cfg.splits_side_by_side(&tile);
-    let axes = if prefer_side { [true, false] } else { [false, true] };
+    let axes = if prefer_side {
+        [true, false]
+    } else {
+        [false, true]
+    };
     for side_by_side in axes {
         let lo = |r: &Rect| if side_by_side { r.x } else { r.y };
         let hi = |r: &Rect| if side_by_side { r.right() } else { r.bottom() };
@@ -276,14 +324,29 @@ fn infer(rects: &[Rect], ids: &[usize], tile: Rect, cfg: &DwindleConfig) -> Opti
         cuts.sort_by(|a, b| a.partial_cmp(b).unwrap());
         cuts.dedup_by(|a, b| (*a - *b).abs() <= EDGE_TOLERANCE);
         for cut in cuts {
-            let (a, b): (Vec<usize>, Vec<usize>) = ids.iter().partition(|&&i| hi(&rects[i]) <= cut + EDGE_TOLERANCE);
-            if a.is_empty() || b.is_empty() || b.iter().any(|&i| lo(&rects[i]) < cut - EDGE_TOLERANCE) {
+            let (a, b): (Vec<usize>, Vec<usize>) = ids
+                .iter()
+                .partition(|&&i| hi(&rects[i]) <= cut + EDGE_TOLERANCE);
+            if a.is_empty()
+                || b.is_empty()
+                || b.iter().any(|&i| lo(&rects[i]) < cut - EDGE_TOLERANCE)
+            {
                 continue;
             }
-            let end_a = a.iter().map(|&i| hi(&rects[i])).fold(f64::NEG_INFINITY, f64::max);
-            let start_b = b.iter().map(|&i| lo(&rects[i])).fold(f64::INFINITY, f64::min);
+            let end_a = a
+                .iter()
+                .map(|&i| hi(&rects[i]))
+                .fold(f64::NEG_INFINITY, f64::max);
+            let start_b = b
+                .iter()
+                .map(|&i| lo(&rects[i]))
+                .fold(f64::INFINITY, f64::min);
             let mid = (end_a + start_b) / 2.0;
-            let (start, len) = if side_by_side { (tile.x, tile.w) } else { (tile.y, tile.h) };
+            let (start, len) = if side_by_side {
+                (tile.x, tile.w)
+            } else {
+                (tile.y, tile.h)
+            };
             let ratio = (2.0 * (mid - start) / len).clamp(MIN_RATIO, MAX_RATIO);
             let (ta, tb) = split_box(&tile, side_by_side, ratio);
             return Some(Tree::Split {
@@ -302,7 +365,12 @@ pub fn layout_rects(tree: &Tree, work: Rect, cfg: &DwindleConfig) -> Vec<(usize,
     fn walk(t: &Tree, tile: Rect, work: &Rect, cfg: &DwindleConfig, out: &mut Vec<(usize, Rect)>) {
         match t {
             Tree::Leaf(w) => out.push((*w, window_rect(&tile, work, cfg))),
-            Tree::Split { side_by_side, ratio, first, second } => {
+            Tree::Split {
+                side_by_side,
+                ratio,
+                first,
+                second,
+            } => {
                 let (a, b) = split_box(&tile, *side_by_side, *ratio);
                 walk(first, a, work, cfg, out);
                 walk(second, b, work, cfg, out);
@@ -325,7 +393,11 @@ pub fn work_area(rects: &[Rect], cfg: &DwindleConfig) -> Option<Rect> {
 enum Kind {
     Leaf(usize),
     /// `top` is dwindle's `splitTop`: true for a top/bottom split.
-    Split { top: bool, ratio: f64, ch: [usize; 2] },
+    Split {
+        top: bool,
+        ratio: f64,
+        ch: [usize; 2],
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -361,7 +433,13 @@ pub enum Op {
     /// the split gets `ratio`. With `near_pointer` it lands next to the leaf
     /// closest to the pointer (`use_active_for_splits` back on for this one
     /// insertion) instead of by [`Placement`].
-    Insert { win: usize, side_by_side: bool, new_first: bool, ratio: f64, near_pointer: bool },
+    Insert {
+        win: usize,
+        side_by_side: bool,
+        new_first: bool,
+        ratio: f64,
+        near_pointer: bool,
+    },
     /// Move the window's nearest side-by-side split by `dx` and its nearest
     /// top/bottom split by `dy`.
     Resize { win: usize, dx: f64, dy: f64 },
@@ -383,7 +461,14 @@ pub struct Sim {
 
 impl Sim {
     pub fn new(work: Rect, cfg: DwindleConfig) -> Self {
-        Self { nodes: Vec::new(), order: Vec::new(), work, cfg, covers: Vec::new(), pointer: None }
+        Self {
+            nodes: Vec::new(),
+            order: Vec::new(),
+            work,
+            cfg,
+            covers: Vec::new(),
+            pointer: None,
+        }
     }
 
     fn n(&self, id: usize) -> &Node {
@@ -407,11 +492,17 @@ impl Sim {
     }
 
     fn root(&self) -> Option<usize> {
-        self.order.iter().copied().find(|&id| self.n(id).parent.is_none())
+        self.order
+            .iter()
+            .copied()
+            .find(|&id| self.n(id).parent.is_none())
     }
 
     fn leaf(&self, win: usize) -> Option<usize> {
-        self.order.iter().copied().find(|&id| matches!(self.n(id).kind, Kind::Leaf(w) if w == win))
+        self.order
+            .iter()
+            .copied()
+            .find(|&id| matches!(self.n(id).kind, Kind::Leaf(w) if w == win))
     }
 
     fn leaves(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
@@ -444,15 +535,25 @@ impl Sim {
     /// (`use_active_for_splits` on, nothing focused there): it splits the
     /// leaf closest to the pointer.
     pub fn insert(&mut self, win: usize, cursor: (f64, f64)) {
-        let pnode = self.alloc(Node { parent: None, kind: Kind::Leaf(win), tile: self.work });
-        let Some(opening) = self.closest(cursor, Some(pnode)) else { return };
+        let pnode = self.alloc(Node {
+            parent: None,
+            kind: Kind::Leaf(win),
+            tile: self.work,
+        });
+        let Some(opening) = self.closest(cursor, Some(pnode)) else {
+            return;
+        };
         let ob = self.n(opening).tile;
         let side_by_side = self.cfg.splits_side_by_side(&ob);
         let new_first = match self.cfg.force_split {
             1 => true,
             2 => false,
             _ => {
-                if side_by_side { cursor.0 < ob.x + ob.w / 2.0 } else { cursor.1 < ob.y + ob.h / 2.0 }
+                if side_by_side {
+                    cursor.0 < ob.x + ob.w / 2.0
+                } else {
+                    cursor.1 < ob.y + ob.h / 2.0
+                }
             }
         };
         let ratio = self.cfg.default_split_ratio;
@@ -460,12 +561,31 @@ impl Sim {
     }
 
     /// Make `pnode` the sibling of `opening` (a leaf or a split).
-    fn wrap(&mut self, opening: usize, pnode: usize, side_by_side: bool, new_first: bool, ratio: f64) {
+    fn wrap(
+        &mut self,
+        opening: usize,
+        pnode: usize,
+        side_by_side: bool,
+        new_first: bool,
+        ratio: f64,
+    ) {
         let ob = self.n(opening).tile;
-        let ch = if new_first { [pnode, opening] } else { [opening, pnode] };
+        let ch = if new_first {
+            [pnode, opening]
+        } else {
+            [opening, pnode]
+        };
         let gp = self.n(opening).parent;
         let ratio = ratio.clamp(MIN_RATIO, MAX_RATIO);
-        let parent = self.alloc(Node { parent: gp, kind: Kind::Split { top: !side_by_side, ratio, ch }, tile: ob });
+        let parent = self.alloc(Node {
+            parent: gp,
+            kind: Kind::Split {
+                top: !side_by_side,
+                ratio,
+                ch,
+            },
+            tile: ob,
+        });
         if let Some(gp) = gp {
             if let Kind::Split { ch, .. } = &mut self.nm(gp).kind {
                 for c in ch.iter_mut() {
@@ -503,7 +623,11 @@ impl Sim {
 
     /// The leaf whose window is unambiguously under `p`.
     fn pointer_leaf(&self, p: (f64, f64)) -> Option<usize> {
-        let hits: Vec<usize> = self.leaves().filter(|(id, _)| self.n(*id).tile.inflate(self.cfg.grab).holds(p, 0.0)).map(|(id, _)| id).collect();
+        let hits: Vec<usize> = self
+            .leaves()
+            .filter(|(id, _)| self.n(*id).tile.inflate(self.cfg.grab).holds(p, 0.0))
+            .map(|(id, _)| id)
+            .collect();
         match hits[..] {
             [id] => {
                 let r = window_rect(&self.n(id).tile, &self.work, &self.cfg);
@@ -538,21 +662,45 @@ impl Sim {
     /// Un-float `win` with forced direction, side and ratio, landing where
     /// `place` says. False if the landing spot cannot be told or the
     /// direction cannot be forced there; the state is unchanged then.
-    fn insert_placed(&mut self, win: usize, place: Placement, side_by_side: bool, new_first: bool, ratio: f64) -> bool {
+    fn insert_placed(
+        &mut self,
+        win: usize,
+        place: Placement,
+        side_by_side: bool,
+        new_first: bool,
+        ratio: f64,
+    ) -> bool {
         self.covers.retain(|&c| c != win);
-        let Ok(opening) = self.opening(place) else { return false };
+        let Ok(opening) = self.opening(place) else {
+            return false;
+        };
         self.insert_at(win, opening, side_by_side, new_first, ratio)
     }
 
-    fn insert_at(&mut self, win: usize, opening: Option<usize>, side_by_side: bool, new_first: bool, ratio: f64) -> bool {
+    fn insert_at(
+        &mut self,
+        win: usize,
+        opening: Option<usize>,
+        side_by_side: bool,
+        new_first: bool,
+        ratio: f64,
+    ) -> bool {
         let Some(opening) = opening else {
-            self.alloc(Node { parent: None, kind: Kind::Leaf(win), tile: self.work });
+            self.alloc(Node {
+                parent: None,
+                kind: Kind::Leaf(win),
+                tile: self.work,
+            });
             return true;
         };
         if !self.can_split(&self.n(opening).tile, side_by_side) {
             return false;
         }
-        let pnode = self.alloc(Node { parent: None, kind: Kind::Leaf(win), tile: self.work });
+        let pnode = self.alloc(Node {
+            parent: None,
+            kind: Kind::Leaf(win),
+            tile: self.work,
+        });
         self.wrap(opening, pnode, side_by_side, new_first, ratio);
         true
     }
@@ -560,12 +708,26 @@ impl Sim {
     /// The same, ignoring whether the direction can be forced with the
     /// current tile shape (planning the structure; [`realize`] then makes
     /// the shapes work).
-    fn insert_shape(&mut self, win: usize, opening: Option<usize>, side_by_side: bool, new_first: bool) -> bool {
+    fn insert_shape(
+        &mut self,
+        win: usize,
+        opening: Option<usize>,
+        side_by_side: bool,
+        new_first: bool,
+    ) -> bool {
         let Some(opening) = opening else {
-            self.alloc(Node { parent: None, kind: Kind::Leaf(win), tile: self.work });
+            self.alloc(Node {
+                parent: None,
+                kind: Kind::Leaf(win),
+                tile: self.work,
+            });
             return true;
         };
-        let pnode = self.alloc(Node { parent: None, kind: Kind::Leaf(win), tile: self.work });
+        let pnode = self.alloc(Node {
+            parent: None,
+            kind: Kind::Leaf(win),
+            tile: self.work,
+        });
         self.wrap(opening, pnode, side_by_side, new_first, 1.0);
         true
     }
@@ -577,7 +739,9 @@ impl Sim {
             self.erase(id);
             return;
         };
-        let Kind::Split { ch, .. } = self.n(parent).kind.clone() else { unreachable!() };
+        let Kind::Split { ch, .. } = self.n(parent).kind.clone() else {
+            unreachable!()
+        };
         let sibling = if ch[0] == id { ch[1] } else { ch[0] };
         let gp = self.n(parent).parent;
         self.nm(sibling).parent = gp;
@@ -612,7 +776,11 @@ impl Sim {
         let Some(id) = self.leaf(win) else { return };
         for (top, d) in [(false, dx), (true, dy)] {
             if let Some(a) = self.nearest(id, top) {
-                let len = if top { self.n(a).tile.h } else { self.n(a).tile.w };
+                let len = if top {
+                    self.n(a).tile.h
+                } else {
+                    self.n(a).tile.w
+                };
                 if let Kind::Split { ratio, .. } = &mut self.nm(a).kind {
                     *ratio = (*ratio + d * 2.0 / len).clamp(MIN_RATIO, MAX_RATIO);
                 }
@@ -627,13 +795,27 @@ impl Sim {
         match *op {
             Op::Float(w) => self.remove(w),
             Op::Cover(w) => self.covers.push(w),
-            Op::Insert { win, side_by_side, new_first, ratio, near_pointer: false } => {
+            Op::Insert {
+                win,
+                side_by_side,
+                new_first,
+                ratio,
+                near_pointer: false,
+            } => {
                 return self.insert_placed(win, place, side_by_side, new_first, ratio);
             }
-            Op::Insert { win, side_by_side, new_first, ratio, near_pointer: true } => {
+            Op::Insert {
+                win,
+                side_by_side,
+                new_first,
+                ratio,
+                near_pointer: true,
+            } => {
                 self.covers.retain(|&c| c != win);
                 let Some(p) = self.pointer else { return false };
-                let Some(opening) = self.closest(p, None) else { return false };
+                let Some(opening) = self.closest(p, None) else {
+                    return false;
+                };
                 if !safely_closest(self, opening, p) {
                     return false;
                 }
@@ -653,7 +835,9 @@ impl Sim {
     fn recalc_from(&mut self, id: usize) {
         let tile = self.n(id).tile;
         let cfg = self.cfg;
-        let Kind::Split { top, ratio, ch } = &mut self.nm(id).kind else { return };
+        let Kind::Split { top, ratio, ch } = &mut self.nm(id).kind else {
+            return;
+        };
         if !cfg.preserve_split && !cfg.smart_split {
             *top = tile.h * cfg.split_width_multiplier > tile.w;
         }
@@ -668,8 +852,12 @@ impl Sim {
     /// A window whose resize moves split `id`: a leaf below it with no other
     /// split of the same orientation in between.
     fn handle(&self, id: usize) -> Option<usize> {
-        let Kind::Split { top, .. } = self.n(id).kind else { return None };
-        self.leaves().find(|&(leaf, _)| self.nearest(leaf, top) == Some(id)).map(|(_, w)| w)
+        let Kind::Split { top, .. } = self.n(id).kind else {
+            return None;
+        };
+        self.leaves()
+            .find(|&(leaf, _)| self.nearest(leaf, top) == Some(id))
+            .map(|(_, w)| w)
     }
 
     fn ratio(&self, id: usize) -> f64 {
@@ -688,18 +876,38 @@ impl Sim {
             return Some(None);
         }
         let win = self.handle(id)?;
-        let Kind::Split { top, .. } = self.n(id).kind else { return None };
-        let len = if top { self.n(id).tile.h } else { self.n(id).tile.w };
+        let Kind::Split { top, .. } = self.n(id).kind else {
+            return None;
+        };
+        let len = if top {
+            self.n(id).tile.h
+        } else {
+            self.n(id).tile.w
+        };
         let d = (ratio - cur) * len / 2.0;
-        let op = if top { Op::Resize { win, dx: 0.0, dy: d } } else { Op::Resize { win, dx: d, dy: 0.0 } };
+        let op = if top {
+            Op::Resize {
+                win,
+                dx: 0.0,
+                dy: d,
+            }
+        } else {
+            Op::Resize {
+                win,
+                dx: d,
+                dy: 0.0,
+            }
+        };
         self.resize(win, if top { 0.0 } else { d }, if top { d } else { 0.0 });
         Some(Some(op))
     }
 
     /// Window rectangles, per window.
     pub fn rects(&self) -> Vec<(usize, Rect)> {
-        let mut out: Vec<(usize, Rect)> =
-            self.leaves().map(|(id, w)| (w, window_rect(&self.n(id).tile, &self.work, &self.cfg))).collect();
+        let mut out: Vec<(usize, Rect)> = self
+            .leaves()
+            .map(|(id, w)| (w, window_rect(&self.n(id).tile, &self.work, &self.cfg)))
+            .collect();
         out.sort_by_key(|(w, _)| *w);
         out
     }
@@ -708,7 +916,12 @@ impl Sim {
         match self.n(id).kind {
             Kind::Leaf(w) => w.to_string(),
             Kind::Split { top, ch, .. } => {
-                format!("({}{}{})", self.shape_of(ch[0]), if top { '/' } else { '|' }, self.shape_of(ch[1]))
+                format!(
+                    "({}{}{})",
+                    self.shape_of(ch[0]),
+                    if top { '/' } else { '|' },
+                    self.shape_of(ch[1])
+                )
             }
         }
     }
@@ -731,8 +944,18 @@ impl Sim {
 fn shape_of_tree(t: &Tree) -> String {
     match t {
         Tree::Leaf(w) => w.to_string(),
-        Tree::Split { side_by_side, first, second, .. } => {
-            format!("({}{}{})", shape_of_tree(first), if *side_by_side { '|' } else { '/' }, shape_of_tree(second))
+        Tree::Split {
+            side_by_side,
+            first,
+            second,
+            ..
+        } => {
+            format!(
+                "({}{}{})",
+                shape_of_tree(first),
+                if *side_by_side { '|' } else { '/' },
+                shape_of_tree(second)
+            )
         }
     }
 }
@@ -753,10 +976,20 @@ enum Move {
     Float(usize),
     /// `at`: on a visible workspace, the leaf (by window) the pointer must
     /// be over for the last insertion.
-    Insert { win: usize, side_by_side: bool, new_first: bool, at: Option<usize> },
+    Insert {
+        win: usize,
+        side_by_side: bool,
+        new_first: bool,
+        at: Option<usize>,
+    },
     /// Insert next to `leaf` by the pointer rule, steering split ratios so
     /// that `leaf` is the one under the pointer (the fallback).
-    Near { win: usize, side_by_side: bool, new_first: bool, leaf: usize },
+    Near {
+        win: usize,
+        side_by_side: bool,
+        new_first: bool,
+        leaf: usize,
+    },
 }
 
 /// Plan the rebuild of a workspace into `target`, whose leaves are the
@@ -776,11 +1009,17 @@ pub fn plan_rebuild(
 ) -> Result<Plan, String> {
     let wins = target.leaves();
     if wins.len() < 2 {
-        return Ok(Plan { ops: Vec::new(), expected: layout_rects(target, work, cfg), exact: true });
+        return Ok(Plan {
+            ops: Vec::new(),
+            expected: layout_rects(target, work, cfg),
+            exact: true,
+        });
     }
     if let Placement::Visible { pointer, monitor } = place {
         if monitor.holds(pointer, -1.0) && !work.holds(pointer, 1.0) {
-            return Err("the pointer is on the bar or the screen edge of the workspace's monitor".into());
+            return Err(
+                "the pointer is on the bar or the screen edge of the workspace's monitor".into(),
+            );
         }
     }
     let mut inexact = None;
@@ -813,7 +1052,10 @@ pub fn plan_rebuild(
     if let Some(plan) = inexact {
         return Ok(plan);
     }
-    Err(format!("no way to build {} was found", shape_of_tree(target)))
+    Err(format!(
+        "no way to build {} was found",
+        shape_of_tree(target)
+    ))
 }
 
 /// One step of a spine: the split's direction, the leaf beside the spine,
@@ -825,7 +1067,12 @@ type SpineStep = (bool, usize, bool);
 fn spines(t: &Tree) -> Vec<(Vec<SpineStep>, usize)> {
     match t {
         Tree::Leaf(w) => vec![(Vec::new(), *w)],
-        Tree::Split { side_by_side, first, second, .. } => {
+        Tree::Split {
+            side_by_side,
+            first,
+            second,
+            ..
+        } => {
             let mut out = Vec::new();
             if let Tree::Leaf(s) = **second {
                 for (mut sp, b) in spines(first) {
@@ -845,7 +1092,14 @@ fn spines(t: &Tree) -> Vec<(Vec<SpineStep>, usize)> {
 }
 
 fn wraps(spine: &[SpineStep]) -> impl Iterator<Item = Move> + '_ {
-    spine.iter().map(|&(side_by_side, win, new_first)| Move::Insert { win, side_by_side, new_first, at: None })
+    spine
+        .iter()
+        .map(|&(side_by_side, win, new_first)| Move::Insert {
+            win,
+            side_by_side,
+            new_first,
+            at: None,
+        })
 }
 
 /// Direct pointer-free constructions, for a workspace that is not shown.
@@ -864,16 +1118,34 @@ fn constructions(target: &Tree) -> Vec<(usize, Vec<Move>)> {
     for (sp, b) in spines(target) {
         out.push((b, wraps(&sp).collect()));
     }
-    let Tree::Split { side_by_side, first, second, .. } = target else { return out };
+    let Tree::Split {
+        side_by_side,
+        first,
+        second,
+        ..
+    } = target
+    else {
+        return out;
+    };
     // (placeholder's side, other side, other side is first)
     for (own, other, other_first) in [(&**second, &**first, true), (&**first, &**second, false)] {
         for (sp_own, b_own) in spines(own) {
             for (sp_other, b_other) in spines(other) {
                 for &(_, p, _) in &sp_other {
                     for temp_side in [true, false] {
-                        let mut path = vec![Move::Insert { win: b_other, side_by_side: *side_by_side, new_first: other_first, at: None }];
+                        let mut path = vec![Move::Insert {
+                            win: b_other,
+                            side_by_side: *side_by_side,
+                            new_first: other_first,
+                            at: None,
+                        }];
                         path.extend(wraps(&sp_own));
-                        path.push(Move::Insert { win: b_own, side_by_side: temp_side, new_first: false, at: None });
+                        path.push(Move::Insert {
+                            win: b_own,
+                            side_by_side: temp_side,
+                            new_first: false,
+                            at: None,
+                        });
                         path.push(Move::Float(p));
                         path.extend(wraps(&sp_other));
                         out.push((p, path));
@@ -888,7 +1160,13 @@ fn constructions(target: &Tree) -> Vec<(usize, Vec<Move>)> {
     // node is the core's root, and wrap it with the outer leaves.
     let mut outer: Vec<SpineStep> = Vec::new();
     let mut core = target;
-    while let Tree::Split { side_by_side, first, second, .. } = core {
+    while let Tree::Split {
+        side_by_side,
+        first,
+        second,
+        ..
+    } = core
+    {
         if !outer.is_empty() {
             push_outer_core(&mut out, &outer, core);
         }
@@ -908,20 +1186,47 @@ fn constructions(target: &Tree) -> Vec<(usize, Vec<Move>)> {
 }
 
 fn push_outer_core(out: &mut Vec<(usize, Vec<Move>)>, outer: &[SpineStep], core: &Tree) {
-    let Tree::Split { side_by_side, first, second, .. } = core else { return };
+    let Tree::Split {
+        side_by_side,
+        first,
+        second,
+        ..
+    } = core
+    else {
+        return;
+    };
     let outer_leaves: Vec<usize> = outer.iter().map(|&(_, w, _)| w).collect();
     for (own, other, other_first) in [(&**second, &**first, true), (&**first, &**second, false)] {
         for (sp_own, b_own) in spines(own) {
             for (sp_other, b_other) in spines(other) {
                 for &r in &outer_leaves {
-                    let a_choices = sp_other.iter().map(|&(_, w, _)| w).chain(outer_leaves.iter().copied()).filter(|&a| a != r);
+                    let a_choices = sp_other
+                        .iter()
+                        .map(|&(_, w, _)| w)
+                        .chain(outer_leaves.iter().copied())
+                        .filter(|&a| a != r);
                     for a in a_choices.collect::<Vec<_>>() {
-                        let mut path = vec![Move::Insert { win: r, side_by_side: *side_by_side, new_first: other_first, at: None }];
+                        let mut path = vec![Move::Insert {
+                            win: r,
+                            side_by_side: *side_by_side,
+                            new_first: other_first,
+                            at: None,
+                        }];
                         path.extend(wraps(&sp_own));
-                        path.push(Move::Insert { win: b_own, side_by_side: true, new_first: false, at: None });
+                        path.push(Move::Insert {
+                            win: b_own,
+                            side_by_side: true,
+                            new_first: false,
+                            at: None,
+                        });
                         path.push(Move::Float(a));
                         path.extend(wraps(&sp_other));
-                        path.push(Move::Insert { win: b_other, side_by_side: true, new_first: false, at: None });
+                        path.push(Move::Insert {
+                            win: b_other,
+                            side_by_side: true,
+                            new_first: false,
+                            at: None,
+                        });
                         path.push(Move::Float(r));
                         path.extend(wraps(outer));
                         out.push((a, path));
@@ -946,10 +1251,29 @@ fn pointer_paths(target: &Tree) -> Vec<(usize, Vec<Move>)> {
     for (bfs, second_first) in [(true, false), (true, true), (false, false), (false, true)] {
         let mut path = Vec::new();
         let mut todo = VecDeque::from([target]);
-        while let Some(t) = if bfs { todo.pop_front() } else { todo.pop_back() } {
-            if let Tree::Split { side_by_side, first, second, .. } = t {
-                path.push(Move::Near { win: rep(second), side_by_side: *side_by_side, new_first: false, leaf: rep(first) });
-                let (a, b) = if second_first != !bfs { (&**second, &**first) } else { (&**first, &**second) };
+        while let Some(t) = if bfs {
+            todo.pop_front()
+        } else {
+            todo.pop_back()
+        } {
+            if let Tree::Split {
+                side_by_side,
+                first,
+                second,
+                ..
+            } = t
+            {
+                path.push(Move::Near {
+                    win: rep(second),
+                    side_by_side: *side_by_side,
+                    new_first: false,
+                    leaf: rep(first),
+                });
+                let (a, b) = if second_first != !bfs {
+                    (&**second, &**first)
+                } else {
+                    (&**first, &**second)
+                };
                 todo.push_back(a);
                 todo.push_back(b);
             }
@@ -982,7 +1306,12 @@ fn search(target: &Tree, work: Rect, cfg: &DwindleConfig, place: Placement) -> O
         sim.insert_at(anchor, None, true, false, 1.0);
         let floating: Vec<usize> = wins.iter().copied().filter(|&w| w != anchor).collect();
         seen.insert(format!("{}{:?}", sim.key(), floating));
-        states.push(State { sim, floating, parent: usize::MAX, mv: None });
+        states.push(State {
+            sim,
+            floating,
+            parent: usize::MAX,
+            mv: None,
+        });
         queue.push_back(states.len() - 1);
     }
     let deadline = std::time::Instant::now() + SEARCH_TIME;
@@ -1022,15 +1351,29 @@ fn search(target: &Tree, work: Rect, cfg: &DwindleConfig, place: Placement) -> O
                         if !monitor.holds(pointer, -1.0) || !rest.is_empty() {
                             vec![(st.sim.first_leaf(), None)]
                         } else {
-                            st.sim.leaves().map(|(id, lw)| (Some(id), Some(lw))).collect()
+                            st.sim
+                                .leaves()
+                                .map(|(id, lw)| (Some(id), Some(lw)))
+                                .collect()
                         }
                     }
                 };
                 for (opening, at) in openings {
-                    for (side_by_side, new_first) in [(true, false), (false, false), (true, true), (false, true)] {
+                    for (side_by_side, new_first) in
+                        [(true, false), (false, false), (true, true), (false, true)]
+                    {
                         let mut s = st.sim.clone();
                         if s.insert_shape(w, opening, side_by_side, new_first) {
-                            next.push((s, rest.clone(), Move::Insert { win: w, side_by_side, new_first, at }));
+                            next.push((
+                                s,
+                                rest.clone(),
+                                Move::Insert {
+                                    win: w,
+                                    side_by_side,
+                                    new_first,
+                                    at,
+                                },
+                            ));
                         }
                     }
                 }
@@ -1055,7 +1398,12 @@ fn search(target: &Tree, work: Rect, cfg: &DwindleConfig, place: Placement) -> O
         }
         for (sim, floating, mv) in next {
             if seen.insert(format!("{}{:?}", sim.key(), floating)) {
-                states.push(State { sim, floating, parent: i, mv: Some(mv) });
+                states.push(State {
+                    sim,
+                    floating,
+                    parent: i,
+                    mv: Some(mv),
+                });
                 queue.push_back(states.len() - 1);
             }
         }
@@ -1065,7 +1413,16 @@ fn search(target: &Tree, work: Rect, cfg: &DwindleConfig, place: Placement) -> O
 
 /// Pair the nodes of a finished tree with the target's splits.
 fn target_ratios(sim: &Sim, id: usize, t: &Tree, out: &mut HashMap<usize, f64>) {
-    if let (Kind::Split { ch, .. }, Tree::Split { ratio, first, second, .. }) = (&sim.n(id).kind, t) {
+    if let (
+        Kind::Split { ch, .. },
+        Tree::Split {
+            ratio,
+            first,
+            second,
+            ..
+        },
+    ) = (&sim.n(id).kind, t)
+    {
         out.insert(id, *ratio);
         target_ratios(sim, ch[0], first, out);
         target_ratios(sim, ch[1], second, out);
@@ -1097,7 +1454,12 @@ fn realize(
     for mv in path {
         match *mv {
             Move::Float(w) => sim.remove(w),
-            Move::Insert { win, side_by_side, new_first, at } => {
+            Move::Insert {
+                win,
+                side_by_side,
+                new_first,
+                at,
+            } => {
                 let opening = match at {
                     Some(lw) => sim.leaf(lw),
                     None => match place {
@@ -1110,7 +1472,12 @@ fn realize(
                     return None;
                 }
             }
-            Move::Near { win, side_by_side, new_first, leaf } => {
+            Move::Near {
+                win,
+                side_by_side,
+                new_first,
+                leaf,
+            } => {
                 let opening = sim.leaf(leaf);
                 created.push(sim.nodes.len() + 1);
                 if !sim.insert_shape(win, opening, side_by_side, new_first) {
@@ -1147,7 +1514,12 @@ fn realize(
                     ops.push(Op::Cover(w));
                 }
             }
-            Move::Insert { win, side_by_side, new_first, at } => {
+            Move::Insert {
+                win,
+                side_by_side,
+                new_first,
+                at,
+            } => {
                 let ratio = want.get(&created[k]).copied().unwrap_or(1.0);
                 k += 1;
                 let mut steered: Vec<(usize, f64)> = Vec::new();
@@ -1182,12 +1554,24 @@ fn realize(
                     }
                 }
                 let before = sim.clone();
-                let op = Op::Insert { win, side_by_side, new_first, ratio, near_pointer: false };
+                let op = Op::Insert {
+                    win,
+                    side_by_side,
+                    new_first,
+                    ratio,
+                    near_pointer: false,
+                };
                 if !sim.apply(&op, place) {
                     // The target ratio makes the tile the wrong shape; try
                     // the default and fix it by a resize at the end.
                     sim = before;
-                    let op = Op::Insert { win, side_by_side, new_first, ratio, near_pointer: false };
+                    let op = Op::Insert {
+                        win,
+                        side_by_side,
+                        new_first,
+                        ratio,
+                        near_pointer: false,
+                    };
                     // The tile it lands in has the wrong shape for the
                     // direction (the layout around it is not final yet):
                     // stretch it with its ancestors' ratios first. The
@@ -1196,7 +1580,9 @@ fn realize(
                     let mut stretch = Vec::new();
                     let mut child = opening;
                     while let Some(par) = sim.n(child).parent {
-                        let Kind::Split { top, ch, .. } = sim.n(par).kind else { unreachable!() };
+                        let Kind::Split { top, ch, .. } = sim.n(par).kind else {
+                            unreachable!()
+                        };
                         // Taller for a top/bottom split: grow along top
                         // splits, shrink along side-by-side ones; the
                         // other way round for side by side.
@@ -1231,7 +1617,12 @@ fn realize(
                     ops.extend(sim.set_ratio(id, r)?);
                 }
             }
-            Move::Near { win, side_by_side, new_first, leaf } => {
+            Move::Near {
+                win,
+                side_by_side,
+                new_first,
+                leaf,
+            } => {
                 let ratio = want.get(&created[k]).copied().unwrap_or(1.0);
                 k += 1;
                 let p = pointer?;
@@ -1251,7 +1642,13 @@ fn realize(
                     if !safely_closest(&s, id, p) {
                         return None;
                     }
-                    let op = Op::Insert { win, side_by_side, new_first, ratio, near_pointer: true };
+                    let op = Op::Insert {
+                        win,
+                        side_by_side,
+                        new_first,
+                        ratio,
+                        near_pointer: true,
+                    };
                     if !s.apply(&op, place) {
                         return None;
                     }
@@ -1274,12 +1671,22 @@ fn realize(
     // Remaining ratios, top-down.
     let mut exact = true;
     fn fix(sim: &mut Sim, id: usize, t: &Tree, ops: &mut Vec<Op>, exact: &mut bool) {
-        let Tree::Split { ratio, first, second, .. } = t else { return };
+        let Tree::Split {
+            ratio,
+            first,
+            second,
+            ..
+        } = t
+        else {
+            return;
+        };
         match sim.set_ratio(id, *ratio) {
             Some(op) => ops.extend(op),
             None => *exact = false,
         }
-        let Kind::Split { ch, .. } = sim.n(id).kind else { return };
+        let Kind::Split { ch, .. } = sim.n(id).kind else {
+            return;
+        };
         fix(sim, ch[0], first, ops, exact);
         fix(sim, ch[1], second, ops, exact);
     }
@@ -1294,25 +1701,35 @@ fn realize(
     if after.shape() != sim.shape() {
         exact = false;
     }
-    Some(Plan { ops, expected: after.rects(), exact })
+    Some(Plan {
+        ops,
+        expected: after.rects(),
+        exact,
+    })
 }
 
 /// The leaf contains the pointer and every other leaf is clearly farther.
 fn safely_closest(s: &Sim, leaf: usize, p: (f64, f64)) -> bool {
     let d = s.n(leaf).tile.dist2(p).sqrt();
-    s.leaves().all(|(id, _)| id == leaf || s.n(id).tile.dist2(p).sqrt() >= d + POINTER_MARGIN)
+    s.leaves()
+        .all(|(id, _)| id == leaf || s.n(id).tile.dist2(p).sqrt() >= d + POINTER_MARGIN)
 }
 
 /// Ratio changes, fewest first, that put `p` inside `leaf`'s window.
 fn steer_into(sim: &Sim, leaf: usize, p: (f64, f64)) -> Vec<Vec<(usize, f64)>> {
-    const GRID: [f64; 19] = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9];
+    const GRID: [f64; 19] = [
+        0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8,
+        1.9,
+    ];
     // How deep inside the tile the pointer must be: gaps, border, grab area.
     let margin = sim.cfg.gaps_in + sim.cfg.border + sim.cfg.grab + POINTER_MARGIN;
     // Ancestors per axis, root first: (node, side of the leaf).
     let mut chain: [Vec<(usize, usize)>; 2] = [Vec::new(), Vec::new()];
     let mut child = leaf;
     while let Some(par) = sim.n(child).parent {
-        let Kind::Split { top, ch, .. } = sim.n(par).kind else { unreachable!() };
+        let Kind::Split { top, ch, .. } = sim.n(par).kind else {
+            unreachable!()
+        };
         chain[top as usize].push((par, if ch[0] == child { 0 } else { 1 }));
         child = par;
     }
@@ -1321,7 +1738,17 @@ fn steer_into(sim: &Sim, leaf: usize, p: (f64, f64)) -> Vec<Vec<(usize, f64)>> {
     }
     type Assign = Vec<(usize, f64)>;
     #[allow(clippy::too_many_arguments)]
-    fn walk(sim: &Sim, c: &[(usize, usize)], k: usize, lo: f64, hi: f64, p: f64, m: f64, assign: &mut Assign, out: &mut Vec<Assign>) {
+    fn walk(
+        sim: &Sim,
+        c: &[(usize, usize)],
+        k: usize,
+        lo: f64,
+        hi: f64,
+        p: f64,
+        m: f64,
+        assign: &mut Assign,
+        out: &mut Vec<Assign>,
+    ) {
         if lo > p - m || hi < p + m {
             return;
         }
@@ -1358,9 +1785,29 @@ fn steer_into(sim: &Sim, leaf: usize, p: (f64, f64)) -> Vec<Vec<(usize, f64)>> {
     }
     let w = sim.work;
     let mut xs = Vec::new();
-    walk(sim, &chain[0], 0, w.x, w.right(), p.0, margin, &mut Vec::new(), &mut xs);
+    walk(
+        sim,
+        &chain[0],
+        0,
+        w.x,
+        w.right(),
+        p.0,
+        margin,
+        &mut Vec::new(),
+        &mut xs,
+    );
     let mut ys = Vec::new();
-    walk(sim, &chain[1], 0, w.y, w.bottom(), p.1, margin, &mut Vec::new(), &mut ys);
+    walk(
+        sim,
+        &chain[1],
+        0,
+        w.y,
+        w.bottom(),
+        p.1,
+        margin,
+        &mut Vec::new(),
+        &mut ys,
+    );
     xs.sort_by_key(|a| a.len());
     ys.sort_by_key(|a| a.len());
     let mut out: Vec<Assign> = Vec::new();
@@ -1379,7 +1826,12 @@ fn steer_into(sim: &Sim, leaf: usize, p: (f64, f64)) -> Vec<Vec<(usize, f64)>> {
 /// within `tol` pixels on every edge.
 pub fn matches(live: &[(usize, Rect)], want: &[(usize, Rect)], tol: f64) -> Vec<(usize, bool)> {
     want.iter()
-        .map(|(w, r)| (*w, live.iter().any(|(lw, lr)| lw == w && lr.close_to(r, tol))))
+        .map(|(w, r)| {
+            (
+                *w,
+                live.iter().any(|(lw, lr)| lw == w && lr.close_to(r, tol)),
+            )
+        })
         .collect()
 }
 
@@ -1416,17 +1868,32 @@ mod tests {
 
     fn assert_rects(got: &[(usize, Rect)], want: &[(usize, Rect)]) {
         for (w, m) in matches(got, want, 1.0) {
-            assert!(m, "window {w}: got {:?}, want {:?}", got.iter().find(|g| g.0 == w), want.iter().find(|g| g.0 == w));
+            assert!(
+                m,
+                "window {w}: got {:?}, want {:?}",
+                got.iter().find(|g| g.0 == w),
+                want.iter().find(|g| g.0 == w)
+            );
         }
         assert_eq!(got.len(), want.len());
     }
 
     fn sbs(ratio: f64, a: Tree, b: Tree) -> Tree {
-        Tree::Split { side_by_side: true, ratio, first: Box::new(a), second: Box::new(b) }
+        Tree::Split {
+            side_by_side: true,
+            ratio,
+            first: Box::new(a),
+            second: Box::new(b),
+        }
     }
 
     fn tb(ratio: f64, a: Tree, b: Tree) -> Tree {
-        Tree::Split { side_by_side: false, ratio, first: Box::new(a), second: Box::new(b) }
+        Tree::Split {
+            side_by_side: false,
+            ratio,
+            first: Box::new(a),
+            second: Box::new(b),
+        }
     }
 
     fn leaf(w: usize) -> Tree {
@@ -1435,16 +1902,36 @@ mod tests {
 
     /// The layout from the bug report: (Claude over grok) | x.com.
     fn bug_saved() -> Vec<Rect> {
-        vec![r(7, 33, 1269, 696), r(7, 737, 1269, 696), r(1284, 33, 1269, 1400)]
+        vec![
+            r(7, 33, 1269, 696),
+            r(7, 737, 1269, 696),
+            r(1284, 33, 1269, 1400),
+        ]
     }
 
     #[test]
     fn infer_bug_layout() {
         let t = infer_tree(&bug_saved(), &omarchy()).unwrap();
-        let Tree::Split { side_by_side: true, ratio, first, second } = &t else { panic!("{t:?}") };
+        let Tree::Split {
+            side_by_side: true,
+            ratio,
+            first,
+            second,
+        } = &t
+        else {
+            panic!("{t:?}")
+        };
         assert!((ratio - 1.0).abs() < 0.01, "{ratio}");
         assert_eq!(**second, leaf(2));
-        let Tree::Split { side_by_side: false, ratio, first: a, second: b } = &**first else { panic!("{first:?}") };
+        let Tree::Split {
+            side_by_side: false,
+            ratio,
+            first: a,
+            second: b,
+        } = &**first
+        else {
+            panic!("{first:?}")
+        };
         assert!((ratio - 1.0).abs() < 0.01);
         assert_eq!((&**a, &**b), (&leaf(0), &leaf(1)));
         // And laying it out again gives the saved rectangles.
@@ -1457,7 +1944,10 @@ mod tests {
     fn infer_grid_prefers_dwindle_axis() {
         let w = work_1920();
         let t = sbs(1.0, tb(1.0, leaf(0), leaf(1)), tb(1.0, leaf(2), leaf(3)));
-        let rects: Vec<Rect> = layout_rects(&t, w, &omarchy()).into_iter().map(|(_, r)| r).collect();
+        let rects: Vec<Rect> = layout_rects(&t, w, &omarchy())
+            .into_iter()
+            .map(|(_, r)| r)
+            .collect();
         assert_eq!(infer_tree(&rects, &omarchy()).unwrap(), t);
     }
 
@@ -1465,22 +1955,37 @@ mod tests {
     fn infer_three_columns_as_caterpillar() {
         let w = work_1920();
         let t = sbs(0.66, leaf(0), sbs(1.0, leaf(1), leaf(2)));
-        let rects: Vec<Rect> = layout_rects(&t, w, &omarchy()).into_iter().map(|(_, r)| r).collect();
+        let rects: Vec<Rect> = layout_rects(&t, w, &omarchy())
+            .into_iter()
+            .map(|(_, r)| r)
+            .collect();
         let got = infer_tree(&rects, &omarchy()).unwrap();
-        let Tree::Split { first, .. } = &got else { panic!() };
+        let Tree::Split { first, .. } = &got else {
+            panic!()
+        };
         assert_eq!(**first, leaf(0));
-        assert_rects(&layout_rects(&got, w, &omarchy()), &layout_rects(&t, w, &omarchy()));
+        assert_rects(
+            &layout_rects(&got, w, &omarchy()),
+            &layout_rects(&t, w, &omarchy()),
+        );
     }
 
     #[test]
     fn infer_uneven_ratios() {
         let w = work_1920();
         let t = sbs(1.3, tb(0.6, leaf(0), leaf(1)), leaf(2));
-        let rects: Vec<Rect> = layout_rects(&t, w, &omarchy()).into_iter().map(|(_, r)| r).collect();
+        let rects: Vec<Rect> = layout_rects(&t, w, &omarchy())
+            .into_iter()
+            .map(|(_, r)| r)
+            .collect();
         let got = infer_tree(&rects, &omarchy()).unwrap();
-        let Tree::Split { ratio, first, .. } = &got else { panic!() };
+        let Tree::Split { ratio, first, .. } = &got else {
+            panic!()
+        };
         assert!((ratio - 1.3).abs() < 0.002, "{ratio}");
-        let Tree::Split { ratio, .. } = &**first else { panic!() };
+        let Tree::Split { ratio, .. } = &**first else {
+            panic!()
+        };
         assert!((ratio - 0.6).abs() < 0.002, "{ratio}");
     }
 
@@ -1493,8 +1998,14 @@ mod tests {
     #[test]
     fn prune_like_dwindle() {
         let t = sbs(1.0, tb(1.2, leaf(0), leaf(1)), leaf(2));
-        assert_eq!(t.clone().prune(&|w| w != 2), Some(tb(1.2, leaf(0), leaf(1))));
-        assert_eq!(t.clone().prune(&|w| w != 0), Some(sbs(1.0, leaf(1), leaf(2))));
+        assert_eq!(
+            t.clone().prune(&|w| w != 2),
+            Some(tb(1.2, leaf(0), leaf(1)))
+        );
+        assert_eq!(
+            t.clone().prune(&|w| w != 0),
+            Some(sbs(1.0, leaf(1), leaf(2)))
+        );
         assert_eq!(t.prune(&|_| false), None);
     }
 
@@ -1507,18 +2018,52 @@ mod tests {
         s.insert(0, c);
         assert_rects(&s.rects(), &[(0, r(7, 33, 1906, 1040))]);
         s.insert(1, c);
-        assert_rects(&s.rects(), &[(0, r(7, 33, 949, 1040)), (1, r(964, 33, 949, 1040))]);
+        assert_rects(
+            &s.rects(),
+            &[(0, r(7, 33, 949, 1040)), (1, r(964, 33, 949, 1040))],
+        );
         // The cursor is on the border: the tie goes to the older leaf.
         s.insert(2, c);
-        assert_rects(&s.rects(), &[(0, r(7, 33, 949, 516)), (1, r(964, 33, 949, 1040)), (2, r(7, 557, 949, 516))]);
+        assert_rects(
+            &s.rects(),
+            &[
+                (0, r(7, 33, 949, 516)),
+                (1, r(964, 33, 949, 1040)),
+                (2, r(7, 557, 949, 516)),
+            ],
+        );
         s.remove(1);
-        assert_rects(&s.rects(), &[(0, r(7, 33, 1906, 516)), (2, r(7, 557, 1906, 516))]);
+        assert_rects(
+            &s.rects(),
+            &[(0, r(7, 33, 1906, 516)), (2, r(7, 557, 1906, 516))],
+        );
         s.insert(1, c);
-        assert_rects(&s.rects(), &[(0, r(7, 33, 949, 516)), (1, r(964, 33, 949, 516)), (2, r(7, 557, 1906, 516))]);
+        assert_rects(
+            &s.rects(),
+            &[
+                (0, r(7, 33, 949, 516)),
+                (1, r(964, 33, 949, 516)),
+                (2, r(7, 557, 1906, 516)),
+            ],
+        );
         s.resize(2, 0.0, -100.0);
-        assert_rects(&s.rects(), &[(0, r(7, 33, 949, 416)), (1, r(964, 33, 949, 416)), (2, r(7, 457, 1906, 616))]);
+        assert_rects(
+            &s.rects(),
+            &[
+                (0, r(7, 33, 949, 416)),
+                (1, r(964, 33, 949, 416)),
+                (2, r(7, 457, 1906, 616)),
+            ],
+        );
         s.resize(0, 300.0, 0.0);
-        assert_rects(&s.rects(), &[(0, r(7, 33, 1249, 416)), (1, r(1264, 33, 649, 416)), (2, r(7, 457, 1906, 616))]);
+        assert_rects(
+            &s.rects(),
+            &[
+                (0, r(7, 33, 1249, 416)),
+                (1, r(1264, 33, 649, 416)),
+                (2, r(7, 457, 1906, 616)),
+            ],
+        );
     }
 
     /// The bug: with x.com closed, the other two collapse to top/bottom and
@@ -1535,7 +2080,11 @@ mod tests {
         s.insert(2, (600.0, 1000.0));
         assert_rects(
             &s.rects(),
-            &[(0, r(7, 33, 2546, 696)), (1, r(7, 737, 1269, 696)), (2, r(1284, 737, 1269, 696))],
+            &[
+                (0, r(7, 33, 2546, 696)),
+                (1, r(7, 737, 1269, 696)),
+                (2, r(1284, 737, 1269, 696)),
+            ],
         );
     }
 
@@ -1546,13 +2095,21 @@ mod tests {
         run_at(plan, live, place, None)
     }
 
-    fn run_at(plan: &Plan, live: &Sim, place: Placement, pointer: Option<(f64, f64)>) -> Vec<(usize, Rect)> {
+    fn run_at(
+        plan: &Plan,
+        live: &Sim,
+        place: Placement,
+        pointer: Option<(f64, f64)>,
+    ) -> Vec<(usize, Rect)> {
         let mut s = live.clone();
         s.pointer = pointer;
         let user = s.cfg;
         s.cfg = user.during_plan();
         for op in &plan.ops {
-            assert!(s.apply(op, place), "op {op:?} would land somewhere unpredictable");
+            assert!(
+                s.apply(op, place),
+                "op {op:?} would land somewhere unpredictable"
+            );
         }
         s.cfg = user;
         s.recalc();
@@ -1574,18 +2131,33 @@ mod tests {
     }
 
     fn uses_pointer(plan: &Plan) -> bool {
-        plan.ops.iter().any(|o| matches!(o, Op::Insert { near_pointer: true, .. }))
+        plan.ops.iter().any(|o| {
+            matches!(
+                o,
+                Op::Insert {
+                    near_pointer: true,
+                    ..
+                }
+            )
+        })
     }
 
     fn check_at(target: &Tree, work: Rect, place: Placement, pointer: Option<(f64, f64)>) -> Plan {
         let cfg = omarchy();
-        let plan = plan_rebuild(target, work, &cfg, place, pointer).unwrap_or_else(|e| panic!("{target:?} {place:?}: {e}"));
+        let plan = plan_rebuild(target, work, &cfg, place, pointer)
+            .unwrap_or_else(|e| panic!("{target:?} {place:?}: {e}"));
         assert!(plan.exact, "{target:?}");
         let want = layout_rects(target, work, &cfg);
         assert_rects(&plan.expected, &want);
         let n = target.leaves().len();
-        for start in [(work.x + 10.0, work.y + 10.0), (work.right() - 10.0, work.bottom() - 10.0)] {
-            assert_rects(&run_at(&plan, &messy(work, n, start), place, pointer), &want);
+        for start in [
+            (work.x + 10.0, work.y + 10.0),
+            (work.right() - 10.0, work.bottom() - 10.0),
+        ] {
+            assert_rects(
+                &run_at(&plan, &messy(work, n, start), place, pointer),
+                &want,
+            );
         }
         plan
     }
@@ -1600,15 +2172,31 @@ mod tests {
             ops: vec![
                 Op::Float(1),
                 Op::Float(2),
-                Op::Insert { win: 2, side_by_side: false, new_first: true, ratio: 0.8, near_pointer: false },
-                Op::Insert { win: 1, side_by_side: true, new_first: false, ratio: 1.2, near_pointer: false },
+                Op::Insert {
+                    win: 2,
+                    side_by_side: false,
+                    new_first: true,
+                    ratio: 0.8,
+                    near_pointer: false,
+                },
+                Op::Insert {
+                    win: 1,
+                    side_by_side: true,
+                    new_first: false,
+                    ratio: 1.2,
+                    near_pointer: false,
+                },
             ],
             expected: Vec::new(),
             exact: true,
         };
         assert_rects(
             &run(&plan, &live, Placement::FirstNode),
-            &[(0, r(7, 453, 1140, 620)), (1, r(1155, 453, 758, 620)), (2, r(7, 33, 1906, 412))],
+            &[
+                (0, r(7, 453, 1140, 620)),
+                (1, r(1155, 453, 758, 620)),
+                (2, r(7, 33, 1906, 412)),
+            ],
         );
     }
 
@@ -1635,8 +2223,17 @@ mod tests {
     fn splittable(t: &Tree, tile: Rect) -> bool {
         match t {
             Tree::Leaf(_) => true,
-            Tree::Split { side_by_side, ratio, first, second } => {
-                let ok = if *side_by_side { tile.w > tile.h * MULT_SIDE + ASPECT_MARGIN } else { tile.w < tile.h * MULT_STACK - ASPECT_MARGIN };
+            Tree::Split {
+                side_by_side,
+                ratio,
+                first,
+                second,
+            } => {
+                let ok = if *side_by_side {
+                    tile.w > tile.h * MULT_SIDE + ASPECT_MARGIN
+                } else {
+                    tile.w < tile.h * MULT_STACK - ASPECT_MARGIN
+                };
                 let (a, b) = split_box(&tile, *side_by_side, *ratio);
                 ok && splittable(first, a) && splittable(second, b)
             }
@@ -1661,7 +2258,12 @@ mod tests {
                     _ if splittable(&t, w) => {
                         // The fallback, with the pointer in each quadrant.
                         for c in quadrants(w).into_iter().take(4) {
-                            assert!(uses_pointer(&check_at(&t, w, Placement::FirstNode, Some(c))));
+                            assert!(uses_pointer(&check_at(
+                                &t,
+                                w,
+                                Placement::FirstNode,
+                                Some(c)
+                            )));
                         }
                         pointer.push(shape_of_tree(&t));
                     }
@@ -1673,27 +2275,52 @@ mod tests {
         // more than three times wider than tall split into top and bottom).
         assert_eq!(free + pointer.len() + skipped.len(), 274);
         eprintln!("pointer-free {free}, need the pointer {pointer:?}, impossible {skipped:?}");
-        assert!(free >= 261 && pointer.len() <= 2 && skipped.len() <= 11, "{free} {pointer:?} {skipped:?}");
+        assert!(
+            free >= 261 && pointer.len() <= 2 && skipped.len() <= 11,
+            "{free} {pointer:?} {skipped:?}"
+        );
         // Every tree of up to four windows that dwindle can split that way,
         // caterpillars and grids among them, is pointer-free. The impossible
         // ones stack four or more full-width rows: a tile more than three
         // times wider than tall would have to be split top/bottom.
-        assert!(pointer.iter().all(|s| s.matches(['|', '/']).count() == 4), "{pointer:?}");
-        assert!(skipped.iter().all(|s| s.matches('/').count() >= 3), "{skipped:?}");
+        assert!(
+            pointer.iter().all(|s| s.matches(['|', '/']).count() == 4),
+            "{pointer:?}"
+        );
+        assert!(
+            skipped.iter().all(|s| s.matches('/').count() >= 3),
+            "{skipped:?}"
+        );
     }
 
     #[test]
     fn hidden_six_windows() {
         let w = work_2560();
-        let caterpillar = sbs(1.0, leaf(0), tb(1.0, leaf(1), sbs(1.0, leaf(2), tb(1.0, leaf(3), sbs(1.0, leaf(4), leaf(5))))));
-        let grid_2x3 = tb(1.0, sbs(0.66, leaf(0), sbs(1.0, leaf(1), leaf(2))), sbs(0.66, leaf(3), sbs(1.0, leaf(4), leaf(5))));
+        let caterpillar = sbs(
+            1.0,
+            leaf(0),
+            tb(
+                1.0,
+                leaf(1),
+                sbs(1.0, leaf(2), tb(1.0, leaf(3), sbs(1.0, leaf(4), leaf(5)))),
+            ),
+        );
+        let grid_2x3 = tb(
+            1.0,
+            sbs(0.66, leaf(0), sbs(1.0, leaf(1), leaf(2))),
+            sbs(0.66, leaf(3), sbs(1.0, leaf(4), leaf(5))),
+        );
         for t in [caterpillar, grid_2x3] {
             let plan = check(&t, w, Placement::FirstNode);
             assert!(!uses_pointer(&plan));
         }
         // Three columns of two: three regions of several windows, which the
         // oldest-node rule cannot build; the pointer fallback does.
-        let grid_3x2 = sbs(0.66, tb(1.0, leaf(0), leaf(1)), sbs(1.0, tb(1.0, leaf(2), leaf(3)), tb(1.0, leaf(4), leaf(5))));
+        let grid_3x2 = sbs(
+            0.66,
+            tb(1.0, leaf(0), leaf(1)),
+            sbs(1.0, tb(1.0, leaf(2), leaf(3)), tb(1.0, leaf(4), leaf(5))),
+        );
         assert!(plan_rebuild(&grid_3x2, w, &omarchy(), Placement::FirstNode, None).is_err());
         for c in quadrants(w).into_iter().take(4) {
             check_at(&grid_3x2, w, Placement::FirstNode, Some(c));
@@ -1703,11 +2330,23 @@ mod tests {
     #[test]
     fn hidden_uneven_ratios_and_grid() {
         let w = work_1920();
-        check(&sbs(1.3, tb(0.6, leaf(0), leaf(1)), leaf(2)), w, Placement::FirstNode);
-        check(&sbs(1.0, tb(1.0, leaf(0), leaf(1)), tb(1.0, leaf(2), leaf(3))), w, Placement::FirstNode);
+        check(
+            &sbs(1.3, tb(0.6, leaf(0), leaf(1)), leaf(2)),
+            w,
+            Placement::FirstNode,
+        );
+        check(
+            &sbs(1.0, tb(1.0, leaf(0), leaf(1)), tb(1.0, leaf(2), leaf(3))),
+            w,
+            Placement::FirstNode,
+        );
         // A grid whose root ratio no resize can reach once it is built: it
         // must be given at creation.
-        check(&sbs(0.7, sbs(1.4, leaf(0), leaf(1)), sbs(0.6, leaf(2), leaf(3))), w, Placement::FirstNode);
+        check(
+            &sbs(0.7, sbs(1.4, leaf(0), leaf(1)), sbs(0.6, leaf(2), leaf(3))),
+            w,
+            Placement::FirstNode,
+        );
     }
 
     fn quadrants(w: Rect) -> [(f64, f64); 5] {
@@ -1726,7 +2365,11 @@ mod tests {
         let monitor = Rect::new(0.0, 0.0, 2560.0, 1440.0);
         // What the launch left: x.com split grok.
         let mut live = Sim::new(work_2560(), cfg);
-        for (w, p) in [(0, (500.0, 300.0)), (2, (500.0, 300.0)), (1, (500.0, 300.0))] {
+        for (w, p) in [
+            (0, (500.0, 300.0)),
+            (2, (500.0, 300.0)),
+            (1, (500.0, 300.0)),
+        ] {
             live.insert(w, p);
         }
         live.remove(2);
@@ -1761,7 +2404,14 @@ mod tests {
                 }
             }
             // Pointer on another monitor: the first-leaf rule throughout.
-            check(t, w, Placement::Visible { pointer: (3000.0, 500.0), monitor });
+            check(
+                t,
+                w,
+                Placement::Visible {
+                    pointer: (3000.0, 500.0),
+                    monitor,
+                },
+            );
         }
     }
 
@@ -1769,13 +2419,30 @@ mod tests {
     fn visible_refuses_pointer_on_the_bar() {
         let monitor = Rect::new(0.0, 0.0, 1920.0, 1080.0);
         let t = sbs(1.0, leaf(0), leaf(1));
-        let e = plan_rebuild(&t, work_1920(), &omarchy(), Placement::Visible { pointer: (900.0, 10.0), monitor }, None).unwrap_err();
+        let e = plan_rebuild(
+            &t,
+            work_1920(),
+            &omarchy(),
+            Placement::Visible {
+                pointer: (900.0, 10.0),
+                monitor,
+            },
+            None,
+        )
+        .unwrap_err();
         assert!(e.contains("bar"), "{e}");
     }
 
     #[test]
     fn plan_single_window_needs_nothing() {
-        let plan = plan_rebuild(&leaf(0), work_1920(), &omarchy(), Placement::FirstNode, None).unwrap();
+        let plan = plan_rebuild(
+            &leaf(0),
+            work_1920(),
+            &omarchy(),
+            Placement::FirstNode,
+            None,
+        )
+        .unwrap();
         assert!(plan.ops.is_empty());
     }
 
@@ -1783,8 +2450,22 @@ mod tests {
     fn plan_floats_only_what_it_puts_back() {
         let t = sbs(1.0, leaf(0), tb(1.0, leaf(1), leaf(2)));
         let plan = check(&t, work_1920(), Placement::FirstNode);
-        let mut floats: Vec<usize> = plan.ops.iter().filter_map(|o| if let Op::Float(w) = o { Some(*w) } else { None }).collect();
-        let mut inserts: Vec<usize> = plan.ops.iter().filter_map(|o| if let Op::Insert { win, .. } = o { Some(*win) } else { None }).collect();
+        let mut floats: Vec<usize> = plan
+            .ops
+            .iter()
+            .filter_map(|o| if let Op::Float(w) = o { Some(*w) } else { None })
+            .collect();
+        let mut inserts: Vec<usize> = plan
+            .ops
+            .iter()
+            .filter_map(|o| {
+                if let Op::Insert { win, .. } = o {
+                    Some(*win)
+                } else {
+                    None
+                }
+            })
+            .collect();
         floats.sort();
         inserts.sort();
         assert_eq!(floats, inserts);
@@ -1795,12 +2476,22 @@ mod tests {
     /// planned, but flagged as not exact.
     #[test]
     fn without_preserve_split_inconsistent_shapes_are_flagged() {
-        let cfg = DwindleConfig { preserve_split: false, ..omarchy() };
+        let cfg = DwindleConfig {
+            preserve_split: false,
+            ..omarchy()
+        };
         let w = work_2560();
         let ok = sbs(1.0, tb(1.0, leaf(0), leaf(1)), leaf(2));
-        assert!(plan_rebuild(&ok, w, &cfg, Placement::FirstNode, None).unwrap().exact);
+        assert!(
+            plan_rebuild(&ok, w, &cfg, Placement::FirstNode, None)
+                .unwrap()
+                .exact
+        );
         let odd = tb(1.0, leaf(0), leaf(1));
-        assert!(!plan_rebuild(&odd, w, &cfg, Placement::FirstNode, None).unwrap().exact);
+        assert!(
+            !plan_rebuild(&odd, w, &cfg, Placement::FirstNode, None)
+                .unwrap()
+                .exact
+        );
     }
 }
-

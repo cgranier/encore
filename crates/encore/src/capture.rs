@@ -7,7 +7,9 @@
 use crate::browser::{self, BrowserWindow};
 use crate::config::Config;
 use crate::hypr;
-use crate::model::{ForegroundProcess, Launch, Layout, MonitorInfo, TerminalHint, WindowEntry, SCHEMA};
+use crate::model::{
+    ForegroundProcess, Launch, Layout, MonitorInfo, TerminalHint, WindowEntry, SCHEMA,
+};
 use crate::terminal::{self, Proc, TerminalKind};
 use anyhow::Result;
 use std::collections::HashSet;
@@ -43,7 +45,9 @@ pub fn split_cmdline(raw: &[u8], exe: Option<&str>) -> Vec<String> {
 }
 
 fn read_exe(pid: i32) -> Option<String> {
-    fs::read_link(format!("/proc/{pid}/exe")).ok().map(|p| p.to_string_lossy().into_owned())
+    fs::read_link(format!("/proc/{pid}/exe"))
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
 }
 
 fn read_argv(pid: i32) -> Vec<String> {
@@ -52,12 +56,18 @@ fn read_argv(pid: i32) -> Vec<String> {
 }
 
 fn read_cwd(pid: i32) -> Option<String> {
-    fs::read_link(format!("/proc/{pid}/cwd")).ok().map(|p| p.to_string_lossy().into_owned())
+    fs::read_link(format!("/proc/{pid}/cwd"))
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
 }
 
 fn read_proc(pid: i32) -> Option<Proc> {
     let stat = terminal::parse_stat(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)?;
-    Some(Proc { stat, argv: read_argv(pid), cwd: read_cwd(pid) })
+    Some(Proc {
+        stat,
+        argv: read_argv(pid),
+        cwd: read_cwd(pid),
+    })
 }
 
 /// Direct children of `pid`, across all of its threads (a terminal may spawn
@@ -67,7 +77,10 @@ fn read_children(pid: i32) -> Vec<Proc> {
     if let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) {
         for task in tasks.flatten() {
             let text = fs::read_to_string(task.path().join("children")).unwrap_or_default();
-            pids.extend(text.split_whitespace().filter_map(|p| p.parse::<i32>().ok()));
+            pids.extend(
+                text.split_whitespace()
+                    .filter_map(|p| p.parse::<i32>().ok()),
+            );
         }
     }
     pids.sort_unstable();
@@ -86,12 +99,15 @@ fn read_foreground_candidates(shell: &terminal::ProcStat) -> Vec<Proc> {
             return vec![leader];
         }
     }
-    let Ok(entries) = fs::read_dir("/proc") else { return Vec::new() };
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
     entries
         .flatten()
         .filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok())
         .filter_map(|pid| {
-            let stat = terminal::parse_stat(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)?;
+            let stat =
+                terminal::parse_stat(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)?;
             (stat.pgrp == shell.tpgid).then_some(pid)
         })
         .filter_map(read_proc)
@@ -102,7 +118,10 @@ fn read_foreground_candidates(shell: &terminal::ProcStat) -> Vec<Proc> {
 fn terminal_hint(pid: i32, kind: TerminalKind, title: &str, cfg: &Config) -> TerminalHint {
     let children = read_children(pid);
     let shells = terminal::shells(&children);
-    let candidates: Vec<Vec<Proc>> = shells.iter().map(|s| read_foreground_candidates(&s.stat)).collect();
+    let candidates: Vec<Vec<Proc>> = shells
+        .iter()
+        .map(|s| read_foreground_candidates(&s.stat))
+        .collect();
     let foregrounds: Vec<Option<&Proc>> = shells
         .iter()
         .zip(&candidates)
@@ -117,7 +136,12 @@ fn terminal_hint(pid: i32, kind: TerminalKind, title: &str, cfg: &Config) -> Ter
 }
 
 /// Pure part of `terminal_hint`.
-pub fn build_hint(kind: TerminalKind, shell: Option<&Proc>, foreground: Option<&Proc>, cfg: &Config) -> TerminalHint {
+pub fn build_hint(
+    kind: TerminalKind,
+    shell: Option<&Proc>,
+    foreground: Option<&Proc>,
+    cfg: &Config,
+) -> TerminalHint {
     let foreground = foreground.map(|f| {
         let [argv0, comm] = f.names();
         (
@@ -134,9 +158,13 @@ pub fn build_hint(kind: TerminalKind, shell: Option<&Proc>, foreground: Option<&
         shell_cwd: shell.and_then(|s| s.cwd.clone()),
         shell: shell.map(|s| {
             let [argv0, comm] = s.names();
-            if argv0.is_empty() { comm } else { argv0 }.trim_start_matches('-').to_string()
+            if argv0.is_empty() { comm } else { argv0 }
+                .trim_start_matches('-')
+                .to_string()
         }),
-        relaunch_foreground: foreground.as_ref().is_some_and(|(f, ok)| *ok && !f.argv.is_empty()),
+        relaunch_foreground: foreground
+            .as_ref()
+            .is_some_and(|(f, ok)| *ok && !f.argv.is_empty()),
         foreground: foreground.map(|(f, _)| f),
     }
 }
@@ -151,17 +179,24 @@ fn read_desktop_webapp_urls() -> Vec<String> {
         .ok()
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
-    let dirs = data_home.into_iter().chain(data_dirs.split(':').map(PathBuf::from));
+    let dirs = data_home
+        .into_iter()
+        .chain(data_dirs.split(':').map(PathBuf::from));
     let mut urls = Vec::new();
     for dir in dirs {
-        let Ok(entries) = fs::read_dir(dir.join("applications")) else { continue };
+        let Ok(entries) = fs::read_dir(dir.join("applications")) else {
+            continue;
+        };
         let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
         paths.sort();
         for path in paths {
             if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
                 continue;
             }
-            if let Some(url) = fs::read_to_string(&path).ok().and_then(|t| browser::desktop_webapp_url(&t)) {
+            if let Some(url) = fs::read_to_string(&path)
+                .ok()
+                .and_then(|t| browser::desktop_webapp_url(&t))
+            {
                 urls.push(url);
             }
         }
@@ -220,7 +255,12 @@ pub fn snapshot_with(name: &str, cfg: &Config) -> Result<Layout> {
     let clients = hypr::clients()?;
     // Older Hyprland has no `tiledLayout`; leave it unrecorded then.
     let layouts: Vec<(i32, String)> = hypr::workspaces()
-        .map(|ws| ws.into_iter().filter(|w| !w.tiled_layout.is_empty()).map(|w| (w.id, w.tiled_layout)).collect())
+        .map(|ws| {
+            ws.into_iter()
+                .filter(|w| !w.tiled_layout.is_empty())
+                .map(|w| (w.id, w.tiled_layout))
+                .collect()
+        })
         .unwrap_or_default();
 
     let monitor_name = |id: i32| {
@@ -238,8 +278,18 @@ pub fn snapshot_with(name: &str, cfg: &Config) -> Result<Layout> {
             continue;
         }
         let exe = read_exe(c.pid);
-        let mut launch = Launch { argv: read_argv(c.pid), cwd: read_cwd(c.pid), ..Default::default() };
-        let program_names: Vec<&str> = launch.argv.first().map(String::as_str).into_iter().chain(exe.as_deref()).collect();
+        let mut launch = Launch {
+            argv: read_argv(c.pid),
+            cwd: read_cwd(c.pid),
+            ..Default::default()
+        };
+        let program_names: Vec<&str> = launch
+            .argv
+            .first()
+            .map(String::as_str)
+            .into_iter()
+            .chain(exe.as_deref())
+            .collect();
         if cfg.is_terminal(&c.class) || cfg.is_terminal(&c.initial_class) {
             let kind = TerminalKind::from_program(&program_names);
             launch.terminal = Some(terminal_hint(c.pid, kind, &c.title, cfg));
@@ -247,7 +297,10 @@ pub fn snapshot_with(name: &str, cfg: &Config) -> Result<Layout> {
             let urls = desktop_urls.get_or_insert_with(read_desktop_webapp_urls);
             launch.browser = Some(browser::classify(&c.class, &launch.argv, urls));
         }
-        let tiled_layout = layouts.iter().find(|(id, _)| *id == c.workspace.id).map(|(_, l)| l.clone());
+        let tiled_layout = layouts
+            .iter()
+            .find(|(id, _)| *id == c.workspace.id)
+            .map(|(_, l)| l.clone());
         windows.push(WindowEntry {
             class: c.class,
             initial_class: c.initial_class,
@@ -303,9 +356,18 @@ mod tests {
 
     #[test]
     fn cmdline_nul_separated() {
-        assert_eq!(split_cmdline(b"alacritty\0--working-directory=/home/u\0", Some("/usr/bin/alacritty")), v(&["alacritty", "--working-directory=/home/u"]));
+        assert_eq!(
+            split_cmdline(
+                b"alacritty\0--working-directory=/home/u\0",
+                Some("/usr/bin/alacritty")
+            ),
+            v(&["alacritty", "--working-directory=/home/u"])
+        );
         // A single NUL-separated argument with a space in it, no exe match.
-        assert_eq!(split_cmdline(b"bash\0-c\0echo hi\0", None), v(&["bash", "-c", "echo hi"]));
+        assert_eq!(
+            split_cmdline(b"bash\0-c\0echo hi\0", None),
+            v(&["bash", "-c", "echo hi"])
+        );
         assert!(split_cmdline(b"", None).is_empty());
     }
 
@@ -314,7 +376,11 @@ mod tests {
         let raw = b"/usr/lib/chromium/chromium --ozone-platform=wayland --app=https://x.com/\0";
         assert_eq!(
             split_cmdline(raw, Some("/usr/lib/chromium/chromium")),
-            v(&["/usr/lib/chromium/chromium", "--ozone-platform=wayland", "--app=https://x.com/"])
+            v(&[
+                "/usr/lib/chromium/chromium",
+                "--ozone-platform=wayland",
+                "--app=https://x.com/"
+            ])
         );
         // Without the exe, plain whitespace splitting.
         assert_eq!(split_cmdline(raw, None).len(), 3);
@@ -325,10 +391,17 @@ mod tests {
         let raw = b"/opt/Grok Bot/grok-bot --ozone-platform=wayland --enable-wayland-ime\0";
         assert_eq!(
             split_cmdline(raw, Some("/opt/Grok Bot/grok-bot (deleted)")),
-            v(&["/opt/Grok Bot/grok-bot", "--ozone-platform=wayland", "--enable-wayland-ime"])
+            v(&[
+                "/opt/Grok Bot/grok-bot",
+                "--ozone-platform=wayland",
+                "--enable-wayland-ime"
+            ])
         );
         // No arguments at all: the path stays whole.
-        assert_eq!(split_cmdline(b"/opt/Grok Bot/grok-bot\0", Some("/opt/Grok Bot/grok-bot")), v(&["/opt/Grok Bot/grok-bot"]));
+        assert_eq!(
+            split_cmdline(b"/opt/Grok Bot/grok-bot\0", Some("/opt/Grok Bot/grok-bot")),
+            v(&["/opt/Grok Bot/grok-bot"])
+        );
     }
 
     fn client(class: &str, ws_id: i32, ws_name: &str) -> hypr::Client {
@@ -349,10 +422,22 @@ mod tests {
         assert!(should_capture(&client("kitty", -98, "special:magic"), &cfg));
         assert!(should_capture(&client("kitty", -99, "special"), &cfg));
         assert!(!should_capture(&client("encore-ui", 1, "1"), &cfg));
-        assert!(!should_capture(&client("org.omarchy.screensaver", -97, "special:screensaver"), &cfg));
-        let no_special = Config { capture_special_workspaces: false, ..Config::default() };
-        assert!(!should_capture(&client("kitty", -98, "special:magic"), &no_special));
-        assert!(should_capture(&client("kitty", -1337, "name:mail"), &no_special));
+        assert!(!should_capture(
+            &client("org.omarchy.screensaver", -97, "special:screensaver"),
+            &cfg
+        ));
+        let no_special = Config {
+            capture_special_workspaces: false,
+            ..Config::default()
+        };
+        assert!(!should_capture(
+            &client("kitty", -98, "special:magic"),
+            &no_special
+        ));
+        assert!(should_capture(
+            &client("kitty", -1337, "name:mail"),
+            &no_special
+        ));
         assert!(!is_special_workspace("specialist"));
     }
 
@@ -360,25 +445,46 @@ mod tests {
         WindowEntry {
             class: class.into(),
             pid,
-            launch: Launch { argv: v(&["/usr/lib/chromium/chromium", "--app=https://x.com/"]), browser, ..Default::default() },
+            launch: Launch {
+                argv: v(&["/usr/lib/chromium/chromium", "--app=https://x.com/"]),
+                browser,
+                ..Default::default()
+            },
             ..Default::default()
         }
     }
 
     fn x_app() -> Option<BrowserWindow> {
-        Some(BrowserWindow::WebApp { url: "https://x.com/".into(), url_source: UrlSource::Process, profile: None })
+        Some(BrowserWindow::WebApp {
+            url: "https://x.com/".into(),
+            url_source: UrlSource::Process,
+            profile: None,
+        })
     }
 
     #[test]
     fn secondary_with_web_app_first_or_last() {
         let orders = [
-            vec![window("chrome-x.com__-Default", 7, x_app()), window("chromium", 7, Some(BrowserWindow::Normal))],
-            vec![window("chromium", 7, Some(BrowserWindow::Normal)), window("chrome-x.com__-Default", 7, x_app())],
+            vec![
+                window("chrome-x.com__-Default", 7, x_app()),
+                window("chromium", 7, Some(BrowserWindow::Normal)),
+            ],
+            vec![
+                window("chromium", 7, Some(BrowserWindow::Normal)),
+                window("chrome-x.com__-Default", 7, x_app()),
+            ],
         ];
         for mut ws in orders {
             mark_secondary(&mut ws);
-            assert!(ws.iter().all(|w| !w.secondary), "{:?}", ws.iter().map(|w| &w.class).collect::<Vec<_>>());
-            let cmds: HashSet<String> = ws.iter().map(|w| w.launch.shell_command().unwrap()).collect();
+            assert!(
+                ws.iter().all(|w| !w.secondary),
+                "{:?}",
+                ws.iter().map(|w| &w.class).collect::<Vec<_>>()
+            );
+            let cmds: HashSet<String> = ws
+                .iter()
+                .map(|w| w.launch.shell_command().unwrap())
+                .collect();
             assert_eq!(cmds.len(), 2);
             assert!(cmds.contains("/usr/lib/chromium/chromium"));
             assert!(cmds.contains("/usr/lib/chromium/chromium --app=https://x.com/"));
@@ -399,7 +505,12 @@ mod tests {
                 pid: 10,
                 launch: Launch {
                     argv: v(&["kitty"]),
-                    terminal: Some(build_hint(TerminalKind::Kitty, None, None, &Config::default())),
+                    terminal: Some(build_hint(
+                        TerminalKind::Kitty,
+                        None,
+                        None,
+                        &Config::default(),
+                    )),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -408,7 +519,12 @@ mod tests {
                 pid: 10,
                 launch: Launch {
                     argv: v(&["kitty"]),
-                    terminal: Some(build_hint(TerminalKind::Kitty, None, None, &Config::default())),
+                    terminal: Some(build_hint(
+                        TerminalKind::Kitty,
+                        None,
+                        None,
+                        &Config::default(),
+                    )),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -416,12 +532,23 @@ mod tests {
         ];
         mark_secondary(&mut ws);
         let flags: Vec<bool> = ws.iter().map(|w| w.secondary).collect();
-        assert_eq!(flags, vec![false, false, true, false, false, false, true, false, false]);
+        assert_eq!(
+            flags,
+            vec![false, false, true, false, false, false, true, false, false]
+        );
     }
 
     fn proc(pid: i32, comm: &str, argv: &[&str], cwd: &str) -> Proc {
         Proc {
-            stat: ProcStat { pid, comm: comm.into(), ppid: 1, pgrp: pid, session: pid, tty_nr: 1, tpgid: pid },
+            stat: ProcStat {
+                pid,
+                comm: comm.into(),
+                ppid: 1,
+                pgrp: pid,
+                session: pid,
+                tty_nr: 1,
+                tpgid: pid,
+            },
             argv: v(argv),
             cwd: Some(cwd.into()),
         }
@@ -430,12 +557,25 @@ mod tests {
     #[test]
     fn terminal_hint_and_relaunch() {
         let shell = proc(5128, "bash", &["-bash"], "/home/u/Projects/encore");
-        let fg = proc(900, "claude", &["/home/u/.local/bin/claude", "--resume"], "/home/u/Projects/encore");
+        let fg = proc(
+            900,
+            "claude",
+            &["/home/u/.local/bin/claude", "--resume"],
+            "/home/u/Projects/encore",
+        );
 
         // Default config: hint recorded, foreground not relaunched.
-        let hint = build_hint(TerminalKind::Alacritty, Some(&shell), Some(&fg), &Config::default());
+        let hint = build_hint(
+            TerminalKind::Alacritty,
+            Some(&shell),
+            Some(&fg),
+            &Config::default(),
+        );
         assert_eq!(hint.shell.as_deref(), Some("bash"));
-        assert_eq!(hint.foreground.as_ref().map(|f| f.name.as_str()), Some("claude"));
+        assert_eq!(
+            hint.foreground.as_ref().map(|f| f.name.as_str()),
+            Some("claude")
+        );
         assert!(!hint.relaunch_foreground);
         let launch = Launch {
             argv: v(&["alacritty", "--working-directory=/home/u"]),
@@ -449,10 +589,16 @@ mod tests {
         );
 
         // Allowlisted: relaunched with the terminal's run flag.
-        let cfg = Config { relaunch_foreground: v(&["claude"]), ..Config::default() };
+        let cfg = Config {
+            relaunch_foreground: v(&["claude"]),
+            ..Config::default()
+        };
         let hint = build_hint(TerminalKind::Alacritty, Some(&shell), Some(&fg), &cfg);
         assert!(hint.relaunch_foreground);
-        let launch = Launch { terminal: Some(hint), ..launch };
+        let launch = Launch {
+            terminal: Some(hint),
+            ..launch
+        };
         assert_eq!(
             launch.shell_command().unwrap(),
             "cd /home/u/Projects/encore && exec alacritty --working-directory=/home/u/Projects/encore -e /home/u/.local/bin/claude --resume"
@@ -460,7 +606,13 @@ mod tests {
 
         // No shell found: the terminal's own argv and cwd, as before.
         let hint = build_hint(TerminalKind::Alacritty, None, None, &cfg);
-        let launch = Launch { terminal: Some(hint), ..launch };
-        assert_eq!(launch.shell_command().unwrap(), "cd /home/u && exec alacritty --working-directory=/home/u");
+        let launch = Launch {
+            terminal: Some(hint),
+            ..launch
+        };
+        assert_eq!(
+            launch.shell_command().unwrap(),
+            "cd /home/u && exec alacritty --working-directory=/home/u"
+        );
     }
 }

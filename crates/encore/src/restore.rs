@@ -112,7 +112,10 @@ pub fn workspace_selector(w: &WindowEntry) -> Result<String, String> {
             format!("special:{name}")
         }
     } else if name.is_empty() {
-        return Err(format!("named workspace {} has no name recorded", w.workspace_id));
+        return Err(format!(
+            "named workspace {} has no name recorded",
+            w.workspace_id
+        ));
     } else {
         format!("name:{name}")
     };
@@ -123,7 +126,9 @@ pub fn workspace_selector(w: &WindowEntry) -> Result<String, String> {
 /// at the first `]`, so values containing either cannot be expressed.
 fn rule_value(what: &str, v: &str) -> Result<(), String> {
     if v.contains(';') || v.contains(']') {
-        Err(format!("{what} `{v}` contains `;` or `]`, which exec rules cannot carry"))
+        Err(format!(
+            "{what} `{v}` contains `;` or `]`, which exec rules cannot carry"
+        ))
     } else {
         Ok(())
     }
@@ -135,13 +140,16 @@ fn rule_value(what: &str, v: &str) -> Result<(), String> {
 /// into monitor-local coordinates, which is what the `move` rule takes) and
 /// `connected` the names of the monitors present now; `None` means unknown,
 /// in which case the saved monitor is assumed present.
-pub fn rules_for(w: &WindowEntry, saved: &[MonitorInfo], connected: Option<&[String]>) -> Result<String, String> {
+pub fn rules_for(
+    w: &WindowEntry,
+    saved: &[MonitorInfo],
+    connected: Option<&[String]>,
+) -> Result<String, String> {
     let ws = workspace_selector(w)?;
     rule_value("workspace", &ws)?;
     let mut rules = vec![format!("workspace {ws} silent")];
 
-    let present = !w.monitor.is_empty()
-        && connected.is_none_or(|c| c.contains(&w.monitor));
+    let present = !w.monitor.is_empty() && connected.is_none_or(|c| c.contains(&w.monitor));
     if present {
         rule_value("monitor", &w.monitor)?;
         // Without `silent` the rule focuses that monitor when it differs from
@@ -174,7 +182,11 @@ pub fn rules_for(w: &WindowEntry, saved: &[MonitorInfo], connected: Option<&[Str
 }
 
 fn label(w: &WindowEntry) -> String {
-    if w.title.is_empty() { w.class.clone() } else { format!("{} ({})", w.class, w.title) }
+    if w.title.is_empty() {
+        w.class.clone()
+    } else {
+        format!("{} ({})", w.class, w.title)
+    }
 }
 
 fn same_class(class: &str, initial_class: &str, c: &Client) -> bool {
@@ -183,7 +195,11 @@ fn same_class(class: &str, initial_class: &str, c: &Client) -> bool {
 }
 
 fn on_workspace(id: i32, name: &str, c: &Client) -> bool {
-    if id < 0 { c.workspace.name == name } else { c.workspace.id == id }
+    if id < 0 {
+        c.workspace.name == name
+    } else {
+        c.workspace.id == id
+    }
 }
 
 /// For `--missing`: decide which saved windows already have a live
@@ -240,7 +256,11 @@ pub enum Placement {
     /// The window mapped where it belongs; nothing to do.
     InPlace { pending: usize, address: String },
     /// The window mapped elsewhere; move it to `workspace`.
-    Move { pending: usize, address: String, workspace: String },
+    Move {
+        pending: usize,
+        address: String,
+        workspace: String,
+    },
 }
 
 /// Pair windows that appeared since `before` with pending entries.
@@ -279,7 +299,10 @@ pub fn correspond(pending: &[Pending], before: &[Client], now: &[Client]) -> Vec
         if let Some(i) = pick(&used, c, true) {
             used[i] = true;
             handled[k] = true;
-            out.push(Placement::InPlace { pending: i, address: c.address.clone() });
+            out.push(Placement::InPlace {
+                pending: i,
+                address: c.address.clone(),
+            });
         }
     }
     for (k, c) in fresh.iter().enumerate() {
@@ -312,7 +335,11 @@ fn launches_late(w: &WindowEntry) -> bool {
 
 pub fn restore(layout: &Layout, opts: &Options) -> Result<Report> {
     // Keep `encore watch` from autosaving while windows are still mapping.
-    let _guard = if opts.dry_run { None } else { Some(crate::guard::RestoreGuard::acquire()?) };
+    let _guard = if opts.dry_run {
+        None
+    } else {
+        Some(crate::guard::RestoreGuard::acquire()?)
+    };
     let mut report = Report::default();
     // Live window of each layout entry that has one: (entry index, address).
     let mut assigned: Vec<(usize, String)> = Vec::new();
@@ -327,8 +354,9 @@ pub fn restore(layout: &Layout, opts: &Options) -> Result<Report> {
     } else {
         None
     };
-    let connected: Option<Vec<String>> =
-        hypr::monitors().ok().map(|ms| ms.into_iter().map(|m| m.name).collect());
+    let connected: Option<Vec<String>> = hypr::monitors()
+        .ok()
+        .map(|ms| ms.into_iter().map(|m| m.name).collect());
 
     // Entries that would be launched, in layout order.
     let mut candidates: Vec<&WindowEntry> = Vec::new();
@@ -336,9 +364,13 @@ pub fn restore(layout: &Layout, opts: &Options) -> Result<Report> {
         if w.disabled {
             report.skipped.push((label(w), "disabled".into()));
         } else if w.secondary {
-            report.skipped.push((label(w), "shares a process with an earlier window".into()));
+            report
+                .skipped
+                .push((label(w), "shares a process with an earlier window".into()));
         } else if w.launch.shell_command().is_none() {
-            report.skipped.push((label(w), "no launch command recorded".into()));
+            report
+                .skipped
+                .push((label(w), "no launch command recorded".into()));
         } else {
             candidates.push(w);
         }
@@ -353,7 +385,13 @@ pub fn restore(layout: &Layout, opts: &Options) -> Result<Report> {
                 Some(j) => {
                     let c = &live[j];
                     assigned.push((index_of(layout, w), c.address.clone()));
-                    report.skipped.push((label(w), format!("already running ({} on workspace {})", c.class, c.workspace.name)));
+                    report.skipped.push((
+                        label(w),
+                        format!(
+                            "already running ({} on workspace {})",
+                            c.class, c.workspace.name
+                        ),
+                    ));
                 }
                 None => keep.push(w),
             }
@@ -365,7 +403,9 @@ pub fn restore(layout: &Layout, opts: &Options) -> Result<Report> {
 
     let mut launched: Vec<&WindowEntry> = Vec::new();
     for w in candidates {
-        let Some(cmd) = w.launch.shell_command() else { continue };
+        let Some(cmd) = w.launch.shell_command() else {
+            continue;
+        };
         let rules = match rules_for(w, &layout.monitors, connected.as_deref()) {
             Ok(r) => r,
             Err(why) => {
@@ -390,7 +430,13 @@ pub fn restore(layout: &Layout, opts: &Options) -> Result<Report> {
         let resolved = fix_placement(layout, &launched, before, opts.fixup, &mut report);
         if opts.arrange && !launched.is_empty() {
             assigned.extend(resolved);
-            arrange(layout, &launched, &assigned, opts.arrange_on_screen, &mut report);
+            arrange(
+                layout,
+                &launched,
+                &assigned,
+                opts.arrange_on_screen,
+                &mut report,
+            );
         }
     }
     Ok(report)
@@ -398,7 +444,11 @@ pub fn restore(layout: &Layout, opts: &Options) -> Result<Report> {
 
 /// Position of an entry (a reference into `layout.windows`) in the layout.
 fn index_of(layout: &Layout, w: &WindowEntry) -> usize {
-    layout.windows.iter().position(|x| std::ptr::eq(x, w)).expect("entry belongs to the layout")
+    layout
+        .windows
+        .iter()
+        .position(|x| std::ptr::eq(x, w))
+        .expect("entry belongs to the layout")
 }
 
 /// Placement fallback: for up to `timeout`, move windows of launched entries
@@ -416,7 +466,10 @@ fn fix_placement(
     let launched_pids: HashSet<i32> = launched.iter().map(|w| w.pid).filter(|p| *p > 0).collect();
     let mut pending: Vec<Pending> = Vec::new();
     let expected = launched.iter().copied().chain(
-        layout.windows.iter().filter(|w| w.secondary && !w.disabled && launched_pids.contains(&w.pid)),
+        layout
+            .windows
+            .iter()
+            .filter(|w| w.secondary && !w.disabled && launched_pids.contains(&w.pid)),
     );
     for w in expected {
         // Entries whose selector fails were reported when launching.
@@ -448,21 +501,38 @@ fn fix_placement(
         let mut done = vec![false; pending.len()];
         for p in placements {
             match p {
-                Placement::InPlace { pending: i, address } => {
+                Placement::InPlace {
+                    pending: i,
+                    address,
+                } => {
                     done[i] = true;
                     resolved.push((pending[i].entry, address.clone()));
-                    seen.push(Client { address, ..Default::default() });
+                    seen.push(Client {
+                        address,
+                        ..Default::default()
+                    });
                 }
-                Placement::Move { pending: i, address, workspace } => {
+                Placement::Move {
+                    pending: i,
+                    address,
+                    workspace,
+                } => {
                     match hypr::move_to_workspace_silent(&address, &workspace) {
                         Ok(()) => {
                             done[i] = true;
                             resolved.push((pending[i].entry, address.clone()));
                             report.moved.push((pending[i].label.clone(), workspace));
                         }
-                        Err(e) => errors[i] = Some(format!("launched, but moving it to workspace {workspace} failed: {e:#}")),
+                        Err(e) => {
+                            errors[i] = Some(format!(
+                                "launched, but moving it to workspace {workspace} failed: {e:#}"
+                            ))
+                        }
                     }
-                    seen.push(Client { address, ..Default::default() });
+                    seen.push(Client {
+                        address,
+                        ..Default::default()
+                    });
                 }
             }
         }
@@ -481,13 +551,23 @@ fn fix_placement(
 }
 
 fn same_workspace(w: &WindowEntry, id: i32, name: &str) -> bool {
-    if id < 0 { w.workspace_name == name } else { w.workspace_id == id }
+    if id < 0 {
+        w.workspace_name == name
+    } else {
+        w.workspace_id == id
+    }
 }
 
 /// Rebuild the tiling of every workspace that got a tiled window, so that
 /// the tiled windows match their saved geometry. Only acts on dwindle
 /// workspaces that are not on screen; see [`crate::tiling`] for how.
-fn arrange(layout: &Layout, launched: &[&WindowEntry], assigned: &[(usize, String)], on_screen: bool, report: &mut Report) {
+fn arrange(
+    layout: &Layout,
+    launched: &[&WindowEntry],
+    assigned: &[(usize, String)],
+    on_screen: bool,
+    report: &mut Report,
+) {
     let mut targets: Vec<(i32, String)> = Vec::new();
     for w in launched.iter().filter(|w| !w.floating) {
         let key = (w.workspace_id, w.workspace_name.clone());
@@ -502,12 +582,22 @@ fn arrange(layout: &Layout, launched: &[&WindowEntry], assigned: &[(usize, Strin
     let cfg = match hypr::dwindle_config() {
         Ok(c) => c,
         Err(e) => {
-            report.not_arranged.push(("tiling".into(), format!("reading the dwindle settings failed: {e:#}")));
+            report.not_arranged.push((
+                "tiling".into(),
+                format!("reading the dwindle settings failed: {e:#}"),
+            ));
             return;
         }
     };
     for (id, name) in targets {
-        let ws = format!("workspace {}", if id >= 0 { id.to_string() } else { name.clone() });
+        let ws = format!(
+            "workspace {}",
+            if id >= 0 {
+                id.to_string()
+            } else {
+                name.clone()
+            }
+        );
         match arrange_workspace(layout, id, &name, assigned, &cfg, on_screen) {
             Ok((done, off)) => {
                 report.arranged.push((ws.clone(), done));
@@ -536,35 +626,57 @@ fn arrange_workspace(
             same_workspace(w, id, name) && !w.floating && !w.disabled
         })
         .collect();
-    if let Some(l) = saved.iter().find_map(|&i| layout.windows[i].tiled_layout.as_deref().filter(|l| *l != "dwindle")) {
-        return Err(format!("it was saved with the {l} layout; only dwindle is rebuilt"));
+    if let Some(l) = saved.iter().find_map(|&i| {
+        layout.windows[i]
+            .tiled_layout
+            .as_deref()
+            .filter(|l| *l != "dwindle")
+    }) {
+        return Err(format!(
+            "it was saved with the {l} layout; only dwindle is rebuilt"
+        ));
     }
     let err = |e: anyhow::Error| format!("{e:#}");
     for attempt in 1..=ARRANGE_ATTEMPTS {
         let clients = hypr::clients().map_err(err)?;
         let workspaces = hypr::workspaces().map_err(err)?;
         let monitors = hypr::monitors().map_err(err)?;
-        let Some(ws) = workspaces.iter().find(|ws| if id < 0 { ws.name == name } else { ws.id == id }) else {
+        let Some(ws) = workspaces
+            .iter()
+            .find(|ws| if id < 0 { ws.name == name } else { ws.id == id })
+        else {
             return Err("the workspace is gone".into());
         };
         if !ws.tiled_layout.is_empty() && ws.tiled_layout != "dwindle" {
-            return Err(format!("it uses the {} layout; only dwindle is rebuilt", ws.tiled_layout));
+            return Err(format!(
+                "it uses the {} layout; only dwindle is rebuilt",
+                ws.tiled_layout
+            ));
         }
         if ws.hasfullscreen {
             return Err("it has a fullscreen window".into());
         }
         if monitors.iter().any(|m| m.special_workspace.id == ws.id) {
-            return Err("it is a special workspace on screen; only regular workspaces are rebuilt there".into());
+            return Err(
+                "it is a special workspace on screen; only regular workspaces are rebuilt there"
+                    .into(),
+            );
         }
         // On the focused monitor's active workspace an un-floated window
         // goes next to the window under the pointer; anywhere else next to
         // the oldest node of the tree.
-        let shown = monitors.iter().find(|m| m.focused && m.active_workspace.id == ws.id);
+        let shown = monitors
+            .iter()
+            .find(|m| m.focused && m.active_workspace.id == ws.id);
         if shown.is_some() && !on_screen {
-            return Err("it is the workspace on screen and --no-arrange-on-screen was given".into());
+            return Err(
+                "it is the workspace on screen and --no-arrange-on-screen was given".into(),
+            );
         }
-        let live: Vec<&Client> =
-            clients.iter().filter(|c| c.mapped && !c.floating && c.workspace.id == ws.id).collect();
+        let live: Vec<&Client> = clients
+            .iter()
+            .filter(|c| c.mapped && !c.floating && c.workspace.id == ws.id)
+            .collect();
         if live.iter().any(|c| !c.grouped.is_empty()) {
             return Err("it has grouped windows".into());
         }
@@ -577,20 +689,34 @@ fn arrange_workspace(
             })
             .collect();
         if live.len() > pairs.len() {
-            return Err(format!("it has {} tiled window(s) that are not in the layout", live.len() - pairs.len()));
+            return Err(format!(
+                "it has {} tiled window(s) that are not in the layout",
+                live.len() - pairs.len()
+            ));
         }
         if pairs.len() < 2 {
-            return Ok((format!("{} tiled window(s), nothing to arrange", pairs.len()), Vec::new()));
+            return Ok((
+                format!("{} tiled window(s), nothing to arrange", pairs.len()),
+                Vec::new(),
+            ));
         }
 
-        let saved_rects: Vec<Rect> =
-            saved.iter().map(|&i| Rect::from_hypr(layout.windows[i].at, layout.windows[i].size)).collect();
-        let tree = tiling::infer_tree(&saved_rects, cfg).ok_or("the saved windows do not tile the workspace")?;
+        let saved_rects: Vec<Rect> = saved
+            .iter()
+            .map(|&i| Rect::from_hypr(layout.windows[i].at, layout.windows[i].size))
+            .collect();
+        let tree = tiling::infer_tree(&saved_rects, cfg)
+            .ok_or("the saved windows do not tile the workspace")?;
         let pos = |k: usize| pairs.iter().position(|(e, _)| *e == saved[k]);
-        let tree = tree.prune(&|k| pos(k).is_some()).ok_or("no saved window is here")?;
+        let tree = tree
+            .prune(&|k| pos(k).is_some())
+            .ok_or("no saved window is here")?;
         let tree = tree.map_leaves(&|k| pos(k).unwrap());
-        let live_rects: Vec<(usize, Rect)> =
-            pairs.iter().enumerate().map(|(i, (_, c))| (i, Rect::from_hypr(c.at, c.size))).collect();
+        let live_rects: Vec<(usize, Rect)> = pairs
+            .iter()
+            .enumerate()
+            .map(|(i, (_, c))| (i, Rect::from_hypr(c.at, c.size)))
+            .collect();
         let rects: Vec<Rect> = live_rects.iter().map(|(_, r)| *r).collect();
         let work = tiling::work_area(&rects, cfg).ok_or("no windows")?;
         let want = tiling::layout_rects(&tree, work, cfg);
@@ -601,12 +727,18 @@ fn arrange_workspace(
                 .map(|(i, _)| {
                     let got = now.iter().find(|(w, _)| *w == i).map(|(_, r)| *r);
                     let goal = want.iter().find(|(w, _)| *w == i).map(|(_, r)| *r).unwrap();
-                    (label(&layout.windows[pairs[i].0]), format!("at {} instead of {}", fmt_rect(got), fmt_rect(Some(goal))))
+                    (
+                        label(&layout.windows[pairs[i].0]),
+                        format!("at {} instead of {}", fmt_rect(got), fmt_rect(Some(goal))),
+                    )
                 })
                 .collect()
         };
         if off_target(&live_rects).is_empty() {
-            return Ok((format!("{} tiled windows already in place", pairs.len()), Vec::new()));
+            return Ok((
+                format!("{} tiled windows already in place", pairs.len()),
+                Vec::new(),
+            ));
         }
 
         let cursor = hypr::cursor_pos().ok();
@@ -614,9 +746,14 @@ fn arrange_workspace(
         let (place, monitor) = match (shown, pointer) {
             (Some(m), Some(pointer)) => {
                 let monitor = monitor_box(m);
-                (tiling::Placement::Visible { pointer, monitor }, Some(monitor))
+                (
+                    tiling::Placement::Visible { pointer, monitor },
+                    Some(monitor),
+                )
             }
-            (Some(_), None) => return Err("it is on screen and the pointer position is unknown".into()),
+            (Some(_), None) => {
+                return Err("it is on screen and the pointer position is unknown".into())
+            }
             (None, _) => (tiling::Placement::FirstNode, None),
         };
         let plan = match tiling::plan_rebuild(&tree, work, cfg, place, pointer) {
@@ -629,19 +766,39 @@ fn arrange_workspace(
             }
             Err(why) => return Err(format!("not rebuilt: {why}")),
         };
-        let uses_pointer =
-            shown.is_some() || plan.ops.iter().any(|o| matches!(o, tiling::Op::Insert { near_pointer: true, .. }));
+        let uses_pointer = shown.is_some()
+            || plan.ops.iter().any(|o| {
+                matches!(
+                    o,
+                    tiling::Op::Insert {
+                        near_pointer: true,
+                        ..
+                    }
+                )
+            });
         let addrs: Vec<String> = pairs.iter().map(|(_, c)| c.address.clone()).collect();
-        match hypr::run_tiling(&addrs, &plan.ops, if uses_pointer { cursor } else { None }, monitor) {
+        match hypr::run_tiling(
+            &addrs,
+            &plan.ops,
+            if uses_pointer { cursor } else { None },
+            monitor,
+        ) {
             Ok(()) => {}
-            Err(e) if format!("{e:#}").contains("pointer moved") && attempt < ARRANGE_ATTEMPTS => continue,
+            Err(e) if format!("{e:#}").contains("pointer moved") && attempt < ARRANGE_ATTEMPTS => {
+                continue
+            }
             Err(e) => return Err(format!("rebuilding failed: {e:#}")),
         }
         let after = hypr::clients().map_err(err)?;
         let now: Vec<(usize, Rect)> = addrs
             .iter()
             .enumerate()
-            .filter_map(|(i, a)| after.iter().find(|c| &c.address == a).map(|c| (i, Rect::from_hypr(c.at, c.size))))
+            .filter_map(|(i, a)| {
+                after
+                    .iter()
+                    .find(|c| &c.address == a)
+                    .map(|c| (i, Rect::from_hypr(c.at, c.size)))
+            })
             .collect();
         let off = off_target(&now);
         let done = format!(
@@ -697,7 +854,10 @@ mod tests {
             at: [0, 0],
             size: [100, 100],
             pid: 1,
-            launch: Launch { argv: vec![class.to_lowercase()], ..Default::default() },
+            launch: Launch {
+                argv: vec![class.to_lowercase()],
+                ..Default::default()
+            },
             secondary: false,
             disabled: false,
             tiled_layout: None,
@@ -711,13 +871,25 @@ mod tests {
             class: class.into(),
             initial_class: class.into(),
             title: title.into(),
-            workspace: WorkspaceRef { id: ws, name: ws_name.into() },
+            workspace: WorkspaceRef {
+                id: ws,
+                name: ws_name.into(),
+            },
             ..Default::default()
         }
     }
 
     fn mon(name: &str, x: i32, y: i32) -> MonitorInfo {
-        MonitorInfo { id: 0, name: name.into(), width: 1920, height: 1080, x, y, scale: 1.0, transform: 0 }
+        MonitorInfo {
+            id: 0,
+            name: name.into(),
+            width: 1920,
+            height: 1080,
+            x,
+            y,
+            scale: 1.0,
+            transform: 0,
+        }
     }
 
     fn rules(w: &WindowEntry) -> String {
@@ -762,7 +934,10 @@ mod tests {
         w.floating = true;
         w.at = [100, 200];
         w.size = [640, 480];
-        assert_eq!(rules(&w), "workspace 2 silent; monitor DP-1 silent; float; size 640 480; move 100 200");
+        assert_eq!(
+            rules(&w),
+            "workspace 2 silent; monitor DP-1 silent; float; size 640 480; move 100 200"
+        );
     }
 
     #[test]
@@ -787,7 +962,10 @@ mod tests {
         w.floating = true;
         w.at = [-1900, 10];
         let saved = [mon("DP-2", -1920, 0)];
-        assert_eq!(rules_for(&w, &saved, None).unwrap(), "workspace 1 silent; monitor DP-2 silent; float; size 100 100; move 20 10");
+        assert_eq!(
+            rules_for(&w, &saved, None).unwrap(),
+            "workspace 1 silent; monitor DP-2 silent; float; size 100 100; move 20 10"
+        );
     }
 
     #[test]
@@ -798,10 +976,16 @@ mod tests {
         w.at = [2660, 250];
         let saved = [mon("DP-1", 0, 0), mon("HDMI-A-1", 2560, 200)];
         let connected = vec!["DP-1".to_string()];
-        assert_eq!(rules_for(&w, &saved, Some(&connected)).unwrap(), "workspace 2 silent; float; size 100 100; center");
+        assert_eq!(
+            rules_for(&w, &saved, Some(&connected)).unwrap(),
+            "workspace 2 silent; float; size 100 100; center"
+        );
         // Tiled windows just lose the monitor rule.
         w.floating = false;
-        assert_eq!(rules_for(&w, &saved, Some(&connected)).unwrap(), "workspace 2 silent");
+        assert_eq!(
+            rules_for(&w, &saved, Some(&connected)).unwrap(),
+            "workspace 2 silent"
+        );
     }
 
     #[test]
@@ -809,7 +993,10 @@ mod tests {
         let mut w = entry("x", "", 2, "2");
         w.monitor = "DP-9".into();
         w.floating = true;
-        assert_eq!(rules_for(&w, &[mon("DP-1", 0, 0)], None).unwrap(), "workspace 2 silent; monitor DP-9 silent; float; size 100 100; center");
+        assert_eq!(
+            rules_for(&w, &[mon("DP-1", 0, 0)], None).unwrap(),
+            "workspace 2 silent; monitor DP-9 silent; float; size 100 100; center"
+        );
     }
 
     #[test]
@@ -817,7 +1004,10 @@ mod tests {
         let mut w = entry("mpv", "", 1, "1");
         w.floating = true;
         w.pinned = true;
-        assert_eq!(rules(&w), "workspace 1 silent; monitor DP-1 silent; float; size 100 100; move 0 0; pin");
+        assert_eq!(
+            rules(&w),
+            "workspace 1 silent; monitor DP-1 silent; float; size 100 100; move 0 0; pin"
+        );
     }
 
     #[test]
@@ -839,9 +1029,15 @@ mod tests {
     #[test]
     fn rules_special_workspace() {
         let w = entry("kitty", "", -98, "special:magic");
-        assert_eq!(rules(&w), "workspace special:magic silent; monitor DP-1 silent");
+        assert_eq!(
+            rules(&w),
+            "workspace special:magic silent; monitor DP-1 silent"
+        );
         let w = entry("kitty", "", -99, "special:special");
-        assert_eq!(rules(&w), "workspace special:special silent; monitor DP-1 silent");
+        assert_eq!(
+            rules(&w),
+            "workspace special:special silent; monitor DP-1 silent"
+        );
         let w = entry("kitty", "", -99, "");
         assert_eq!(rules(&w), "workspace special silent; monitor DP-1 silent");
     }
@@ -851,11 +1047,17 @@ mod tests {
         let w = entry("kitty", "", -1337, "chat");
         assert_eq!(rules(&w), "workspace name:chat silent; monitor DP-1 silent");
         let w = entry("kitty", "", -1338, "my notes");
-        assert_eq!(rules(&w), "workspace name:my notes silent; monitor DP-1 silent");
+        assert_eq!(
+            rules(&w),
+            "workspace name:my notes silent; monitor DP-1 silent"
+        );
         // A name that merely starts with "special" is still a named workspace;
         // without the `name:` prefix Hyprland would read it as special.
         let w = entry("kitty", "", -1339, "specialist");
-        assert_eq!(rules(&w), "workspace name:specialist silent; monitor DP-1 silent");
+        assert_eq!(
+            rules(&w),
+            "workspace name:specialist silent; monitor DP-1 silent"
+        );
     }
 
     #[test]
@@ -880,8 +1082,15 @@ mod tests {
 
     #[test]
     fn missing_counts_as_multiset() {
-        let e = [entry("kitty", "a", 1, "1"), entry("kitty", "b", 2, "2"), entry("kitty", "c", 3, "3")];
-        let live = [client("0x1", "kitty", "zzz", 7, "7"), client("0x2", "kitty", "yyy", 8, "8")];
+        let e = [
+            entry("kitty", "a", 1, "1"),
+            entry("kitty", "b", 2, "2"),
+            entry("kitty", "c", 3, "3"),
+        ];
+        let live = [
+            client("0x1", "kitty", "zzz", 7, "7"),
+            client("0x2", "kitty", "yyy", 8, "8"),
+        ];
         let r = present(&e, &live);
         assert_eq!(r.iter().filter(|m| m.is_some()).count(), 2);
         assert_eq!(r, vec![Some(0), Some(1), None]);
@@ -890,7 +1099,10 @@ mod tests {
     #[test]
     fn missing_more_live_than_saved() {
         let e = [entry("kitty", "a", 1, "1")];
-        let live = [client("0x1", "kitty", "x", 1, "1"), client("0x2", "kitty", "y", 1, "1")];
+        let live = [
+            client("0x1", "kitty", "x", 1, "1"),
+            client("0x2", "kitty", "y", 1, "1"),
+        ];
         assert_eq!(present(&e, &live), vec![Some(0)]);
     }
 
@@ -902,7 +1114,10 @@ mod tests {
             entry("Alacritty", "vim", 3, "3"),
         ];
         // One live terminal with the second entry's title, one on ws 3.
-        let live = [client("0x1", "Alacritty", "something", 3, "3"), client("0x2", "Alacritty", "carlos@host:~", 4, "4")];
+        let live = [
+            client("0x1", "Alacritty", "something", 3, "3"),
+            client("0x2", "Alacritty", "carlos@host:~", 4, "4"),
+        ];
         // Title match pairs entry 1 with 0x2; workspace match pairs entry 2
         // with 0x1; entry 0 is the one launched.
         assert_eq!(present(&e, &live), vec![None, Some(1), Some(0)]);
@@ -941,7 +1156,10 @@ mod tests {
 
     #[test]
     fn missing_special_workspace_by_name() {
-        let e = [entry("kitty", "", -97, "special:term"), entry("kitty", "", -98, "special:magic")];
+        let e = [
+            entry("kitty", "", -97, "special:term"),
+            entry("kitty", "", -98, "special:magic"),
+        ];
         let live = [client("0x1", "kitty", "", -98, "special:magic")];
         assert_eq!(present(&e, &live), vec![None, Some(0)]);
     }
@@ -966,17 +1184,30 @@ mod tests {
     fn fixup_rules_applied() {
         let p = [pend("kitty", "", 3, "3")];
         let now = [client("0xa", "kitty", "", 3, "3")];
-        assert_eq!(correspond(&p, &[], &now), vec![Placement::InPlace { pending: 0, address: "0xa".into() }]);
+        assert_eq!(
+            correspond(&p, &[], &now),
+            vec![Placement::InPlace {
+                pending: 0,
+                address: "0xa".into()
+            }]
+        );
     }
 
     #[test]
     fn fixup_stray_is_moved() {
         let p = [pend("chrome-x.com__-Default", "", 2, "2")];
         let before = [client("0x1", "chromium", "", 3, "3")];
-        let now = [client("0x1", "chromium", "", 3, "3"), client("0xb", "chrome-x.com__-Default", "", 1, "1")];
+        let now = [
+            client("0x1", "chromium", "", 3, "3"),
+            client("0xb", "chrome-x.com__-Default", "", 1, "1"),
+        ];
         assert_eq!(
             correspond(&p, &before, &now),
-            vec![Placement::Move { pending: 0, address: "0xb".into(), workspace: "2".into() }]
+            vec![Placement::Move {
+                pending: 0,
+                address: "0xb".into(),
+                workspace: "2".into()
+            }]
         );
     }
 
@@ -984,7 +1215,10 @@ mod tests {
     fn fixup_ignores_old_and_unrelated_windows() {
         let p = [pend("kitty", "", 3, "3")];
         let before = [client("0x1", "kitty", "", 1, "1")];
-        let now = [client("0x1", "kitty", "", 1, "1"), client("0x2", "firefox", "", 1, "1")];
+        let now = [
+            client("0x1", "kitty", "", 1, "1"),
+            client("0x2", "firefox", "", 1, "1"),
+        ];
         assert!(correspond(&p, &before, &now).is_empty());
     }
 
@@ -1001,45 +1235,85 @@ mod tests {
         // Even though the stray comes first in the list, it must take the ws 2
         // entry and leave the ws 4 entry to the placed window.
         let p = [pend("foot", "", 4, "4"), pend("foot", "", 2, "2")];
-        let now = [client("0xs", "foot", "", 1, "1"), client("0xp", "foot", "", 4, "4")];
+        let now = [
+            client("0xs", "foot", "", 1, "1"),
+            client("0xp", "foot", "", 4, "4"),
+        ];
         let r = correspond(&p, &[], &now);
         assert_eq!(
             r,
             vec![
-                Placement::InPlace { pending: 0, address: "0xp".into() },
-                Placement::Move { pending: 1, address: "0xs".into(), workspace: "2".into() },
+                Placement::InPlace {
+                    pending: 0,
+                    address: "0xp".into()
+                },
+                Placement::Move {
+                    pending: 1,
+                    address: "0xs".into(),
+                    workspace: "2".into()
+                },
             ]
         );
     }
 
     #[test]
     fn fixup_prefers_title() {
-        let p = [pend("chromium", "Mail", 2, "2"), pend("chromium", "Docs", 5, "5")];
+        let p = [
+            pend("chromium", "Mail", 2, "2"),
+            pend("chromium", "Docs", 5, "5"),
+        ];
         let now = [client("0xd", "chromium", "Docs", 1, "1")];
         assert_eq!(
             correspond(&p, &[], &now),
-            vec![Placement::Move { pending: 1, address: "0xd".into(), workspace: "5".into() }]
+            vec![Placement::Move {
+                pending: 1,
+                address: "0xd".into(),
+                workspace: "5".into()
+            }]
         );
     }
 
     #[test]
     fn fixup_more_windows_than_pending() {
         let p = [pend("kitty", "", 3, "3")];
-        let now = [client("0x1", "kitty", "", 1, "1"), client("0x2", "kitty", "", 1, "1")];
+        let now = [
+            client("0x1", "kitty", "", 1, "1"),
+            client("0x2", "kitty", "", 1, "1"),
+        ];
         let r = correspond(&p, &[], &now);
         assert_eq!(r.len(), 1);
-        assert_eq!(r[0], Placement::Move { pending: 0, address: "0x1".into(), workspace: "3".into() });
+        assert_eq!(
+            r[0],
+            Placement::Move {
+                pending: 0,
+                address: "0x1".into(),
+                workspace: "3".into()
+            }
+        );
     }
 
     #[test]
     fn fixup_special_and_named_targets() {
-        let p = [pend("kitty", "", -98, "special:magic"), pend("slack", "", -1337, "chat")];
-        let now = [client("0x1", "slack", "", 1, "1"), client("0x2", "kitty", "", -98, "special:magic")];
+        let p = [
+            pend("kitty", "", -98, "special:magic"),
+            pend("slack", "", -1337, "chat"),
+        ];
+        let now = [
+            client("0x1", "slack", "", 1, "1"),
+            client("0x2", "kitty", "", -98, "special:magic"),
+        ];
         assert_eq!(
             correspond(&p, &[], &now),
             vec![
-                Placement::InPlace { pending: 0, address: "0x2".into() },
-                Placement::Move { pending: 1, address: "0x1".into(), workspace: "name:chat".into() },
+                Placement::InPlace {
+                    pending: 0,
+                    address: "0x2".into()
+                },
+                Placement::Move {
+                    pending: 1,
+                    address: "0x1".into(),
+                    workspace: "name:chat".into()
+                },
             ]
         );
     }

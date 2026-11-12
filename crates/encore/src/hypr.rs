@@ -18,8 +18,8 @@ fn socket_dir() -> Result<PathBuf> {
 /// Send one request to Hyprland's command socket and return the raw reply.
 pub fn request(cmd: &str) -> Result<String> {
     let path = socket_dir()?.join(".socket.sock");
-    let mut stream = UnixStream::connect(&path)
-        .with_context(|| format!("connecting to {}", path.display()))?;
+    let mut stream =
+        UnixStream::connect(&path).with_context(|| format!("connecting to {}", path.display()))?;
     stream.write_all(cmd.as_bytes())?;
     stream.flush()?;
     let mut reply = String::new();
@@ -89,7 +89,11 @@ pub fn dispatch(dispatcher: &str) -> Result<()> {
 
 /// The `exec` argument with inline rules, e.g. `[workspace 3 silent; float] kitty`.
 pub fn exec_arg(rules: &str, cmd: &str) -> String {
-    if rules.is_empty() { cmd.to_string() } else { format!("[{rules}] {cmd}") }
+    if rules.is_empty() {
+        cmd.to_string()
+    } else {
+        format!("[{rules}] {cmd}")
+    }
 }
 
 /// Launch a command through the `exec` dispatcher with inline window rules,
@@ -98,7 +102,10 @@ pub fn exec_arg(rules: &str, cmd: &str) -> String {
 /// Fails if Hyprland could not parse the rules or start the process; it says
 /// nothing about whether a window appears later.
 pub fn exec_with_rules(rules: &str, cmd: &str) -> Result<()> {
-    dispatch(&format!("hl.dsp.exec_cmd({})", lua_string(&exec_arg(rules, cmd))))
+    dispatch(&format!(
+        "hl.dsp.exec_cmd({})",
+        lua_string(&exec_arg(rules, cmd))
+    ))
 }
 
 /// Lua that moves the window at `address` to `workspace` (a workspace
@@ -239,7 +246,11 @@ pub fn option_num(name: &str) -> Result<f64> {
 }
 
 fn option_value_num(v: &serde_json::Value) -> Option<f64> {
-    if let Some(n) = v.get("int").and_then(|x| x.as_f64()).or_else(|| v.get("float").and_then(|x| x.as_f64())) {
+    if let Some(n) = v
+        .get("int")
+        .and_then(|x| x.as_f64())
+        .or_else(|| v.get("float").and_then(|x| x.as_f64()))
+    {
         return Some(n);
     }
     if let Some(b) = v.get("bool").and_then(|x| x.as_bool()) {
@@ -326,7 +337,10 @@ fn tiling_lua(
     for (i, a) in addrs.iter().enumerate() {
         let sel = lua_string(&format!("address:{a}"));
         let gone = lua_string(&format!("window {a} is gone"));
-        lua.push_str(&format!("W[{n}] = hl.get_window({sel}) if W[{n}] == nil then error({gone}, 0) end ", n = i + 1));
+        lua.push_str(&format!(
+            "W[{n}] = hl.get_window({sel}) if W[{n}] == nil then error({gone}, 0) end ",
+            n = i + 1
+        ));
     }
     let keys: Vec<String> = TILING_OPTIONS.iter().map(|k| lua_string(k)).collect();
     lua.push_str(&format!(
@@ -404,7 +418,9 @@ pub fn run_tiling(
     if let Some(bad) = addrs.iter().find(|a| !is_address(a)) {
         return Err(anyhow!("not a window address: {bad}"));
     }
-    let fail_after = std::env::var("ENCORE_TILING_FAIL_AFTER").ok().and_then(|v| v.parse().ok());
+    let fail_after = std::env::var("ENCORE_TILING_FAIL_AFTER")
+        .ok()
+        .and_then(|v| v.parse().ok());
     eval(&tiling_lua(addrs, ops, pointer, monitor, fail_after))?;
     Ok(())
 }
@@ -434,7 +450,10 @@ impl Events {
         let stream = UnixStream::connect(&path)
             .with_context(|| format!("connecting to {}", path.display()))?;
         stream.set_read_timeout(Some(tick))?;
-        Ok(Self { reader: BufReader::new(stream), pending: String::new() })
+        Ok(Self {
+            reader: BufReader::new(stream),
+            pending: String::new(),
+        })
     }
 }
 
@@ -448,10 +467,21 @@ impl Iterator for Events {
                 let line = std::mem::take(&mut self.pending);
                 let line = line.trim_end();
                 let (name, data) = line.split_once(">>").unwrap_or((line, ""));
-                Some(Ok(Event { name: name.to_string(), data: data.to_string() }))
+                Some(Ok(Event {
+                    name: name.to_string(),
+                    data: data.to_string(),
+                }))
             }
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
-                Some(Ok(Event { name: TICK.to_string(), data: String::new() }))
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                Some(Ok(Event {
+                    name: TICK.to_string(),
+                    data: String::new(),
+                }))
             }
             Err(e) => Some(Err(e.into())),
         }
@@ -464,7 +494,10 @@ mod tests {
 
     /// Decode a Lua short string literal (the subset `lua_string` emits).
     fn lua_decode(lit: &str) -> String {
-        let inner = lit.strip_prefix('"').and_then(|s| s.strip_suffix('"')).expect("quoted");
+        let inner = lit
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .expect("quoted");
         let mut out = String::new();
         let mut chars = inner.chars().peekable();
         while let Some(c) = chars.next() {
@@ -541,7 +574,10 @@ mod tests {
     #[test]
     fn exec_arg_with_and_without_rules() {
         assert_eq!(exec_arg("", "kitty"), "kitty");
-        assert_eq!(exec_arg("workspace 3 silent; float", "kitty"), "[workspace 3 silent; float] kitty");
+        assert_eq!(
+            exec_arg("workspace 3 silent; float", "kitty"),
+            "[workspace 3 silent; float] kitty"
+        );
     }
 
     #[test]
@@ -554,8 +590,11 @@ mod tests {
     #[test]
     fn move_resolves_window_first() {
         let lua = move_silent_lua("0x55ff00", "special:magic");
-        assert!(lua.starts_with("local w = hl.get_window(\"address:0x55ff00\") if w == nil then error("));
-        assert!(lua.contains("hl.dsp.window.move({ workspace = \"special:magic\", follow = false, window = w })"));
+        assert!(lua
+            .starts_with("local w = hl.get_window(\"address:0x55ff00\") if w == nil then error("));
+        assert!(lua.contains(
+            "hl.dsp.window.move({ workspace = \"special:magic\", follow = false, window = w })"
+        ));
     }
 
     #[test]
@@ -565,27 +604,54 @@ mod tests {
         let ops = [
             Op::Float(1),
             Op::Cover(1),
-            Op::Insert { win: 1, side_by_side: false, new_first: true, ratio: 0.8, near_pointer: false },
-            Op::Resize { win: 0, dx: -12.5, dy: 0.0 },
+            Op::Insert {
+                win: 1,
+                side_by_side: false,
+                new_first: true,
+                ratio: 0.8,
+                near_pointer: false,
+            },
+            Op::Resize {
+                win: 0,
+                dx: -12.5,
+                dy: 0.0,
+            },
         ];
         let hidden = tiling_lua(&addrs, &ops, None, None, None);
-        assert!(!hidden.contains("get_cursor_pos"), "a hidden workspace does not depend on the pointer");
-        let lua = tiling_lua(&addrs, &ops, Some((960, 540)), Some(Rect::new(0.0, 0.0, 1920.0, 1080.0)), None);
+        assert!(
+            !hidden.contains("get_cursor_pos"),
+            "a hidden workspace does not depend on the pointer"
+        );
+        let lua = tiling_lua(
+            &addrs,
+            &ops,
+            Some((960, 540)),
+            Some(Rect::new(0.0, 0.0, 1920.0, 1080.0)),
+            None,
+        );
         assert!(lua.starts_with(
             "local c = hl.get_cursor_pos() if c == nil or math.floor(c.x) ~= 960 or math.floor(c.y) ~= 540 then error(\"pointer moved\", 0) end"
         ));
         // Windows resolved and options read before anything changes.
         let first_change = lua.find("S({").unwrap();
-        assert!(lua.find("W[2] = hl.get_window(\"address:0xb2\") if W[2] == nil then error(").unwrap() < first_change);
+        assert!(
+            lua.find("W[2] = hl.get_window(\"address:0xb2\") if W[2] == nil then error(")
+                .unwrap()
+                < first_change
+        );
         assert!(lua.find("orig[k] = v").unwrap() < first_change);
         for k in TILING_OPTIONS {
             assert!(lua.contains(&format!("\"{k}\"")), "{k} is saved");
         }
         assert!(lua.contains("S({ use_active_for_splits = false, smart_split = false, preserve_split = true, split_bias = 0 })"));
-        assert!(lua.contains("D(hl.dsp.window.float({ action = \"enable\", window = W[2] })) floated[2] = true"));
+        assert!(lua.contains(
+            "D(hl.dsp.window.float({ action = \"enable\", window = W[2] })) floated[2] = true"
+        ));
         assert!(lua.contains("D(hl.dsp.window.resize({ x = 1920, y = 1080, relative = false, window = W[2] })) D(hl.dsp.window.move({ x = 0, y = 0, relative = false, window = W[2] }))"));
         assert!(lua.contains("S({ use_active_for_splits = false, force_split = 1, split_width_multiplier = 3.0, default_split_ratio = 0.800000 }) D(hl.dsp.window.float({ action = \"disable\", window = W[2] })) floated[2] = nil"));
-        assert!(lua.contains("D(hl.dsp.window.resize({ x = -12.5000, y = 0.0000, relative = true, window = W[1] }))"));
+        assert!(lua.contains(
+            "D(hl.dsp.window.resize({ x = -12.5000, y = 0.0000, relative = true, window = W[1] }))"
+        ));
         // Every exit restores: the ops run inside pcall, the floated windows
         // are put back, then the options are written back before any error.
         assert!(lua.contains("local ok, err = pcall(function() "));
@@ -602,10 +668,22 @@ mod tests {
     #[test]
     fn option_values() {
         let v = |s: &str| option_value_num(&serde_json::from_str(s).unwrap());
-        assert_eq!(v(r#"{"option": "dwindle:force_split", "int": 2, "set": true}"#), Some(2.0));
-        assert_eq!(v(r#"{"option": "dwindle:preserve_split", "bool": true, "set": true}"#), Some(1.0));
-        assert_eq!(v(r#"{"option": "x", "float": 1.000000, "set": false}"#), Some(1.0));
-        assert_eq!(v(r#"{"option": "general:gaps_in", "css": "2 3 4 5", "set": true}"#), Some(2.0));
+        assert_eq!(
+            v(r#"{"option": "dwindle:force_split", "int": 2, "set": true}"#),
+            Some(2.0)
+        );
+        assert_eq!(
+            v(r#"{"option": "dwindle:preserve_split", "bool": true, "set": true}"#),
+            Some(1.0)
+        );
+        assert_eq!(
+            v(r#"{"option": "x", "float": 1.000000, "set": false}"#),
+            Some(1.0)
+        );
+        assert_eq!(
+            v(r#"{"option": "general:gaps_in", "css": "2 3 4 5", "set": true}"#),
+            Some(2.0)
+        );
         assert_eq!(v(r#"{"option": "general:layout", "str": "dwindle"}"#), None);
     }
 

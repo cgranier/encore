@@ -6,7 +6,8 @@ use encore::model::{Layout, WindowEntry};
 use encore::{capture, restore, store};
 use gpui::{
     div, prelude::*, px, rgb, size, AnyElement, App, Application, Bounds, ClickEvent, Context,
-    ElementId, FontWeight, Rgba, SharedString, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    ElementId, FontWeight, Rgba, SharedString, TitlebarOptions, Window, WindowBounds,
+    WindowOptions,
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -35,7 +36,9 @@ fn hex(v: &str) -> Option<Rgba> {
 }
 
 fn omarchy_theme_dir() -> PathBuf {
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
     home.join(".local/state/omarchy/current/theme")
 }
 
@@ -47,7 +50,11 @@ impl Theme {
             .and_then(|s| s.parse().ok())
             .unwrap_or_default();
         let get = |key: &str, fallback: u32| {
-            table.get(key).and_then(|v| v.as_str()).and_then(hex).unwrap_or(rgb(fallback))
+            table
+                .get(key)
+                .and_then(|v| v.as_str())
+                .and_then(hex)
+                .unwrap_or(rgb(fallback))
         };
         Self {
             bg: get("background", 0x1a1b26),
@@ -95,7 +102,11 @@ impl Manager {
                 self.layouts = layouts;
                 self.selected = self.selected.min(self.layouts.len().saturating_sub(1));
                 self.set_status(
-                    format!("{} layout(s) in {}", self.layouts.len(), store::layouts_dir().display()),
+                    format!(
+                        "{} layout(s) in {}",
+                        self.layouts.len(),
+                        store::layouts_dir().display()
+                    ),
                     true,
                 );
             }
@@ -133,7 +144,9 @@ impl Manager {
         if self.restoring {
             return;
         }
-        let Some(layout) = self.layouts.get(self.selected).cloned() else { return };
+        let Some(layout) = self.layouts.get(self.selected).cloned() else {
+            return;
+        };
         self.restoring = true;
         self.set_status(format!("restoring `{}`…", layout.name), true);
         cx.notify();
@@ -200,7 +213,10 @@ impl Manager {
                     .overflow_y_scroll()
                     .children(self.layouts.iter().enumerate().map(|(i, l)| {
                         let selected = i == self.selected;
-                        let when = l.saved_at.with_timezone(&chrono::Local).format("%b %-d, %H:%M");
+                        let when = l
+                            .saved_at
+                            .with_timezone(&chrono::Local)
+                            .format("%b %-d, %H:%M");
                         div()
                             .id(ElementId::NamedInteger("layout".into(), i as u64))
                             .px_4()
@@ -241,7 +257,9 @@ impl Manager {
                 .items_center()
                 .justify_center()
                 .text_color(t.fg_dim)
-                .child("No layouts yet. Use “Save current” below, or run `encore save` in a terminal.")
+                .child(
+                    "No layouts yet. Use “Save current” below, or run `encore save` in a terminal.",
+                )
                 .into_any_element();
         };
 
@@ -255,7 +273,10 @@ impl Manager {
             .map(|m| format!("{} {}×{}", m.name, m.width, m.height))
             .collect::<Vec<_>>()
             .join(", ");
-        let saved = layout.saved_at.with_timezone(&chrono::Local).format("%A %b %-d, %Y at %H:%M");
+        let saved = layout
+            .saved_at
+            .with_timezone(&chrono::Local)
+            .format("%A %b %-d, %Y at %H:%M");
 
         div()
             .id("detail")
@@ -281,15 +302,32 @@ impl Manager {
                             .font_weight(FontWeight::BOLD)
                             .child(layout.name.clone()),
                     )
-                    .child(div().truncate().text_xs().text_color(t.fg_dim).child(format!("Saved {saved}")))
-                    .child(div().truncate().text_xs().text_color(t.fg_dim).child(format!("Monitors: {monitors}"))),
+                    .child(
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .text_color(t.fg_dim)
+                            .child(format!("Saved {saved}")),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .text_color(t.fg_dim)
+                            .child(format!("Monitors: {monitors}")),
+                    ),
             )
             .children(by_workspace.into_iter().map(|(ws, windows)| {
                 div()
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(div().text_xs().text_color(t.accent).child(format!("WORKSPACE {ws}")))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(t.accent)
+                            .child(format!("WORKSPACE {ws}")),
+                    )
                     .children(windows.into_iter().map(|w| window_row(t, w)))
             }))
             .into_any_element()
@@ -306,11 +344,29 @@ impl Manager {
             .bg(t.bg_dark)
             .border_t_1()
             .border_color(t.muted)
-            .child(button("refresh", "Refresh", t, false, false, cx.listener(|this, _, _, cx| this.reload(cx))))
-            .child(button("save", "Save current", t, false, false, cx.listener(|this, _, _, cx| this.save_snapshot(cx))))
+            .child(button(
+                "refresh",
+                "Refresh",
+                t,
+                false,
+                false,
+                cx.listener(|this, _, _, cx| this.reload(cx)),
+            ))
+            .child(button(
+                "save",
+                "Save current",
+                t,
+                false,
+                false,
+                cx.listener(|this, _, _, cx| this.save_snapshot(cx)),
+            ))
             .child(button(
                 "restore",
-                if self.restoring { "Restoring…" } else { "Restore" },
+                if self.restoring {
+                    "Restoring…"
+                } else {
+                    "Restore"
+                },
                 t,
                 true,
                 self.restoring,
@@ -327,7 +383,10 @@ impl Manager {
 }
 
 fn window_row(t: Theme, w: &WindowEntry) -> impl IntoElement {
-    let command = w.launch.shell_command().unwrap_or_else(|| "(no launch command recorded)".into());
+    let command = w
+        .launch
+        .shell_command()
+        .unwrap_or_else(|| "(no launch command recorded)".into());
     let mut badges: Vec<&'static str> = Vec::new();
     if w.floating {
         badges.push("float");
@@ -357,7 +416,12 @@ fn window_row(t: Theme, w: &WindowEntry) -> impl IntoElement {
                 .flex()
                 .gap_2()
                 .items_baseline()
-                .child(div().flex_shrink_0().text_color(t.fg_bright).child(w.class.clone()))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(t.fg_bright)
+                        .child(w.class.clone()),
+                )
                 .child(
                     div()
                         .flex_1()
@@ -402,7 +466,11 @@ fn button(
         .bg(if primary { t.accent } else { t.muted })
         .text_color(if primary { t.bg } else { t.fg_bright })
         .when(busy, |d| d.opacity(0.5).cursor_default())
-        .when(!busy, |d| d.cursor_pointer().hover(|s| s.opacity(0.85)).on_click(on_click))
+        .when(!busy, |d| {
+            d.cursor_pointer()
+                .hover(|s| s.opacity(0.85))
+                .on_click(on_click)
+        })
         .child(label)
 }
 
@@ -416,7 +484,14 @@ impl Render for Manager {
             .bg(t.bg)
             .text_color(t.fg)
             .text_sm()
-            .child(div().flex().flex_1().min_h_0().child(self.sidebar(cx)).child(self.detail()))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.sidebar(cx))
+                    .child(self.detail()),
+            )
             .child(self.footer(cx))
     }
 }
@@ -428,7 +503,10 @@ fn main() {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 // Only the X11 backend reads this; see set_window_title below.
-                titlebar: Some(TitlebarOptions { title: Some("Encore".into()), ..Default::default() }),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Encore".into()),
+                    ..Default::default()
+                }),
                 app_id: Some("encore-ui".into()),
                 window_min_size: Some(size(px(640.), px(400.))),
                 ..Default::default()

@@ -75,9 +75,15 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            ignore_classes: DEFAULT_IGNORE_CLASSES.iter().map(|s| s.to_string()).collect(),
+            ignore_classes: DEFAULT_IGNORE_CLASSES
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
             capture_special_workspaces: true,
-            terminal_classes: DEFAULT_TERMINAL_CLASSES.iter().map(|s| s.to_string()).collect(),
+            terminal_classes: DEFAULT_TERMINAL_CLASSES
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
             relaunch_foreground: Vec::new(),
         }
     }
@@ -107,13 +113,17 @@ impl Config {
     }
 
     pub fn is_terminal(&self, class: &str) -> bool {
-        self.terminal_classes.iter().any(|p| class_matches(p, class))
+        self.terminal_classes
+            .iter()
+            .any(|p| class_matches(p, class))
     }
 
     /// Whether a foreground program may be relaunched. Matches the file name
     /// of its argv[0] or its kernel `comm` name.
     pub fn may_relaunch(&self, names: &[&str]) -> bool {
-        self.relaunch_foreground.iter().any(|p| names.iter().any(|n| !n.is_empty() && p == n))
+        self.relaunch_foreground
+            .iter()
+            .any(|p| names.iter().any(|n| !n.is_empty() && p == n))
     }
 }
 
@@ -183,7 +193,8 @@ mod tests {
 
     #[test]
     fn lists_replace_defaults() {
-        let cfg = Config::parse("ignore_classes = [\"steam*\"]\nterminal_classes = [\"wezterm\"]").unwrap();
+        let cfg = Config::parse("ignore_classes = [\"steam*\"]\nterminal_classes = [\"wezterm\"]")
+            .unwrap();
         assert!(cfg.is_ignored("steam_app_123"));
         assert!(!cfg.is_ignored("encore-ui"));
         assert!(cfg.is_terminal("wezterm"));

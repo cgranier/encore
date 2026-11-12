@@ -80,7 +80,9 @@ pub fn restore_status() -> RestoreStatus {
 
 pub fn restore_status_in(dir: &Path, now: SystemTime) -> RestoreStatus {
     // Open read-only and never create: probing must not need write access.
-    let Ok(file) = File::open(dir.join(RESTORE_LOCK)) else { return RestoreStatus::Never };
+    let Ok(file) = File::open(dir.join(RESTORE_LOCK)) else {
+        return RestoreStatus::Never;
+    };
     match file.try_lock() {
         Ok(()) => {
             let _ = file.unlock();
@@ -136,8 +138,13 @@ mod tests {
     fn only_one_watcher_at_a_time() {
         let tmp = TempDir::new();
         let first = WatchLock::acquire_in(tmp.path()).unwrap();
-        let err = WatchLock::acquire_in(tmp.path()).err().expect("second watcher must fail");
-        assert!(format!("{err}").contains(&std::process::id().to_string()), "{err}");
+        let err = WatchLock::acquire_in(tmp.path())
+            .err()
+            .expect("second watcher must fail");
+        assert!(
+            format!("{err}").contains(&std::process::id().to_string()),
+            "{err}"
+        );
         drop(first);
         // A lock file left behind by a dead watcher is not a lock.
         assert!(tmp.path().join(WATCH_LOCK).exists());
@@ -148,13 +155,22 @@ mod tests {
     fn restore_status_follows_the_guard() {
         let tmp = TempDir::new();
         let dir = tmp.path();
-        assert_eq!(restore_status_in(dir, SystemTime::now()), RestoreStatus::Never);
+        assert_eq!(
+            restore_status_in(dir, SystemTime::now()),
+            RestoreStatus::Never
+        );
         let a = RestoreGuard::acquire_in(dir).unwrap();
         // Concurrent restores share the guard.
         let b = RestoreGuard::acquire_in(dir).unwrap();
-        assert_eq!(restore_status_in(dir, SystemTime::now()), RestoreStatus::Active);
+        assert_eq!(
+            restore_status_in(dir, SystemTime::now()),
+            RestoreStatus::Active
+        );
         drop(a);
-        assert_eq!(restore_status_in(dir, SystemTime::now()), RestoreStatus::Active);
+        assert_eq!(
+            restore_status_in(dir, SystemTime::now()),
+            RestoreStatus::Active
+        );
         drop(b);
         match restore_status_in(dir, SystemTime::now()) {
             RestoreStatus::Ended(ago) => assert!(ago < Duration::from_secs(5), "{ago:?}"),

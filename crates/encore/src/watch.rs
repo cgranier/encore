@@ -91,7 +91,10 @@ pub enum Decision {
     /// No launchable window: never autosaved.
     Empty,
     /// `missing` windows of `last` are gone; held for another `wait`.
-    Shrinking { missing: usize, wait: Duration },
+    Shrinking {
+        missing: usize,
+        wait: Duration,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -196,12 +199,21 @@ impl Watcher {
             match self.shrink {
                 Some(s) if missing <= s.missing && now >= s.deadline => self.shrink = None,
                 Some(s) if missing <= s.missing => {
-                    return Decision::Shrinking { missing, wait: s.deadline - now };
+                    return Decision::Shrinking {
+                        missing,
+                        wait: s.deadline - now,
+                    };
                 }
                 _ => {
                     let grace = self.timing.shrink_grace;
-                    self.shrink = Some(Shrink { deadline: now + grace, missing });
-                    return Decision::Shrinking { missing, wait: grace };
+                    self.shrink = Some(Shrink {
+                        deadline: now + grace,
+                        missing,
+                    });
+                    return Decision::Shrinking {
+                        missing,
+                        wait: grace,
+                    };
                 }
             }
         }
@@ -230,7 +242,11 @@ pub fn launchable_count(l: &Layout) -> usize {
 }
 
 fn class_key(w: &WindowEntry) -> &str {
-    if w.initial_class.is_empty() { &w.class } else { &w.initial_class }
+    if w.initial_class.is_empty() {
+        &w.class
+    } else {
+        &w.initial_class
+    }
 }
 
 /// How many windows `last` would relaunch that have no counterpart (same
@@ -309,7 +325,10 @@ mod tests {
         let mut w = Watcher::new(Timing::default(), t0);
         let last = layout("last", &["kitty"]);
         assert!(w.poll(t0 + 2 * S, never));
-        assert_eq!(w.decide(t0 + 2 * S, &last, Some(&last)), Decision::Unchanged);
+        assert_eq!(
+            w.decide(t0 + 2 * S, &last, Some(&last)),
+            Decision::Unchanged
+        );
         w.event(t0 + 10 * S, "openwindow");
         w.event(t0 + 11 * S, "movewindowv2");
         assert!(!w.poll(t0 + 12 * S, never));
@@ -323,7 +342,14 @@ mod tests {
         let l = layout("last", &["kitty"]);
         w.decide(t0, &l, Some(&l));
         // Seen live: an animated terminal title fires these every second.
-        for name in ["activewindow", "activewindowv2", "workspace", "windowtitle", "windowtitlev2", "_tick"] {
+        for name in [
+            "activewindow",
+            "activewindowv2",
+            "workspace",
+            "windowtitle",
+            "windowtitlev2",
+            "_tick",
+        ] {
             w.event(t0 + S, name);
         }
         assert!(!w.poll(t0 + 10 * S, never));
@@ -380,7 +406,10 @@ mod tests {
     fn no_last_yet_writes_any_nonempty_snapshot() {
         let t0 = Instant::now();
         let mut w = Watcher::new(Timing::default(), t0);
-        assert_eq!(w.decide(t0, &layout("last", &["kitty"]), None), Decision::Write);
+        assert_eq!(
+            w.decide(t0, &layout("last", &["kitty"]), None),
+            Decision::Write
+        );
     }
 
     #[test]
@@ -388,7 +417,10 @@ mod tests {
         let t0 = Instant::now();
         let mut w = Watcher::new(Timing::default(), t0);
         let last = layout("last", &["kitty"]);
-        assert_eq!(w.decide(t0, &layout("last", &[]), Some(&last)), Decision::Empty);
+        assert_eq!(
+            w.decide(t0, &layout("last", &[]), Some(&last)),
+            Decision::Empty
+        );
         assert_eq!(w.decide(t0, &layout("last", &[]), None), Decision::Empty);
         // Only unlaunchable windows (secondary, or no command) count as empty.
         let mut snap = layout("last", &["a", "b"]);
@@ -406,7 +438,10 @@ mod tests {
         assert!(w.poll(t0 + 2 * S, never));
         assert_eq!(
             w.decide(t0 + 2 * S, &snap, Some(&last)),
-            Decision::Shrinking { missing: 1, wait: 120 * S }
+            Decision::Shrinking {
+                missing: 1,
+                wait: 120 * S
+            }
         );
         // Events keep coming during the grace; they do not push it back.
         let mut t = t0 + 2 * S;
@@ -455,7 +490,10 @@ mod tests {
         // A later loss starts a full grace again.
         assert_eq!(
             w.decide(t0 + 200 * S, &layout("last", &["kitty"]), Some(&last)),
-            Decision::Shrinking { missing: 1, wait: 120 * S }
+            Decision::Shrinking {
+                missing: 1,
+                wait: 120 * S
+            }
         );
     }
 
@@ -473,7 +511,10 @@ mod tests {
         // The user closed `signal`; its grace ends at 122 s.
         let mut t = t0 + 2 * S;
         assert!(w.poll(t, never));
-        assert!(matches!(w.decide(t, &layout("last", &all[..5]), Some(&last)), Decision::Shrinking { .. }));
+        assert!(matches!(
+            w.decide(t, &layout("last", &all[..5]), Some(&last)),
+            Decision::Shrinking { .. }
+        ));
         t += 115 * S;
         // Logout from 120 s: one window closes every 3 s down to one
         // stubborn window; Hyprland exits at 147 s.
@@ -544,7 +585,9 @@ mod tests {
             if w.poll(t, || status) {
                 let snap = layout("last", &all[..mapped]);
                 match w.decide(t, &snap, Some(&last)) {
-                    Decision::Write => panic!("partial session ({mapped} windows) written at {secs}s"),
+                    Decision::Write => {
+                        panic!("partial session ({mapped} windows) written at {secs}s")
+                    }
                     Decision::Unchanged => {
                         settled = Some(secs);
                         break;
