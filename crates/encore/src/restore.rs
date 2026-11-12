@@ -11,10 +11,17 @@
 //! other process, so the rules miss it. After launching, restore therefore
 //! watches for a while for new windows that belong to a launched entry but
 //! landed elsewhere, and moves them (see [`correspond`]).
+//!
+//! The `workspace` rule only picks the workspace. Inside it, dwindle splits
+//! whichever tile is under the pointer, so a workspace comes back with the
+//! right windows in the wrong places. Once the windows have mapped, restore
+//! rebuilds the tiling of each workspace it launched into (see
+//! [`crate::tiling`] and [`arrange`]).
 
 use crate::browser::BrowserWindow;
 use crate::hypr::{self, Client};
 use crate::model::{Layout, MonitorInfo, WindowEntry};
+use crate::tiling::{self, Rect};
 use anyhow::Result;
 use std::collections::HashSet;
 use std::thread;
@@ -29,8 +36,16 @@ pub struct Options {
     /// Launch only the windows that have no live counterpart (`--missing`).
     pub missing_only: bool,
     /// After launching, watch this long for windows that missed their exec
-    /// rules and move them to their saved workspace. Zero disables it.
+    /// rules and move them to their saved workspace. Zero disables it, and
+    /// with it `arrange`, which needs to know which window is which.
     pub fixup: Duration,
+    /// Afterwards, rebuild the tiling of the dwindle workspaces that got
+    /// windows so that tiled windows get their saved position and size.
+    pub arrange: bool,
+    /// Also rebuild the workspace being looked at (the focused monitor's
+    /// active one). Planned and unit-tested but not yet run on a live
+    /// screen, so off by default.
+    pub arrange_on_screen: bool,
 }
 
 impl Default for Options {
@@ -40,6 +55,8 @@ impl Default for Options {
             stagger: Duration::from_millis(250),
             missing_only: false,
             fixup: Duration::from_secs(20),
+            arrange: true,
+            arrange_on_screen: false,
         }
     }
 }
@@ -54,10 +71,23 @@ pub struct Report {
     /// Windows that missed their exec rules and were moved afterwards, with
     /// the workspace they were moved to.
     pub moved: Vec<(String, String)>,
+    /// Workspaces whose tiling was rebuilt (or already matched), with what
+    /// was done.
+    pub arranged: Vec<(String, String)>,
+    /// Workspaces, or windows in them, whose saved tiled geometry could not
+    /// be restored, with the reason.
+    pub not_arranged: Vec<(String, String)>,
 }
 
 /// How often the placement fallback polls the client list.
 const FIXUP_POLL: Duration = Duration::from_millis(300);
+/// Pause before rebuilding the tiling, for windows that just mapped.
+const ARRANGE_SETTLE: Duration = Duration::from_millis(500);
+/// Tries per workspace when the pointer moves between planning and running.
+const ARRANGE_ATTEMPTS: usize = 3;
+/// Pixels a tiled window may be off its saved geometry and still count as
+/// in place (rounding of fractional tiles).
+const TILE_TOLERANCE: f64 = 3.0;
 
 /// Special workspaces get ids in -99..=-2 (`SPECIAL_WORKSPACE_START` is -99
 /// in Hyprland 0.56); named workspaces are allocated downwards from -1337.
@@ -194,6 +224,8 @@ pub fn match_present(entries: &[&WindowEntry], live: &[Client]) -> Vec<Option<us
 /// A launched layout entry whose window has not been seen yet.
 #[derive(Debug, Clone)]
 pub struct Pending {
+    /// Index of the entry in the layout.
+    pub entry: usize,
     pub label: String,
     pub class: String,
     pub initial_class: String,
@@ -283,6 +315,8 @@ pub fn restore(layout: &Layout, opts: &Options) -> Result<Report> {
     // Keep `encore watch` from autosaving while windows are still mapping.
     let _guard = if opts.dry_run { None } else { Some(crate::guard::RestoreGuard::acquire()?) };
     let mut report = Report::default();
+    // Live window of each layout entry that has one: (entry index, address).
+    let mut assigned: Vec<(usize, String)> = Vec::new();
 
     // Live state, read once up front. `--missing` cannot work without the
     // client list; the placement fallback just turns itself off.
@@ -319,6 +353,7 @@ pub fn restore(layout: &Layout, opts: &Options) -> Result<Report> {
             match m {
                 Some(j) => {
                     let c = &live[j];
+                    assigned.push((index_of(layout, w), c.address.clone()));
                     report.skipped.push((label(w), format!("already running ({} on workspace {})", c.class, c.workspace.name)));
                 }
                 None => keep.push(w),
@@ -353,16 +388,32 @@ pub fn restore(layout: &Layout, opts: &Options) -> Result<Report> {
     }
 
     if let (true, Some(before)) = (fixup_wanted, baseline) {
-        fix_placement(layout, &launched, before, opts.fixup, &mut report);
+        let resolved = fix_placement(layout, &launched, before, opts.fixup, &mut report);
+        if opts.arrange && !launched.is_empty() {
+            assigned.extend(resolved);
+            arrange(layout, &launched, &assigned, opts.arrange_on_screen, &mut report);
+        }
     }
     Ok(report)
+}
+
+/// Position of an entry (a reference into `layout.windows`) in the layout.
+fn index_of(layout: &Layout, w: &WindowEntry) -> usize {
+    layout.windows.iter().position(|x| std::ptr::eq(x, w)).expect("entry belongs to the layout")
 }
 
 /// Placement fallback: for up to `timeout`, move windows of launched entries
 /// that mapped outside their workspace. Also covers the `secondary` entries
 /// of a launched process (a browser's other windows that its own session
-/// restore reopens).
-fn fix_placement(layout: &Layout, launched: &[&WindowEntry], before: Vec<Client>, timeout: Duration, report: &mut Report) {
+/// restore reopens). Returns the window found for each entry, as (entry
+/// index, address).
+fn fix_placement(
+    layout: &Layout,
+    launched: &[&WindowEntry],
+    before: Vec<Client>,
+    timeout: Duration,
+    report: &mut Report,
+) -> Vec<(usize, String)> {
     let launched_pids: HashSet<i32> = launched.iter().map(|w| w.pid).filter(|p| *p > 0).collect();
     let mut pending: Vec<Pending> = Vec::new();
     let expected = launched.iter().copied().chain(
@@ -372,6 +423,7 @@ fn fix_placement(layout: &Layout, launched: &[&WindowEntry], before: Vec<Client>
         // Entries whose selector fails were reported when launching.
         if let Ok(selector) = workspace_selector(w) {
             pending.push(Pending {
+                entry: index_of(layout, w),
                 label: label(w),
                 class: w.class.clone(),
                 initial_class: w.initial_class.clone(),
@@ -387,6 +439,7 @@ fn fix_placement(layout: &Layout, launched: &[&WindowEntry], before: Vec<Client>
     // pending: the window may have been a splash screen that closed before
     // the move, and the real one is still to come.
     let mut errors: Vec<Option<String>> = vec![None; pending.len()];
+    let mut resolved = Vec::new();
     let mut seen = before;
     let deadline = Instant::now() + timeout;
     while !pending.is_empty() && Instant::now() < deadline {
@@ -398,12 +451,14 @@ fn fix_placement(layout: &Layout, launched: &[&WindowEntry], before: Vec<Client>
             match p {
                 Placement::InPlace { pending: i, address } => {
                     done[i] = true;
+                    resolved.push((pending[i].entry, address.clone()));
                     seen.push(Client { address, ..Default::default() });
                 }
                 Placement::Move { pending: i, address, workspace } => {
                     match hypr::move_to_workspace_silent(&address, &workspace) {
                         Ok(()) => {
                             done[i] = true;
+                            resolved.push((pending[i].entry, address.clone()));
                             report.moved.push((pending[i].label.clone(), workspace));
                         }
                         Err(e) => errors[i] = Some(format!("launched, but moving it to workspace {workspace} failed: {e:#}")),
@@ -422,6 +477,206 @@ fn fix_placement(layout: &Layout, launched: &[&WindowEntry], before: Vec<Client>
         if let Some(e) = e {
             report.failed.push((p.label.clone(), e));
         }
+    }
+    resolved
+}
+
+fn same_workspace(w: &WindowEntry, id: i32, name: &str) -> bool {
+    if id < 0 { w.workspace_name == name } else { w.workspace_id == id }
+}
+
+/// Rebuild the tiling of every workspace that got a tiled window, so that
+/// the tiled windows match their saved geometry. Only acts on dwindle
+/// workspaces that are not on screen; see [`crate::tiling`] for how.
+fn arrange(layout: &Layout, launched: &[&WindowEntry], assigned: &[(usize, String)], on_screen: bool, report: &mut Report) {
+    let mut targets: Vec<(i32, String)> = Vec::new();
+    for w in launched.iter().filter(|w| !w.floating) {
+        let key = (w.workspace_id, w.workspace_name.clone());
+        if !targets.contains(&key) {
+            targets.push(key);
+        }
+    }
+    if targets.is_empty() {
+        return;
+    }
+    thread::sleep(ARRANGE_SETTLE);
+    let cfg = match hypr::dwindle_config() {
+        Ok(c) => c,
+        Err(e) => {
+            report.not_arranged.push(("tiling".into(), format!("reading the dwindle settings failed: {e:#}")));
+            return;
+        }
+    };
+    for (id, name) in targets {
+        let ws = format!("workspace {}", if id >= 0 { id.to_string() } else { name.clone() });
+        match arrange_workspace(layout, id, &name, assigned, &cfg, on_screen) {
+            Ok((done, off)) => {
+                report.arranged.push((ws.clone(), done));
+                for (label, why) in off {
+                    report.not_arranged.push((format!("{ws}: {label}"), why));
+                }
+            }
+            Err(why) => report.not_arranged.push((ws, why)),
+        }
+    }
+}
+
+/// Rebuild one workspace. Returns what was done and the windows that still
+/// differ from their saved geometry, or why nothing was done.
+fn arrange_workspace(
+    layout: &Layout,
+    id: i32,
+    name: &str,
+    assigned: &[(usize, String)],
+    cfg: &tiling::DwindleConfig,
+    on_screen: bool,
+) -> Result<(String, Vec<(String, String)>), String> {
+    let saved: Vec<usize> = (0..layout.windows.len())
+        .filter(|&i| {
+            let w = &layout.windows[i];
+            same_workspace(w, id, name) && !w.floating && !w.disabled
+        })
+        .collect();
+    if let Some(l) = saved.iter().find_map(|&i| layout.windows[i].tiled_layout.as_deref().filter(|l| *l != "dwindle")) {
+        return Err(format!("it was saved with the {l} layout; only dwindle is rebuilt"));
+    }
+    let err = |e: anyhow::Error| format!("{e:#}");
+    for attempt in 1..=ARRANGE_ATTEMPTS {
+        let clients = hypr::clients().map_err(err)?;
+        let workspaces = hypr::workspaces().map_err(err)?;
+        let monitors = hypr::monitors().map_err(err)?;
+        let Some(ws) = workspaces.iter().find(|ws| if id < 0 { ws.name == name } else { ws.id == id }) else {
+            return Err("the workspace is gone".into());
+        };
+        if !ws.tiled_layout.is_empty() && ws.tiled_layout != "dwindle" {
+            return Err(format!("it uses the {} layout; only dwindle is rebuilt", ws.tiled_layout));
+        }
+        if ws.hasfullscreen {
+            return Err("it has a fullscreen window".into());
+        }
+        if monitors.iter().any(|m| m.special_workspace.id == ws.id) {
+            return Err("it is a special workspace on screen; only regular workspaces are rebuilt there".into());
+        }
+        // On the focused monitor's active workspace an un-floated window
+        // goes next to the window under the pointer; anywhere else next to
+        // the oldest node of the tree.
+        let shown = monitors.iter().find(|m| m.focused && m.active_workspace.id == ws.id);
+        if shown.is_some() && !on_screen {
+            return Err("it is the workspace on screen; rebuilding it there is not verified live yet \
+                        (--arrange-on-screen turns it on)"
+                .into());
+        }
+        let live: Vec<&Client> =
+            clients.iter().filter(|c| c.mapped && !c.floating && c.workspace.id == ws.id).collect();
+        if live.iter().any(|c| !c.grouped.is_empty()) {
+            return Err("it has grouped windows".into());
+        }
+        // Saved entries with a live tiled window here, as (entry, client).
+        let pairs: Vec<(usize, &Client)> = saved
+            .iter()
+            .filter_map(|&i| {
+                let (_, addr) = assigned.iter().find(|(e, _)| *e == i)?;
+                live.iter().find(|c| &c.address == addr).map(|c| (i, *c))
+            })
+            .collect();
+        if live.len() > pairs.len() {
+            return Err(format!("it has {} tiled window(s) that are not in the layout", live.len() - pairs.len()));
+        }
+        if pairs.len() < 2 {
+            return Ok((format!("{} tiled window(s), nothing to arrange", pairs.len()), Vec::new()));
+        }
+
+        let saved_rects: Vec<Rect> =
+            saved.iter().map(|&i| Rect::from_hypr(layout.windows[i].at, layout.windows[i].size)).collect();
+        let tree = tiling::infer_tree(&saved_rects, cfg).ok_or("the saved windows do not tile the workspace")?;
+        let pos = |k: usize| pairs.iter().position(|(e, _)| *e == saved[k]);
+        let tree = tree.prune(&|k| pos(k).is_some()).ok_or("no saved window is here")?;
+        let tree = tree.map_leaves(&|k| pos(k).unwrap());
+        let live_rects: Vec<(usize, Rect)> =
+            pairs.iter().enumerate().map(|(i, (_, c))| (i, Rect::from_hypr(c.at, c.size))).collect();
+        let rects: Vec<Rect> = live_rects.iter().map(|(_, r)| *r).collect();
+        let work = tiling::work_area(&rects, cfg).ok_or("no windows")?;
+        let want = tiling::layout_rects(&tree, work, cfg);
+        let off_target = |now: &[(usize, Rect)]| -> Vec<(String, String)> {
+            tiling::matches(now, &want, TILE_TOLERANCE)
+                .into_iter()
+                .filter(|(_, ok)| !ok)
+                .map(|(i, _)| {
+                    let got = now.iter().find(|(w, _)| *w == i).map(|(_, r)| *r);
+                    let goal = want.iter().find(|(w, _)| *w == i).map(|(_, r)| *r).unwrap();
+                    (label(&layout.windows[pairs[i].0]), format!("at {} instead of {}", fmt_rect(got), fmt_rect(Some(goal))))
+                })
+                .collect()
+        };
+        if off_target(&live_rects).is_empty() {
+            return Ok((format!("{} tiled windows already in place", pairs.len()), Vec::new()));
+        }
+
+        let cursor = hypr::cursor_pos().ok();
+        let pointer = cursor.map(|c| (c.0 as f64 + 0.5, c.1 as f64 + 0.5));
+        let (place, monitor) = match (shown, pointer) {
+            (Some(m), Some(pointer)) => {
+                let monitor = monitor_box(m);
+                (tiling::Placement::Visible { pointer, monitor }, Some(monitor))
+            }
+            (Some(_), None) => return Err("it is on screen and the pointer position is unknown".into()),
+            (None, _) => (tiling::Placement::FirstNode, None),
+        };
+        let plan = match tiling::plan_rebuild(&tree, work, cfg, place, pointer) {
+            Ok(p) => p,
+            Err(_) if attempt < ARRANGE_ATTEMPTS => {
+                // Only a plan that needs the pointer can fail; it may move
+                // somewhere that works.
+                thread::sleep(Duration::from_secs(1));
+                continue;
+            }
+            Err(why) => return Err(format!("not rebuilt: {why}")),
+        };
+        let uses_pointer =
+            shown.is_some() || plan.ops.iter().any(|o| matches!(o, tiling::Op::Insert { near_pointer: true, .. }));
+        let addrs: Vec<String> = pairs.iter().map(|(_, c)| c.address.clone()).collect();
+        match hypr::run_tiling(&addrs, &plan.ops, if uses_pointer { cursor } else { None }, monitor) {
+            Ok(()) => {}
+            Err(e) if format!("{e:#}").contains("pointer moved") && attempt < ARRANGE_ATTEMPTS => continue,
+            Err(e) => return Err(format!("rebuilding failed: {e:#}")),
+        }
+        let after = hypr::clients().map_err(err)?;
+        let now: Vec<(usize, Rect)> = addrs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| after.iter().find(|c| &c.address == a).map(|c| (i, Rect::from_hypr(c.at, c.size))))
+            .collect();
+        let off = off_target(&now);
+        let done = format!(
+            "{} tiled windows rebuilt with {} operations{}, {} of them in place",
+            pairs.len(),
+            plan.ops.len(),
+            if shown.is_some() {
+                " on screen"
+            } else if uses_pointer {
+                " (using the pointer)"
+            } else {
+                ""
+            },
+            pairs.len() - off.len()
+        );
+        return Ok((done, off));
+    }
+    Err("the pointer kept moving".into())
+}
+
+/// A monitor's area in layout coordinates.
+fn monitor_box(m: &hypr::Monitor) -> Rect {
+    let scale = if m.scale > 0.0 { m.scale as f64 } else { 1.0 };
+    let (w, h) = (m.width as f64 / scale, m.height as f64 / scale);
+    let (w, h) = if m.transform % 2 == 1 { (h, w) } else { (w, h) };
+    Rect::new(m.x as f64, m.y as f64, w, h)
+}
+
+fn fmt_rect(r: Option<Rect>) -> String {
+    match r {
+        Some(r) => format!("{:.0},{:.0} {:.0}x{:.0}", r.x, r.y, r.w, r.h),
+        None => "nowhere".into(),
     }
 }
 
@@ -448,6 +703,7 @@ mod tests {
             launch: Launch { argv: vec![class.to_lowercase()], ..Default::default() },
             secondary: false,
             disabled: false,
+            tiled_layout: None,
         }
     }
 
@@ -698,6 +954,7 @@ mod tests {
     fn pend(class: &str, title: &str, ws: i32, ws_name: &str) -> Pending {
         let e = entry(class, title, ws, ws_name);
         Pending {
+            entry: 0,
             label: label(&e),
             class: e.class.clone(),
             initial_class: e.initial_class.clone(),

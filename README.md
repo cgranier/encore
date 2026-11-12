@@ -24,6 +24,31 @@ omarchy/           integration pieces: post-boot hook, autostart line
 - **Restore** launches each window through Hyprland's `exec` dispatcher with
   inline window rules (`exec [workspace 3 silent; float; size …; move …] cmd`),
   so Hyprland places the window itself when it maps. No racing on events.
+- **Tiling**: the `workspace` rule only picks the workspace; inside it,
+  dwindle splits whichever tile is under the pointer, so tiled windows come
+  back in the wrong places (and relaunching one window into an otherwise
+  intact workspace can never put it beside a split, only inside a tile).
+  After the windows have mapped, restore rebuilds the tiling of each dwindle
+  workspace it launched into: it infers the saved split tree from the saved
+  rectangles, then, in one Lua eval, floats all windows but one and
+  un-floats them in a planned order. For the length of that eval only, it
+  sets the runtime values of `dwindle:use_active_for_splits` (off, so an
+  un-floated window splits the oldest node of the tree, not the one under
+  the pointer), `force_split`, `split_width_multiplier` and
+  `default_split_ratio` (side, direction and ratio of each new split), plus
+  `preserve_split` on and `smart_split`/`split_bias` off. The values read
+  at the start are written back at the end on every path, including a
+  failed step; no config file is touched (`hyprctl getoption` will show
+  them as `set` until the next reload). On a workspace that is not on
+  screen almost every tree of up to five windows is built without the
+  pointer; for the rest (three columns of stacks, for example) the
+  pointer's position is used, with split ratios steered so the right tile
+  is under it. On the workspace being looked at, the last window put back
+  would go next to the window under the pointer; that path is planned and
+  unit-tested but not yet run on a live screen, so it is off unless
+  `--arrange-on-screen` is given. It never moves the pointer or
+  focus, and leaves alone workspaces that use another layout, hold windows
+  that are not in the layout, or have fullscreen or grouped windows.
 - **Watch** follows the event socket and keeps the `last` layout current.
   It never writes an empty session, holds back a snapshot that lost windows
   for two minutes (so a logout cannot shrink `last`), stays quiet while a
@@ -51,9 +76,12 @@ list in the file replaces the built-in default list.
 ```
 encore save [name]              snapshot the live session (default name: last)
 encore restore [name] [--dry-run] [--missing] [--stagger ms] [--fixup s | --no-fixup]
+               [--no-arrange | --arrange-on-screen]
                                 --missing launches only windows not already open;
                                 after launching, windows that landed on the wrong
-                                workspace are moved for up to --fixup seconds
+                                workspace are moved for up to --fixup seconds, then
+                                the tiling of those workspaces is rebuilt (not with
+                                --no-arrange or --no-fixup)
 encore list
 encore show [name]              JSON; with no name, a fresh live snapshot
 encore delete <name>

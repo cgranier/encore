@@ -34,9 +34,16 @@ enum Cmd {
         /// (apps that hand off to a running instance) and move them
         #[arg(long, default_value_t = 20, value_name = "SECS")]
         fixup: u64,
-        /// Do not move windows that ignored their placement rules
+        /// Do not move windows that ignored their placement rules (this
+        /// also turns off rebuilding the tiling)
         #[arg(long, conflicts_with = "fixup")]
         no_fixup: bool,
+        /// Do not rebuild the tiling of the workspaces windows went to
+        #[arg(long)]
+        no_arrange: bool,
+        /// Also rebuild the workspace on screen (not yet verified live)
+        #[arg(long, conflicts_with = "no_arrange")]
+        arrange_on_screen: bool,
     },
     /// List saved layouts
     List,
@@ -61,7 +68,7 @@ fn main() -> Result<()> {
             let path = store::save(&layout)?;
             println!("saved {} windows to {}", layout.windows.len(), path.display());
         }
-        Cmd::Restore { name, dry_run, stagger, missing, fixup, no_fixup } => {
+        Cmd::Restore { name, dry_run, stagger, missing, fixup, no_fixup, no_arrange, arrange_on_screen } => {
             let name = name.unwrap_or_else(|| store::AUTO.to_string());
             let layout = store::load(&name)?;
             let opts = restore::Options {
@@ -69,6 +76,8 @@ fn main() -> Result<()> {
                 stagger: Duration::from_millis(stagger),
                 missing_only: missing,
                 fixup: if no_fixup { Duration::ZERO } else { Duration::from_secs(fixup) },
+                arrange: !no_arrange,
+                arrange_on_screen,
             };
             let report = restore::restore(&layout, &opts)?;
             let verb = if dry_run { "would launch" } else { "launched" };
@@ -78,6 +87,12 @@ fn main() -> Result<()> {
             }
             for (label, ws) in &report.moved {
                 println!("  moved {label} to workspace {ws}");
+            }
+            for (ws, what) in &report.arranged {
+                println!("  arranged {ws}: {what}");
+            }
+            for (what, why) in &report.not_arranged {
+                println!("  not arranged {what}: {why}");
             }
             for (label, why) in &report.failed {
                 eprintln!("  failed {label}: {why}");
