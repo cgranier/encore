@@ -1,0 +1,79 @@
+# Builds Encore from the checkout this file sits in (like Omarchy's own
+# apps), not from a downloaded tarball: the repository is private, so there
+# is nothing public to fetch, and building the working tree means what you
+# test is what you package. Build and install with:
+#
+#   cd pkgbuild && makepkg -fi
+#
+# Add -d when Rust comes from rustup's installer rather than pacman, so
+# makepkg does not look for a `cargo` package.
+
+pkgname=encore
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Session save and restore for Hyprland on Omarchy'
+arch=('x86_64' 'aarch64')
+url='http://gitex:3000/carlos/encore'
+license=('MIT')
+# encore-ui links libxcb and libxkbcommon(-x11) and loads libwayland-client
+# at run time; both binaries need glibc and libgcc. encore drives Hyprland
+# through hyprctl and its sockets. The hook script uses bash, setsid and
+# stat (util-linux, coreutils, both in base).
+depends=('glibc' 'libgcc' 'hyprland' 'libxcb' 'libxkbcommon' 'libxkbcommon-x11'
+         'wayland' 'vulkan-icd-loader')
+optdepends=('libnotify: notification when login restore is skipped')
+makedepends=('cargo')
+# The release profile already strips and runs thin LTO on the Rust code, so
+# there is nothing for a -debug package, and makepkg's C LTO flags only get in
+# the way of the bundled C dependencies.
+options=('!lto' '!debug')
+source=()
+sha256sums=()
+
+_root() {
+  cd "$startdir/.."
+}
+
+prepare() {
+  _root
+  local version
+  version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+  if [[ $version != "$pkgver" ]]; then
+    error "pkgver ($pkgver) does not match the workspace version ($version)"
+    return 1
+  fi
+  # The lockfile pins libc (see Cargo.toml); never resolve versions anew.
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
+}
+
+build() {
+  _root
+  export CARGO_TARGET_DIR="$srcdir/target"
+  cargo build --release --locked --workspace
+}
+
+check() {
+  _root
+  export CARGO_TARGET_DIR="$srcdir/target"
+  cargo test --release --locked --workspace
+}
+
+package() {
+  _root
+  install -Dm755 "$srcdir/target/release/encore" "$pkgdir/usr/bin/encore"
+  install -Dm755 "$srcdir/target/release/encore-ui" "$pkgdir/usr/bin/encore-ui"
+
+  # The desktop file is named after encore-ui's Wayland app id, so the
+  # launcher and window list match the window to it.
+  install -Dm644 pkgbuild/encore-ui.desktop "$pkgdir/usr/share/applications/encore-ui.desktop"
+  install -Dm644 pkgbuild/encore.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/encore.svg"
+
+  # Installed by the user with `omarchy hook install`, never by the package.
+  install -Dm755 omarchy/post-boot-restore.sh "$pkgdir/usr/share/encore/omarchy/post-boot-restore.sh"
+  # Shipped, not enabled: `systemctl --user enable --now encore-watch.service`.
+  install -Dm644 omarchy/encore-watch.service "$pkgdir/usr/lib/systemd/user/encore-watch.service"
+
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+  install -Dm644 omarchy/README.md "$pkgdir/usr/share/doc/$pkgname/omarchy/README.md"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

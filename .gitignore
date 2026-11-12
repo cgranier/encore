@@ -3,11 +3,11 @@
 **/*.rs.bk
 *.pdb
 
-# Arch packaging (PKGBUILD build dirs and outputs)
-/pkg/
-/src/
-*.pkg.tar.zst
-*.pkg.tar.zst.sig
+# Arch packaging (makepkg build dirs and outputs in pkgbuild/)
+/pkgbuild/pkg/
+/pkgbuild/src/
+*.pkg.tar.*
+/pkgbuild/*.log
 
 # Local layout dumps and screenshots used while testing
 /layouts/
