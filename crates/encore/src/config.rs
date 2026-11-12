@@ -17,6 +17,10 @@
 //! # Programs that are relaunched inside their terminal on restore when they
 //! # were in the foreground at capture (matched on the program's file name).
 //! relaunch_foreground = ["nvim", "btop"]
+//! # Before relaunching a Chromium-family browser, mark its profiles as
+//! # cleanly exited so it restores its tabs without the "Restore pages?"
+//! # prompt. Only done while that browser is not running.
+//! mark_browser_clean_exit = true
 //! ```
 
 use anyhow::{Context, Result};
@@ -70,6 +74,10 @@ pub struct Config {
     /// Foreground programs relaunched inside their terminal on restore.
     /// Empty by default: only the shell's directory is restored.
     pub relaunch_foreground: Vec<String>,
+    /// Set `profile.exit_type` to `Normal` in each profile of a
+    /// Chromium-family browser before restore relaunches it (see
+    /// [`crate::profile`]).
+    pub mark_browser_clean_exit: bool,
 }
 
 impl Default for Config {
@@ -85,6 +93,7 @@ impl Default for Config {
                 .map(|s| s.to_string())
                 .collect(),
             relaunch_foreground: Vec::new(),
+            mark_browser_clean_exit: true,
         }
     }
 }
@@ -159,6 +168,7 @@ mod tests {
         assert_eq!(cfg, Config::default());
         assert!(cfg.capture_special_workspaces);
         assert!(cfg.relaunch_foreground.is_empty());
+        assert!(cfg.mark_browser_clean_exit);
         assert!(cfg.is_ignored("encore-ui"));
         assert!(cfg.is_ignored("WebcamOverlay-small"));
         assert!(cfg.is_ignored("chrome-ping.omacom.io__-Default"));
@@ -189,6 +199,14 @@ mod tests {
         assert!(cfg.may_relaunch(&["nvim", "nvim"]));
         assert!(cfg.may_relaunch(&["", "btop"]));
         assert!(!cfg.may_relaunch(&["bash", "bash"]));
+    }
+
+    #[test]
+    fn clean_exit_marking_can_be_turned_off() {
+        let cfg = Config::parse("mark_browser_clean_exit = false").unwrap();
+        assert!(!cfg.mark_browser_clean_exit);
+        assert_eq!(cfg.ignore_classes, Config::default().ignore_classes);
+        assert!(Config::parse("mark_browser_clean_exit = \"no\"").is_err());
     }
 
     #[test]

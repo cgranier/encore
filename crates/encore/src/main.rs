@@ -115,6 +115,10 @@ fn main() -> Result<()> {
             for (what, why) in &report.not_arranged {
                 println!("  not arranged {what}: {why}");
             }
+            let mark = if dry_run { "would mark" } else { "marked" };
+            for (prefs, was) in &report.profiles_marked {
+                println!("  {mark} {prefs} as cleanly exited (exit_type was {was})");
+            }
             for (label, why) in &report.notes {
                 println!("  note {label}: {why}");
             }
