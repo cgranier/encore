@@ -6,7 +6,10 @@ Nothing here is installed automatically. Once `encore` is on `PATH`:
 omarchy hook install post-boot omarchy/post-boot-restore.sh
 ```
 
-That restores the `last` layout at login and starts `encore watch`. To skip
+That restores the `last` layout at login and starts `encore watch`. What the
+restore reported (windows launched, skipped, moved, failed, workspaces
+arranged) is appended to `~/.local/state/encore/restore.log`, which is cut
+back to its last 256 KiB once it passes 1 MiB. To skip
 restore once (for example after a bad crash), run:
 
 ```
