@@ -49,6 +49,56 @@ pub fn is_chromium_browser(program_names: &[&str]) -> bool {
         .any(|n| BROWSERS.contains(&crate::terminal::basename(n)))
 }
 
+/// Default user-data directory of the browser at `program` (an executable
+/// path), relative to the config home Chromium uses (`$CHROME_CONFIG_HOME`,
+/// else `$XDG_CONFIG_HOME`, else `~/.config`). `None` for a program that is
+/// not a known browser. Release channels share an executable name and differ
+/// in the directory it is installed in (`/opt/google/chrome-beta/chrome`),
+/// so the parent directory decides the channel where there is one.
+pub fn default_user_data_dir(program: &str) -> Option<&'static str> {
+    let path = program.trim_end_matches(" (deleted)");
+    let name = crate::terminal::basename(path);
+    let parent = path
+        .rsplit_once('/')
+        .map(|(dir, _)| crate::terminal::basename(dir))
+        .unwrap_or("");
+    let dir = match name {
+        "chromium" | "chromium-browser" => "chromium",
+        "google-chrome-beta" => "google-chrome-beta",
+        "google-chrome-unstable" => "google-chrome-unstable",
+        "chrome" | "google-chrome" | "google-chrome-stable" => match parent {
+            "chrome-beta" => "google-chrome-beta",
+            "chrome-unstable" => "google-chrome-unstable",
+            _ => "google-chrome",
+        },
+        "brave" | "brave-browser" => match parent {
+            "brave-beta" => "BraveSoftware/Brave-Browser-Beta",
+            "brave-nightly" => "BraveSoftware/Brave-Browser-Nightly",
+            _ => "BraveSoftware/Brave-Browser",
+        },
+        "brave-origin" => match parent {
+            "brave-origin-beta" => "BraveSoftware/Brave-Origin-Beta",
+            "brave-origin-nightly" => "BraveSoftware/Brave-Origin-Nightly",
+            _ => "BraveSoftware/Brave-Origin",
+        },
+        "microsoft-edge-beta" => "microsoft-edge-beta",
+        "microsoft-edge-dev" => "microsoft-edge-dev",
+        "msedge" | "microsoft-edge" | "microsoft-edge-stable" => match parent {
+            "msedge-beta" => "microsoft-edge-beta",
+            "msedge-dev" => "microsoft-edge-dev",
+            _ => "microsoft-edge",
+        },
+        "vivaldi" | "vivaldi-bin" | "vivaldi-stable" => match parent {
+            "vivaldi-snapshot" => "vivaldi-snapshot",
+            _ => "vivaldi",
+        },
+        "helium" => "net.imput.helium",
+        "thorium" | "thorium-browser" => "thorium",
+        _ => return None,
+    };
+    Some(dir)
+}
+
 /// Where a web app URL came from, most exact first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -311,6 +361,39 @@ mod tests {
             "/usr/lib/electron36/electron",
             "/usr/lib/code/out/cli.js"
         ]));
+    }
+
+    #[test]
+    fn default_user_data_dirs() {
+        let d = default_user_data_dir;
+        assert_eq!(d("/usr/lib/chromium/chromium"), Some("chromium"));
+        assert_eq!(d("chromium"), Some("chromium"));
+        assert_eq!(d("/opt/google/chrome/chrome"), Some("google-chrome"));
+        assert_eq!(
+            d("/opt/google/chrome-beta/chrome"),
+            Some("google-chrome-beta")
+        );
+        assert_eq!(
+            d("/opt/google/chrome-unstable/chrome"),
+            Some("google-chrome-unstable")
+        );
+        assert_eq!(
+            d("/opt/brave.com/brave/brave"),
+            Some("BraveSoftware/Brave-Browser")
+        );
+        assert_eq!(
+            d("/opt/brave.com/brave-beta/brave"),
+            Some("BraveSoftware/Brave-Browser-Beta")
+        );
+        assert_eq!(d("/opt/microsoft/msedge/msedge"), Some("microsoft-edge"));
+        assert_eq!(
+            d("/opt/microsoft/msedge-dev/msedge"),
+            Some("microsoft-edge-dev")
+        );
+        assert_eq!(d("/opt/vivaldi/vivaldi-bin"), Some("vivaldi"));
+        assert_eq!(d("/usr/lib/chromium/chromium (deleted)"), Some("chromium"));
+        assert_eq!(d("/usr/bin/firefox"), None);
+        assert_eq!(d(""), None);
     }
 
     #[test]

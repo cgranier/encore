@@ -107,6 +107,16 @@ pkgbuild/          Arch package: PKGBUILD, desktop file, icon
   command is unchanged; a `command` override still wins over everything.
   Flatpak export directories are searched even when they are not in
   `XDG_DATA_DIRS`.
+- **Clean exit**: before the first launch of each browser user-data
+  directory (`--user-data-dir=` from the recorded command line, or the
+  browser's default under `~/.config`), restore sets `profile.exit_type` to
+  `Normal` in every profile's `Preferences` (it is `Crashed` after a reboot,
+  logout or crash), so the browser reopens its tabs without the "Restore
+  pages?" prompt. Nothing is touched while a browser uses that directory
+  (a live `SingletonLock`, or a running browser process with that
+  directory); files that do not parse are left alone; the write is atomic
+  and keeps the file's permissions. `--dry-run` only reports it. Turn it
+  off with `mark_browser_clean_exit = false`.
 - Hyprland 0.56 routes the IPC command socket through its Lua API, so
   dispatches are sent as `eval return hl.dispatch(hl.dsp.exec_cmd("…"))`.
   JSON queries (`j/clients`) still work as before.
@@ -116,7 +126,8 @@ Layouts are JSON files in `~/.local/state/encore/layouts/<name>.json`, mode
 line.
 
 Optional settings live in `~/.config/encore/config.toml`: `ignore_classes`,
-`capture_special_workspaces`, `terminal_classes`, `relaunch_foreground`. A
+`capture_special_workspaces`, `terminal_classes`, `relaunch_foreground`,
+`mark_browser_clean_exit` (default `true`). A
 list in the file replaces the built-in default list.
 
 ## CLI
@@ -148,8 +159,9 @@ encore watch [--debounce s]     keep `last` current; exits when Hyprland does
 - [x] PKGBUILD + desktop file
 - [ ] graceful quit before logout, reboot and shutdown: ask apps to close
       cleanly from the power menu so they save their own state first
-- [ ] mark Chromium-family profiles as cleanly exited before relaunch, so
+- [x] mark Chromium-family profiles as cleanly exited before relaunch, so
       the browser restores its tabs without the "restore pages?" prompt
+      (not yet exercised across a real reboot)
 - [x] relaunch through the desktop entry when the command line cannot be
       replayed (Steam, AppImages, Flatpaks; not yet exercised on a live
       session)

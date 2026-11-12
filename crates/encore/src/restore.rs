@@ -47,6 +47,7 @@ use crate::tiling::{self, Rect};
 use anyhow::Result;
 use std::collections::HashSet;
 use std::fs;
+use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -102,6 +103,10 @@ pub struct Report {
     /// Things that did not go as planned but were worked around, such as a
     /// window launched a second time because the first launch showed none.
     pub notes: Vec<(String, String)>,
+    /// Browser profiles marked as cleanly exited before their browser was
+    /// relaunched (or that would be, in a dry run): the `Preferences` file
+    /// and the `exit_type` it had.
+    pub profiles_marked: Vec<(String, String)>,
 }
 
 /// How often the placement fallback polls the client list.
@@ -760,6 +765,7 @@ pub fn restore(layout: &Layout, opts: &Options) -> Result<Report> {
     }
 
     candidates.sort_by_key(|w| launches_late(w));
+    let mut clean_exit = CleanExit::new(&candidates, &mut report);
 
     // Windows that are not the window of a launch: those open before it,
     // and those already found for one. `None` (dry run, or the client list
@@ -793,6 +799,7 @@ pub fn restore(layout: &Layout, opts: &Options) -> Result<Report> {
             }
         };
         let rules = exec_rules(&effects);
+        clean_exit.before_launch(w, opts.dry_run, &mut report);
         let leader = handoff_leader(&candidates, &started, k);
         if let Some(j) = leader {
             if opts.dry_run {
@@ -905,6 +912,76 @@ pub fn restore(layout: &Layout, opts: &Options) -> Result<Report> {
         }
     }
     Ok(report)
+}
+
+/// Marks the profiles of each browser user-data directory as cleanly exited
+/// before that browser's first launch, so its own session restore reopens
+/// the tabs without asking (see [`crate::profile`]). Once per directory;
+/// never fails the restore, problems end up in the report's notes.
+struct CleanExit {
+    /// `None` when turned off in the config, or nothing to do.
+    config_home: Option<PathBuf>,
+    done: HashSet<PathBuf>,
+}
+
+impl CleanExit {
+    fn new(candidates: &[&WindowEntry], report: &mut Report) -> Self {
+        let mut config_home = None;
+        if candidates.iter().any(|w| w.launch.browser.is_some()) {
+            match crate::config::Config::load() {
+                Ok(c) if c.mark_browser_clean_exit => {
+                    config_home = crate::profile::chromium_config_home()
+                }
+                Ok(_) => {}
+                Err(e) => report.notes.push((
+                    "browser profiles".into(),
+                    format!("not marked as cleanly exited: {e:#}"),
+                )),
+            }
+        }
+        Self {
+            config_home,
+            done: HashSet::new(),
+        }
+    }
+
+    fn before_launch(&mut self, w: &WindowEntry, dry_run: bool, report: &mut Report) {
+        let Some(home) = &self.config_home else {
+            return;
+        };
+        if w.launch.browser.is_none() {
+            return;
+        }
+        let argv = &w.launch.argv;
+        let Some(dir) = crate::profile::user_data_dir(argv, w.launch.cwd.as_deref(), home) else {
+            return;
+        };
+        if !self.done.insert(dir.clone()) {
+            return;
+        }
+        let program = argv.first().map(String::as_str).unwrap_or("");
+        match crate::profile::mark_clean_exit(&dir, program, home, dry_run) {
+            Err(why) => report.notes.push((label(w), why)),
+            Ok(outcomes) => {
+                for o in outcomes {
+                    match o {
+                        crate::profile::Outcome::Marked { prefs, was } => {
+                            let prefs = prefs.display().to_string();
+                            if dry_run {
+                                println!("# mark {prefs} as cleanly exited (exit_type {was})");
+                            }
+                            report.profiles_marked.push((prefs, was));
+                        }
+                        crate::profile::Outcome::Clean { .. } => {}
+                        crate::profile::Outcome::NotMarked { prefs, why } => report.notes.push((
+                            label(w),
+                            format!("{} not marked as cleanly exited: {why}", prefs.display()),
+                        )),
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Position of an entry (a reference into `layout.windows`) in the layout.
