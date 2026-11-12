@@ -102,8 +102,9 @@ Layouts are JSON files in `~/.local/state/encore/layouts/<name>.json`, mode
 line.
 
 Optional settings live in `~/.config/encore/config.toml`: `ignore_classes`,
-`capture_special_workspaces`, `terminal_classes`, `relaunch_foreground`. A
-list in the file replaces the built-in default list.
+`capture_special_workspaces`, `terminal_classes`, `relaunch_foreground`,
+`new_window_commands`. A list in the file replaces the built-in default
+list; `new_window_commands` entries are added to the built-in ones.
 
 ## CLI
 
@@ -144,6 +145,19 @@ The last three are borrowed from
 
 A second normal window of the same browser is recorded but not relaunched;
 the browser's own session restore is expected to bring it back.
+
+Other apps that run several windows in one process come back with all of
+them only if Encore knows how to ask the app for another window: built in
+for Nautilus (`nautilus --new-window`) and Firefox (`firefox --browser`),
+and any class can be added under `[new_window_commands]` in the config.
+Capture records that command on the second and later windows; restore runs
+it once the first window is up, places the window with the same temporary
+rule as a hand-off, and skips it if the app has reopened that window by
+itself in the meantime. The new window is a plain one: not the folder or
+file the window showed, which capture cannot tell (the title holds only a
+display name). Later
+windows of other apps are recorded but not relaunched, unless given a
+launch `command` of their own.
 
 Not yet exercised on a live session: real launches with the new rules, the
 placement fallback, special and named workspaces, multi-monitor float
