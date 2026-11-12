@@ -8,9 +8,19 @@
 //! `HL_EXEC_RULE_TOKEN` (or, failing that, its pid). An app that hands the
 //! launch to an instance that is already running (a browser, a web app while
 //! the browser runs, a single-instance terminal) maps its window from that
-//! other process, so the rules miss it. After launching, restore therefore
-//! watches for a while for new windows that belong to a launched entry but
-//! landed elsewhere, and moves them (see [`correspond`]).
+//! other process, so the rules miss it. For a launch that restore knows is
+//! handed off (see below), it installs a temporary named window rule
+//! (`hl.window_rule`) matching that entry's initial class, carrying the same
+//! placement as its exec rules (see [`handoff_rule_fields`] for what is
+//! carried), just before launching, and turns it off once the launch's
+//! window has been found or its waits have run out; Hyprland then places the
+//! window itself when it maps, on its workspace and never on the one being
+//! looked at. Hyprland also turns the rule off by itself after
+//! [`HANDOFF_RULE_EXPIRY`] in case encore dies first. As a fallback, for a
+//! rule that could not be installed and for hand-offs restore does not know
+//! of, it watches for a while after launching for new windows that belong
+//! to a launched entry but landed elsewhere, and moves them (see
+//! [`correspond`]).
 //!
 //! The `workspace` rule only picks the workspace. Inside it, dwindle splits
 //! whichever tile is under the pointer, so a workspace comes back with the
@@ -25,7 +35,10 @@
 //! arrives earlier may conclude the profile is unlocked, lose the race for
 //! the lock and quit without a window (see [`handoff_leader`]). So such a
 //! launch first waits for a window of the process launched before it, and
-//! is launched once more if its own window does not appear.
+//! is launched once more if its own window does not appear. Its temporary
+//! rule covers only that launch and its relaunch, so that windows the
+//! browser reopens by itself are not swept along for longer than needed,
+//! and each rule is off before the next handed-off launch installs its own.
 
 use crate::browser::BrowserWindow;
 use crate::hypr::{self, Client};
@@ -156,51 +169,271 @@ fn rule_value(what: &str, v: &str) -> Result<(), String> {
     }
 }
 
-/// Build the inline rule list for `exec`.
+/// One placement rule for a relaunched window. Both the inline `exec` rules
+/// and the temporary named rule of a handed-off launch are rendered from
+/// these, so the two cannot drift apart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Effect {
+    /// Workspace selector (see [`workspace_selector`]); always silent.
+    Workspace(String),
+    /// Monitor name; always silent.
+    Monitor(String),
+    Float,
+    Size(i32, i32),
+    /// Monitor-local position.
+    Move(i32, i32),
+    Center,
+    Pin,
+    Maximize,
+    Fullscreen,
+}
+
+impl Effect {
+    /// The rule as written inside `exec [...]`.
+    fn exec_rule(&self) -> String {
+        match self {
+            Effect::Workspace(ws) => format!("workspace {ws} silent"),
+            // Without `silent` the rule focuses that monitor when it differs
+            // from the current one.
+            Effect::Monitor(m) => format!("monitor {m} silent"),
+            Effect::Float => "float".into(),
+            Effect::Size(w, h) => format!("size {w} {h}"),
+            Effect::Move(x, y) => format!("move {x} {y}"),
+            Effect::Center => "center".into(),
+            Effect::Pin => "pin".into(),
+            Effect::Maximize => "maximize".into(),
+            Effect::Fullscreen => "fullscreen".into(),
+        }
+    }
+
+    /// The field of an `hl.window_rule` spec that has the same effect, for
+    /// those verified live on Hyprland 0.56.2 to place a window that maps
+    /// without changing focus or the workspace on screen. `None` for the
+    /// rest (see [`handoff_rule_fields`]).
+    fn rule_field(&self) -> Option<(&'static str, hypr::RuleValue)> {
+        use hypr::RuleValue::{On, Str};
+        Some(match self {
+            Effect::Workspace(ws) => ("workspace", Str(format!("{ws} silent"))),
+            Effect::Float => ("float", On),
+            Effect::Size(w, h) => ("size", Str(format!("{w} {h}"))),
+            Effect::Move(x, y) => ("move", Str(format!("{x} {y}"))),
+            Effect::Center => ("center", On),
+            Effect::Maximize => ("maximize", On),
+            Effect::Fullscreen => ("fullscreen", On),
+            Effect::Monitor(_) | Effect::Pin => return None,
+        })
+    }
+}
+
+/// The placement rules of a saved window.
 ///
 /// `saved` are the monitors recorded in the layout (to turn the global `at`
 /// into monitor-local coordinates, which is what the `move` rule takes) and
 /// `connected` the names of the monitors present now; `None` means unknown,
 /// in which case the saved monitor is assumed present.
-pub fn rules_for(
+pub fn effects_for(
     w: &WindowEntry,
     saved: &[MonitorInfo],
     connected: Option<&[String]>,
-) -> Result<String, String> {
+) -> Result<Vec<Effect>, String> {
     let ws = workspace_selector(w)?;
     rule_value("workspace", &ws)?;
-    let mut rules = vec![format!("workspace {ws} silent")];
+    let mut rules = vec![Effect::Workspace(ws)];
 
     let present = !w.monitor.is_empty() && connected.is_none_or(|c| c.contains(&w.monitor));
     if present {
         rule_value("monitor", &w.monitor)?;
-        // Without `silent` the rule focuses that monitor when it differs from
-        // the current one.
-        rules.push(format!("monitor {} silent", w.monitor));
+        rules.push(Effect::Monitor(w.monitor.clone()));
     }
     if w.floating {
-        rules.push("float".into());
-        rules.push(format!("size {} {}", w.size[0], w.size[1]));
+        rules.push(Effect::Float);
+        rules.push(Effect::Size(w.size[0], w.size[1]));
         // The move rule is relative to the monitor of the target workspace.
         // If the saved monitor is gone, the saved offset means nothing on
         // whichever monitor the workspace lands on, so center instead.
         match saved.iter().find(|m| m.name == w.monitor) {
-            Some(m) if present => rules.push(format!("move {} {}", w.at[0] - m.x, w.at[1] - m.y)),
-            _ => rules.push("center".into()),
+            Some(m) if present => rules.push(Effect::Move(w.at[0] - m.x, w.at[1] - m.y)),
+            _ => rules.push(Effect::Center),
         }
     }
     if w.pinned {
-        rules.push("pin".into());
+        rules.push(Effect::Pin);
     }
     // `fullscreen` in `hyprctl -j clients` is the internal mode: 0 none,
     // 1 maximized, 2 fullscreen (Hyprland 0.56 `eFullscreenMode`). Older
     // releases used a bitmask where 3 meant both; treat it as fullscreen.
     match w.fullscreen {
-        1 => rules.push("maximize".into()),
-        2 | 3 => rules.push("fullscreen".into()),
+        1 => rules.push(Effect::Maximize),
+        2 | 3 => rules.push(Effect::Fullscreen),
         _ => {}
     }
-    Ok(rules.join("; "))
+    Ok(rules)
+}
+
+/// The inline rule list for `exec`, e.g. `workspace 3 silent; float`.
+pub fn exec_rules(effects: &[Effect]) -> String {
+    effects
+        .iter()
+        .map(Effect::exec_rule)
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Build the inline rule list for `exec` (see [`effects_for`]).
+pub fn rules_for(
+    w: &WindowEntry,
+    saved: &[MonitorInfo],
+    connected: Option<&[String]>,
+) -> Result<String, String> {
+    effects_for(w, saved, connected).map(|e| exec_rules(&e))
+}
+
+// ---- temporary rule for a handed-off launch ---------------------------------
+
+/// Window property the temporary rule matches on. Rules are applied when a
+/// window maps, and `initial_class` is the class at that moment and never
+/// changes afterwards (both keys were verified to match at map time).
+const HANDOFF_RULE_MATCH: &str = "initial_class";
+/// How many restores can hold a temporary rule at the same time. Each holds
+/// at most one at a time, under a name that starts with its slot number.
+const HANDOFF_RULE_SLOTS: usize = 8;
+/// After this long Hyprland turns a temporary rule off by itself, for when
+/// encore is killed before it does: longer than a launch and its relaunch
+/// wait for their window.
+const HANDOFF_RULE_EXPIRY: Duration =
+    Duration::from_secs(2 * HANDOFF_WINDOW_TIMEOUT.as_secs() + 10);
+
+/// The fields of the temporary rule for a window with `effects`, and the
+/// effects left to the existing paths. `monitor` is left out: with one
+/// monitor here it could not be checked that it neither moves focus nor
+/// misplaces a workspace, and the after-the-fact move never set a monitor
+/// either. `pin` is left out because a pinned window shows on every
+/// workspace, so trying it would have put a window on the user's screen; a
+/// handed-off window was never pinned before either.
+pub fn handoff_rule_fields(
+    effects: &[Effect],
+) -> (Vec<(&'static str, hypr::RuleValue)>, Vec<&'static str>) {
+    let mut fields = Vec::new();
+    let mut left_out = Vec::new();
+    for e in effects {
+        match e.rule_field() {
+            Some(f) => fields.push(f),
+            None => left_out.push(match e {
+                Effect::Monitor(_) => "monitor",
+                _ => "pin",
+            }),
+        }
+    }
+    (fields, left_out)
+}
+
+/// The rule's name: `encore-handoff-<slot>-<fields>`, e.g.
+/// `encore-handoff-0-workspace-float-size-move`. Redeclaring a rule merges
+/// into its earlier declaration, so a name is only ever used with one set
+/// of fields; that makes the names at most slots × field sets (9: tiled or
+/// floating with `move` or `center`, each plain, maximized or fullscreen).
+pub fn handoff_rule_name(slot: usize, fields: &[(&str, hypr::RuleValue)]) -> String {
+    let keys: Vec<&str> = fields.iter().map(|(k, _)| *k).collect();
+    format!("encore-handoff-{slot}-{}", keys.join("-"))
+}
+
+/// The pattern for the class a handed-off window will map with: its saved
+/// initial class (or class, if none was recorded), matched exactly.
+pub fn handoff_rule_pattern(w: &WindowEntry) -> Option<String> {
+    let class = if w.initial_class.is_empty() {
+        &w.class
+    } else {
+        &w.initial_class
+    };
+    (!class.is_empty()).then(|| format!("^{}$", hypr::regex_quote(class)))
+}
+
+/// A slot for a temporary rule: an exclusive `flock` on
+/// `$XDG_RUNTIME_DIR/encore/handoff-rule-<n>.lock`. It is per user rather
+/// than per state dir, so restores with different `XDG_STATE_HOME` still
+/// get different names; the lock dies with the process.
+fn take_rule_slot() -> anyhow::Result<(usize, fs::File)> {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+        .ok_or_else(|| anyhow::anyhow!("XDG_RUNTIME_DIR is not set"))?;
+    let dir = std::path::PathBuf::from(runtime).join("encore");
+    for n in 0..HANDOFF_RULE_SLOTS {
+        let file = crate::guard::open_lock(&dir, &format!("handoff-rule-{n}.lock"))?;
+        match file.try_lock() {
+            Ok(()) => return Ok((n, file)),
+            Err(fs::TryLockError::WouldBlock) => continue,
+            Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+    }
+    anyhow::bail!("all {HANDOFF_RULE_SLOTS} rule slots are taken by other restores")
+}
+
+/// A temporary named window rule that places the window of a handed-off
+/// launch. Turned off when dropped, so that it never outlives the launch's
+/// wait whichever way the loop leaves it; Hyprland turns it off by itself
+/// after [`HANDOFF_RULE_EXPIRY`] should encore die first.
+struct HandoffRule {
+    name: String,
+    active: bool,
+    /// Held for as long as the rule is on; released after it is turned off
+    /// (fields drop after `Drop::drop`).
+    _slot: fs::File,
+}
+
+impl HandoffRule {
+    fn install(w: &WindowEntry, effects: &[Effect]) -> anyhow::Result<Self> {
+        let pattern =
+            handoff_rule_pattern(w).ok_or_else(|| anyhow::anyhow!("no class recorded"))?;
+        let (fields, _) = handoff_rule_fields(effects);
+        let (slot, lock) = take_rule_slot()?;
+        let name = handoff_rule_name(slot, &fields);
+        hypr::install_temp_rule(
+            &name,
+            HANDOFF_RULE_MATCH,
+            &pattern,
+            &fields,
+            HANDOFF_RULE_EXPIRY,
+        )?;
+        Ok(HandoffRule {
+            name,
+            active: true,
+            _slot: lock,
+        })
+    }
+
+    fn disable(mut self) -> anyhow::Result<()> {
+        self.active = false;
+        hypr::disable_rule(&self.name)
+    }
+}
+
+impl Drop for HandoffRule {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = hypr::disable_rule(&self.name);
+        }
+    }
+}
+
+/// What `--dry-run` shows for the temporary rule of a handed-off launch.
+fn handoff_rule_preview(w: &WindowEntry, effects: &[Effect]) -> String {
+    let Some(pattern) = handoff_rule_pattern(w) else {
+        return "no temporary window rule (no class recorded)".into();
+    };
+    let (fields, left_out) = handoff_rule_fields(effects);
+    let mut s = format!(
+        "until its window appears (at most {} s): {}",
+        HANDOFF_RULE_EXPIRY.as_secs(),
+        hypr::window_rule_lua(
+            &handoff_rule_name(0, &fields),
+            HANDOFF_RULE_MATCH,
+            &pattern,
+            &fields
+        )
+    );
+    if !left_out.is_empty() {
+        s.push_str(&format!(" (not carried: {})", left_out.join(", ")));
+    }
+    s
 }
 
 fn label(w: &WindowEntry) -> String {
@@ -552,13 +785,14 @@ pub fn restore(layout: &Layout, opts: &Options) -> Result<Report> {
         let Some(cmd) = w.shell_command() else {
             continue;
         };
-        let rules = match rules_for(w, &layout.monitors, connected.as_deref()) {
-            Ok(r) => r,
+        let effects = match effects_for(w, &layout.monitors, connected.as_deref()) {
+            Ok(e) => e,
             Err(why) => {
                 report.failed.push((label(w), why));
                 continue;
             }
         };
+        let rules = exec_rules(&effects);
         let leader = handoff_leader(&candidates, &started, k);
         if let Some(j) = leader {
             if opts.dry_run {
@@ -581,6 +815,30 @@ pub fn restore(layout: &Layout, opts: &Options) -> Result<Report> {
                     ));
                 }
                 up[j] = true;
+            }
+        }
+        // Handed off: the window will be mapped by the leader's process, out
+        // of reach of the exec rules. A temporary rule on its class places
+        // it instead, from just before the launch until its window has been
+        // found or the waits below have run out (dropping it turns it off on
+        // every way out of this iteration). Without the waits (no client
+        // list) there is nothing to bound it by, so there is no rule then.
+        // If it cannot be installed, the placement fallback moves the window
+        // after it maps, as before.
+        let mut handoff_rule = None;
+        if leader.is_some() {
+            if opts.dry_run {
+                println!("# window rule {}", handoff_rule_preview(w, &effects));
+            } else if known.is_some() {
+                match HandoffRule::install(w, &effects) {
+                    Ok(r) => handoff_rule = Some(r),
+                    Err(e) => report.notes.push((
+                        label(w),
+                        format!(
+                            "no temporary window rule ({e:#}); it is moved to its workspace after it maps"
+                        ),
+                    )),
+                }
             }
         }
         if opts.dry_run {
@@ -614,6 +872,17 @@ pub fn restore(layout: &Layout, opts: &Options) -> Result<Report> {
                     ));
                 }
                 up[k] = true;
+            }
+            if let Some(r) = handoff_rule.take() {
+                if let Err(e) = r.disable() {
+                    report.notes.push((
+                        label(w),
+                        format!(
+                            "turning its temporary window rule off failed ({e:#}); Hyprland turns it off within {} s",
+                            HANDOFF_RULE_EXPIRY.as_secs()
+                        ),
+                    ));
+                }
             }
             thread::sleep(opts.stagger);
         }
@@ -1369,6 +1638,125 @@ mod tests {
         assert!(rules_for(&entry("k", "", -1337, "a;b"), &[], None).is_err());
         assert!(rules_for(&entry("k", "", -1337, "a]b"), &[], None).is_err());
         assert!(rules_for(&entry("k", "", -1337, ""), &[], None).is_err());
+    }
+
+    // ---- temporary hand-off rule -----------------------------------------
+
+    fn handoff(w: &WindowEntry) -> (String, Vec<&'static str>) {
+        let effects = effects_for(w, &[mon("DP-1", 0, 0)], None).unwrap();
+        let (fields, left_out) = handoff_rule_fields(&effects);
+        let pattern = handoff_rule_pattern(w).unwrap();
+        (
+            hypr::window_rule_lua(
+                &handoff_rule_name(3, &fields),
+                "initial_class",
+                &pattern,
+                &fields,
+            ),
+            left_out,
+        )
+    }
+
+    #[test]
+    fn handoff_rule_tiled() {
+        let w = entry("chrome-x.com__-Default", "X", 2, "2");
+        let (lua, left_out) = handoff(&w);
+        assert_eq!(
+            lua,
+            r#"hl.window_rule({ name = "encore-handoff-3-workspace", enabled = true, match = { initial_class = "^chrome\\-x\\.com__\\-Default$" }, workspace = "2 silent" })"#
+        );
+        assert_eq!(left_out, ["monitor"]);
+    }
+
+    #[test]
+    fn handoff_rule_floating_carries_the_exec_rules() {
+        let mut w = entry("pavucontrol", "", 2, "2");
+        w.floating = true;
+        w.at = [100, 200];
+        w.size = [640, 480];
+        w.fullscreen = 1;
+        let (lua, left_out) = handoff(&w);
+        assert_eq!(
+            rules(&w),
+            "workspace 2 silent; monitor DP-1 silent; float; size 640 480; move 100 200; maximize"
+        );
+        assert_eq!(
+            lua,
+            r#"hl.window_rule({ name = "encore-handoff-3-workspace-float-size-move-maximize", enabled = true, match = { initial_class = "^pavucontrol$" }, workspace = "2 silent", float = true, size = "640 480", move = "100 200", maximize = true })"#
+        );
+        assert_eq!(left_out, ["monitor"]);
+
+        w.monitor = "gone".into();
+        w.pinned = true;
+        w.fullscreen = 2;
+        let (lua, left_out) = handoff(&w);
+        assert!(lua.starts_with(
+            r#"hl.window_rule({ name = "encore-handoff-3-workspace-float-size-center-fullscreen","#
+        ));
+        assert!(
+            lua.ends_with(r#"float = true, size = "640 480", center = true, fullscreen = true })"#)
+        );
+        assert_eq!(left_out, ["monitor", "pin"]);
+    }
+
+    #[test]
+    fn handoff_rule_special_and_named_workspaces() {
+        let (lua, _) = handoff(&entry("kitty", "", -98, "special:magic"));
+        assert!(lua.contains(r#"workspace = "special:magic silent""#));
+        let (lua, _) = handoff(&entry("kitty", "", -1338, "my notes"));
+        assert!(lua.contains(r#"workspace = "name:my notes silent""#));
+    }
+
+    #[test]
+    fn handoff_rule_matches_the_initial_class() {
+        let mut w = entry("renamed", "", 1, "1");
+        w.initial_class = "app.one".into();
+        assert_eq!(handoff_rule_pattern(&w).as_deref(), Some(r"^app\.one$"));
+        w.initial_class.clear();
+        assert_eq!(handoff_rule_pattern(&w).as_deref(), Some("^renamed$"));
+        w.class.clear();
+        assert_eq!(handoff_rule_pattern(&w), None);
+    }
+
+    #[test]
+    fn handoff_rule_names_are_bounded() {
+        // Every combination of the saved state that changes the rule's
+        // fields gives one of nine names per slot.
+        let mut names = HashSet::new();
+        for floating in [false, true] {
+            for monitor in ["DP-1", "gone", ""] {
+                for pinned in [false, true] {
+                    for fullscreen in [0, 1, 2, 3] {
+                        for ws in [(2, "2"), (-98, "special:magic"), (-1337, "chat")] {
+                            let mut w = entry("x", "", ws.0, ws.1);
+                            w.floating = floating;
+                            w.monitor = monitor.into();
+                            w.pinned = pinned;
+                            w.fullscreen = fullscreen;
+                            let effects = effects_for(&w, &[mon("DP-1", 0, 0)], None).unwrap();
+                            let (fields, _) = handoff_rule_fields(&effects);
+                            names.insert(handoff_rule_name(0, &fields));
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(names.len(), 9, "{names:?}");
+    }
+
+    #[test]
+    fn handoff_rule_preview_names_what_is_left_out() {
+        let mut w = entry("mpv", "", 1, "1");
+        w.floating = true;
+        w.pinned = true;
+        let effects = effects_for(&w, &[mon("DP-1", 0, 0)], None).unwrap();
+        let p = handoff_rule_preview(&w, &effects);
+        assert!(p.starts_with("until its window appears (at most 30 s): hl.window_rule({ name = \"encore-handoff-0-workspace-float-size-move\""));
+        assert!(p.ends_with(" (not carried: monitor, pin)"));
+        let mut nameless = w.clone();
+        nameless.class.clear();
+        nameless.initial_class.clear();
+        assert!(handoff_rule_preview(&nameless, &effects).contains("no class recorded"));
     }
 
     // ---- match_present ---------------------------------------------------
