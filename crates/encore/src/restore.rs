@@ -367,7 +367,7 @@ pub fn restore(layout: &Layout, opts: &Options) -> Result<Report> {
             report
                 .skipped
                 .push((label(w), "shares a process with an earlier window".into()));
-        } else if w.launch.shell_command().is_none() {
+        } else if w.shell_command().is_none() {
             report
                 .skipped
                 .push((label(w), "no launch command recorded".into()));
@@ -403,7 +403,7 @@ pub fn restore(layout: &Layout, opts: &Options) -> Result<Report> {
 
     let mut launched: Vec<&WindowEntry> = Vec::new();
     for w in candidates {
-        let Some(cmd) = w.launch.shell_command() else {
+        let Some(cmd) = w.shell_command() else {
             continue;
         };
         let rules = match rules_for(w, &layout.monitors, connected.as_deref()) {

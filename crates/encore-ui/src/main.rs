@@ -384,7 +384,6 @@ impl Manager {
 
 fn window_row(t: Theme, w: &WindowEntry) -> impl IntoElement {
     let command = w
-        .launch
         .shell_command()
         .unwrap_or_else(|| "(no launch command recorded)".into());
     let mut badges: Vec<&'static str> = Vec::new();

@@ -12,7 +12,7 @@ use crate::model::{
 };
 use crate::terminal::{self, Proc, TerminalKind};
 use anyhow::Result;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 
@@ -169,6 +169,61 @@ pub fn build_hint(
     }
 }
 
+/// Environment variables recorded per window and set again on relaunch.
+/// A short allowlist: the rest of a process's environment is either
+/// session-specific (sockets, display, Hyprland's exec token) or may hold
+/// secrets. These are what browser launchers such as Arch's
+/// `/usr/bin/chromium` set before running the real binary, which is what
+/// capture records and restore runs; `CHROME_DESKTOP` decides the class of
+/// the browser's windows on Wayland.
+pub const CAPTURED_ENV: &[&str] = &["CHROME_DESKTOP", "CHROME_WRAPPER", "CHROME_VERSION_EXTRA"];
+
+/// The [`CAPTURED_ENV`] variables in raw `/proc/<pid>/environ` bytes.
+pub fn pick_env(raw: &[u8]) -> BTreeMap<String, String> {
+    raw.split(|b| *b == 0)
+        .filter_map(|kv| {
+            let kv = std::str::from_utf8(kv).ok()?;
+            let (k, v) = kv.split_once('=')?;
+            CAPTURED_ENV
+                .contains(&k)
+                .then(|| (k.to_string(), v.to_string()))
+        })
+        .collect()
+}
+
+/// Whether `/proc/<pid>/environ` holds nothing readable. Chromium and
+/// Electron move their environment elsewhere and reuse its memory for the
+/// rewritten command line, which leaves the file full of NULs.
+pub fn environ_blank(raw: &[u8]) -> bool {
+    raw.iter().all(|b| *b == 0)
+}
+
+/// The crash handler a Chromium-family browser started, from its child
+/// processes' `--crashpad-handler-pid=<pid>` argument. The handler is its
+/// own executable, so it keeps the environment the browser started with.
+pub fn crashpad_handler_pid<'a>(children: impl IntoIterator<Item = &'a [String]>) -> Option<i32> {
+    children.into_iter().flatten().find_map(|a| {
+        a.strip_prefix("--crashpad-handler-pid=")?
+            .parse()
+            .ok()
+            .filter(|p| *p > 0)
+    })
+}
+
+/// [`CAPTURED_ENV`] of process `pid`; for a process whose environment is
+/// blank, that of its crash handler.
+fn read_env(pid: i32) -> BTreeMap<String, String> {
+    let raw = fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
+    if !environ_blank(&raw) {
+        return pick_env(&raw);
+    }
+    let children = read_children(pid);
+    crashpad_handler_pid(children.iter().map(|c| c.argv.as_slice()))
+        .and_then(|h| fs::read(format!("/proc/{h}/environ")).ok())
+        .map(|raw| pick_env(&raw))
+        .unwrap_or_default()
+}
+
 /// Web app URLs from the desktop files in the XDG data directories.
 fn read_desktop_webapp_urls() -> Vec<String> {
     let data_home = std::env::var_os("XDG_DATA_HOME")
@@ -272,6 +327,7 @@ pub fn snapshot_with(name: &str, cfg: &Config) -> Result<Layout> {
     };
 
     let mut desktop_urls: Option<Vec<String>> = None;
+    let mut envs: HashMap<i32, BTreeMap<String, String>> = HashMap::new();
     let mut windows = Vec::new();
     for c in clients {
         if !should_capture(&c, cfg) {
@@ -281,6 +337,7 @@ pub fn snapshot_with(name: &str, cfg: &Config) -> Result<Layout> {
         let mut launch = Launch {
             argv: read_argv(c.pid),
             cwd: read_cwd(c.pid),
+            env: envs.entry(c.pid).or_insert_with(|| read_env(c.pid)).clone(),
             ..Default::default()
         };
         let program_names: Vec<&str> = launch
@@ -384,6 +441,43 @@ mod tests {
         );
         // Without the exe, plain whitespace splitting.
         assert_eq!(split_cmdline(raw, None).len(), 3);
+    }
+
+    #[test]
+    fn env_allowlist() {
+        let raw = b"HOME=/home/u\0CHROME_DESKTOP=chromium.desktop\0SECRET=x\0CHROME_VERSION_EXTRA=Arch Linux\0CHROME_WRAPPER=/usr/bin/chromium\0HL_EXEC_RULE_TOKEN=1\0junk\0";
+        let env = pick_env(raw);
+        assert_eq!(
+            env.into_iter().collect::<Vec<_>>(),
+            vec![
+                ("CHROME_DESKTOP".to_string(), "chromium.desktop".to_string()),
+                ("CHROME_VERSION_EXTRA".into(), "Arch Linux".into()),
+                ("CHROME_WRAPPER".into(), "/usr/bin/chromium".into()),
+            ]
+        );
+        assert!(pick_env(b"").is_empty());
+    }
+
+    #[test]
+    fn blank_environ_and_crash_handler() {
+        assert!(environ_blank(&[0; 64]));
+        assert!(environ_blank(b""));
+        assert!(!environ_blank(b"A=b\0"));
+        // What /proc shows for a Chromium browser's children.
+        let zygote = v(&[
+            "/usr/lib/chromium/chromium",
+            "--type=zygote",
+            "--crashpad-handler-pid=4245",
+            "--enable-crash-reporter=,Arch Linux",
+        ]);
+        let other = v(&["/usr/lib/chromium/chromium", "--type=utility"]);
+        assert_eq!(
+            crashpad_handler_pid([other.as_slice(), zygote.as_slice()]),
+            Some(4245)
+        );
+        assert_eq!(crashpad_handler_pid([other.as_slice()]), None);
+        let bad = v(&["x", "--crashpad-handler-pid=0", "--crashpad-handler-pid=z"]);
+        assert_eq!(crashpad_handler_pid([bad.as_slice()]), None);
     }
 
     #[test]
