@@ -184,6 +184,8 @@ pub struct Monitor {
     /// The special workspace shown on this monitor; id 0 when none.
     #[serde(default)]
     pub special_workspace: WorkspaceRef,
+    #[serde(default)]
+    pub focused: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -261,6 +263,11 @@ pub fn dwindle_config() -> Result<crate::tiling::DwindleConfig> {
         default_split_ratio: option_num("dwindle:default_split_ratio")?,
         border: option_num("general:border_size")?,
         gaps_in: option_num("general:gaps_in")?,
+        grab: if option_num("general:resize_on_border")? != 0.0 {
+            option_num("general:border_size")? + option_num("general:extend_border_grab_area")?
+        } else {
+            0.0
+        },
     })
 }
 
@@ -268,44 +275,101 @@ fn is_address(a: &str) -> bool {
     a.len() > 2 && a.starts_with("0x") && a[2..].chars().all(|c| c.is_ascii_hexdigit())
 }
 
+/// The dwindle options a tiling plan overrides while it runs. Their values
+/// are read at the start of the eval and written back at its end.
+pub const TILING_OPTIONS: [&str; 7] = [
+    "use_active_for_splits",
+    "smart_split",
+    "preserve_split",
+    "split_bias",
+    "force_split",
+    "split_width_multiplier",
+    "default_split_ratio",
+];
+
 /// Lua that runs a tiling plan in one go. Hyprland runs an eval to the end
 /// before it handles any input, so the pointer cannot move and no window
 /// can open half-way, and the intermediate states are never drawn.
 ///
-/// The chunk first checks that the pointer is still at `cursor` (the plan
-/// depends on it) and resolves every window, so that a dispatcher is never
-/// handed a selector that matches nothing (it would fall back to the focused
-/// window). If a dispatch fails half-way, every window the plan floated is
-/// put back into the tiling before the error is raised.
-fn tiling_lua(addrs: &[String], ops: &[crate::tiling::Op], cursor: (i32, i32)) -> String {
+/// - `pointer`: for a workspace on screen, where the plan expects the
+///   pointer; the chunk refuses to start if it is elsewhere.
+/// - Every window is resolved first, so that a dispatcher is never handed a
+///   missing window (it would act on the focused one).
+/// - The dwindle options in [`TILING_OPTIONS`] are read, then overridden for
+///   the plan (`use_active_for_splits = false`, so that an un-floated window
+///   splits the oldest node instead of the one under the pointer, and per
+///   insertion the direction, side and ratio). They are written back with
+///   the values read, in a protected call, whatever happened: success, a
+///   failed dispatch or a Lua error. Only runtime values change; no config
+///   file is touched.
+/// - If a step fails, every window the plan floated is put back into the
+///   tiling before the options are restored and the error is raised.
+///
+/// `fail_after` injects an error after that many ops (for testing the
+/// recovery path live; see `ENCORE_TILING_FAIL_AFTER`).
+fn tiling_lua(
+    addrs: &[String],
+    ops: &[crate::tiling::Op],
+    pointer: Option<(i32, i32)>,
+    monitor: Option<crate::tiling::Rect>,
+    fail_after: Option<usize>,
+) -> String {
     use crate::tiling::Op;
-    let mut lua = format!(
-        "local c = hl.get_cursor_pos() \
-         if c == nil or math.floor(c.x) ~= {x} or math.floor(c.y) ~= {y} then error(\"pointer moved\", 0) end \
-         local W = {{}} ",
-        x = cursor.0,
-        y = cursor.1
-    );
+    let mut lua = String::new();
+    if let Some((x, y)) = pointer {
+        lua.push_str(&format!(
+            "local c = hl.get_cursor_pos() \
+             if c == nil or math.floor(c.x) ~= {x} or math.floor(c.y) ~= {y} then error(\"pointer moved\", 0) end "
+        ));
+    }
+    lua.push_str("local W = {} ");
     for (i, a) in addrs.iter().enumerate() {
         let sel = lua_string(&format!("address:{a}"));
         let gone = lua_string(&format!("window {a} is gone"));
         lua.push_str(&format!("W[{n}] = hl.get_window({sel}) if W[{n}] == nil then error({gone}, 0) end ", n = i + 1));
     }
-    lua.push_str(
-        "local floated = {} \
+    let keys: Vec<String> = TILING_OPTIONS.iter().map(|k| lua_string(k)).collect();
+    lua.push_str(&format!(
+        "local orig = {{}} \
+         for _, k in ipairs({{ {keys} }}) do local v = hl.get_config(\"dwindle.\" .. k) \
+         if v == nil then error(\"dwindle.\" .. k .. \" is unknown\", 0) end orig[k] = v end \
+         local floated = {{}} \
          local function D(x) local r = hl.dispatch(x) \
          if type(r) == \"table\" and r.ok == false then error(tostring(r.error or \"dispatch failed\"), 0) end end \
-         local ok, err = pcall(function() ",
-    );
-    for op in ops {
+         local function S(t) hl.config({{ dwindle = t }}) end \
+         local ok, err = pcall(function() \
+         S({{ use_active_for_splits = false, smart_split = false, preserve_split = true, split_bias = 0 }}) ",
+        keys = keys.join(", ")
+    ));
+    for (i, op) in ops.iter().enumerate() {
+        if fail_after == Some(i) {
+            lua.push_str("error(\"injected failure\", 0) ");
+        }
         match *op {
             Op::Float(w) => lua.push_str(&format!(
                 "D(hl.dsp.window.float({{ action = \"enable\", window = W[{n}] }})) floated[{n}] = true ",
                 n = w + 1
             )),
-            Op::Unfloat(w) => lua.push_str(&format!(
-                "D(hl.dsp.window.float({{ action = \"disable\", window = W[{n}] }})) floated[{n}] = nil ",
-                n = w + 1
+            Op::Cover(w) => {
+                let m = monitor.unwrap_or(crate::tiling::Rect::new(0.0, 0.0, 1.0, 1.0));
+                lua.push_str(&format!(
+                    "D(hl.dsp.window.resize({{ x = {w:.0}, y = {h:.0}, relative = false, window = W[{n}] }})) \
+                     D(hl.dsp.window.move({{ x = {x:.0}, y = {y:.0}, relative = false, window = W[{n}] }})) ",
+                    w = m.w,
+                    h = m.h,
+                    x = m.x,
+                    y = m.y,
+                    n = w + 1
+                ));
+            }
+            Op::Insert { win, side_by_side, new_first, ratio, near_pointer } => lua.push_str(&format!(
+                "S({{ use_active_for_splits = {near}, force_split = {fs}, split_width_multiplier = {mult}, default_split_ratio = {r:.6} }}) \
+                 D(hl.dsp.window.float({{ action = \"disable\", window = W[{n}] }})) floated[{n}] = nil ",
+                near = near_pointer,
+                fs = if new_first { 1 } else { 2 },
+                mult = if side_by_side { "0.1" } else { "3.0" },
+                r = ratio.clamp(crate::tiling::MIN_RATIO, crate::tiling::MAX_RATIO),
+                n = win + 1
             )),
             Op::Resize { win, dx, dy } => lua.push_str(&format!(
                 "D(hl.dsp.window.resize({{ x = {dx:.4}, y = {dy:.4}, relative = true, window = W[{}] }})) ",
@@ -313,21 +377,35 @@ fn tiling_lua(addrs: &[String], ops: &[crate::tiling::Op], cursor: (i32, i32)) -
             )),
         }
     }
+    if fail_after.is_some_and(|n| n >= ops.len()) {
+        lua.push_str("error(\"injected failure\", 0) ");
+    }
     lua.push_str(
         "end) \
          if not ok then \
          for i in pairs(floated) do pcall(function() hl.dispatch(hl.dsp.window.float({ action = \"disable\", window = W[i] })) end) end \
-         error(err, 0) end",
+         end \
+         local rok, rerr = pcall(S, orig) \
+         if not ok then error(err, 0) end \
+         if not rok then error(\"restoring the dwindle settings failed: \" .. tostring(rerr), 0) end",
     );
     lua
 }
 
 /// Run a tiling plan: `ops` refer to windows by index into `addrs`.
-pub fn run_tiling(addrs: &[String], ops: &[crate::tiling::Op], cursor: (i32, i32)) -> Result<()> {
+/// `pointer` and `monitor` are given for a workspace on screen (see
+/// [`crate::tiling::Placement::Visible`]).
+pub fn run_tiling(
+    addrs: &[String],
+    ops: &[crate::tiling::Op],
+    pointer: Option<(i32, i32)>,
+    monitor: Option<crate::tiling::Rect>,
+) -> Result<()> {
     if let Some(bad) = addrs.iter().find(|a| !is_address(a)) {
         return Err(anyhow!("not a window address: {bad}"));
     }
-    eval(&tiling_lua(addrs, ops, cursor))?;
+    let fail_after = std::env::var("ENCORE_TILING_FAIL_AFTER").ok().and_then(|v| v.parse().ok());
+    eval(&tiling_lua(addrs, ops, pointer, monitor, fail_after))?;
     Ok(())
 }
 
@@ -481,22 +559,44 @@ mod tests {
     }
 
     #[test]
-    fn tiling_lua_checks_pointer_resolves_and_rolls_back() {
-        use crate::tiling::Op;
+    fn tiling_lua_resolves_overrides_and_restores() {
+        use crate::tiling::{Op, Rect};
         let addrs = vec!["0xa1".to_string(), "0xb2".to_string()];
-        let ops = [Op::Float(1), Op::Unfloat(1), Op::Resize { win: 0, dx: -12.5, dy: 0.0 }];
-        let lua = tiling_lua(&addrs, &ops, (960, 540));
+        let ops = [
+            Op::Float(1),
+            Op::Cover(1),
+            Op::Insert { win: 1, side_by_side: false, new_first: true, ratio: 0.8, near_pointer: false },
+            Op::Resize { win: 0, dx: -12.5, dy: 0.0 },
+        ];
+        let hidden = tiling_lua(&addrs, &ops, None, None, None);
+        assert!(!hidden.contains("get_cursor_pos"), "a hidden workspace does not depend on the pointer");
+        let lua = tiling_lua(&addrs, &ops, Some((960, 540)), Some(Rect::new(0.0, 0.0, 1920.0, 1080.0)), None);
         assert!(lua.starts_with(
             "local c = hl.get_cursor_pos() if c == nil or math.floor(c.x) ~= 960 or math.floor(c.y) ~= 540 then error(\"pointer moved\", 0) end"
         ));
-        // Every window is resolved before the first dispatch.
-        let first_dispatch = lua.find("D(hl.dsp").unwrap();
-        assert!(lua.find("W[2] = hl.get_window(\"address:0xb2\") if W[2] == nil then error(").unwrap() < first_dispatch);
+        // Windows resolved and options read before anything changes.
+        let first_change = lua.find("S({").unwrap();
+        assert!(lua.find("W[2] = hl.get_window(\"address:0xb2\") if W[2] == nil then error(").unwrap() < first_change);
+        assert!(lua.find("orig[k] = v").unwrap() < first_change);
+        for k in TILING_OPTIONS {
+            assert!(lua.contains(&format!("\"{k}\"")), "{k} is saved");
+        }
+        assert!(lua.contains("S({ use_active_for_splits = false, smart_split = false, preserve_split = true, split_bias = 0 })"));
         assert!(lua.contains("D(hl.dsp.window.float({ action = \"enable\", window = W[2] })) floated[2] = true"));
-        assert!(lua.contains("D(hl.dsp.window.float({ action = \"disable\", window = W[2] })) floated[2] = nil"));
+        assert!(lua.contains("D(hl.dsp.window.resize({ x = 1920, y = 1080, relative = false, window = W[2] })) D(hl.dsp.window.move({ x = 0, y = 0, relative = false, window = W[2] }))"));
+        assert!(lua.contains("S({ use_active_for_splits = false, force_split = 1, split_width_multiplier = 3.0, default_split_ratio = 0.800000 }) D(hl.dsp.window.float({ action = \"disable\", window = W[2] })) floated[2] = nil"));
         assert!(lua.contains("D(hl.dsp.window.resize({ x = -12.5000, y = 0.0000, relative = true, window = W[1] }))"));
-        assert!(lua.contains("if not ok then for i in pairs(floated) do pcall("));
-        assert!(run_tiling(&["main".to_string()], &ops, (0, 0)).is_err());
+        // Every exit restores: the ops run inside pcall, the floated windows
+        // are put back, then the options are written back before any error.
+        assert!(lua.contains("local ok, err = pcall(function() "));
+        let tail = &lua[lua.rfind("end) if not ok then").unwrap()..];
+        assert_eq!(
+            tail,
+            "end) if not ok then for i in pairs(floated) do pcall(function() hl.dispatch(hl.dsp.window.float({ action = \"disable\", window = W[i] })) end) end end local rok, rerr = pcall(S, orig) if not ok then error(err, 0) end if not rok then error(\"restoring the dwindle settings failed: \" .. tostring(rerr), 0) end"
+        );
+        let failing = tiling_lua(&addrs, &ops, None, None, Some(2));
+        assert!(failing.contains("floated[2] = true D(hl.dsp.window.resize({ x = 1, y = 1, relative = false, window = W[2] })) D(hl.dsp.window.move({ x = 0, y = 0, relative = false, window = W[2] })) error(\"injected failure\", 0) S({ use_active_for_splits"));
+        assert!(run_tiling(&["main".to_string()], &ops, None, None).is_err());
     }
 
     #[test]

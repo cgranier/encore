@@ -548,9 +548,13 @@ fn arrange_workspace(
         if ws.hasfullscreen {
             return Err("it has a fullscreen window".into());
         }
-        if monitors.iter().any(|m| m.active_workspace.id == ws.id || m.special_workspace.id == ws.id) {
-            return Err("it is on screen; rebuilding it there would need focus changes".into());
+        if monitors.iter().any(|m| m.special_workspace.id == ws.id) {
+            return Err("it is a special workspace on screen; only regular workspaces are rebuilt there".into());
         }
+        // On the focused monitor's active workspace an un-floated window
+        // goes next to the window under the pointer; anywhere else next to
+        // the oldest node of the tree.
+        let shown = monitors.iter().find(|m| m.focused && m.active_workspace.id == ws.id);
         let live: Vec<&Client> =
             clients.iter().filter(|c| c.mapped && !c.floating && c.workspace.id == ws.id).collect();
         if live.iter().any(|c| !c.grouped.is_empty()) {
@@ -597,18 +601,30 @@ fn arrange_workspace(
             return Ok((format!("{} tiled windows already in place", pairs.len()), Vec::new()));
         }
 
-        let cursor = hypr::cursor_pos().map_err(err)?;
-        let plan = match tiling::plan_rebuild(&tree, work, (cursor.0 as f64 + 0.5, cursor.1 as f64 + 0.5), cfg) {
+        let cursor = hypr::cursor_pos().ok();
+        let pointer = cursor.map(|c| (c.0 as f64 + 0.5, c.1 as f64 + 0.5));
+        let (place, monitor) = match (shown, pointer) {
+            (Some(m), Some(pointer)) => {
+                let monitor = monitor_box(m);
+                (tiling::Placement::Visible { pointer, monitor }, Some(monitor))
+            }
+            (Some(_), None) => return Err("it is on screen and the pointer position is unknown".into()),
+            (None, _) => (tiling::Placement::FirstNode, None),
+        };
+        let plan = match tiling::plan_rebuild(&tree, work, cfg, place, pointer) {
             Ok(p) => p,
             Err(_) if attempt < ARRANGE_ATTEMPTS => {
-                // The pointer may move somewhere that works.
+                // Only a plan that needs the pointer can fail; it may move
+                // somewhere that works.
                 thread::sleep(Duration::from_secs(1));
                 continue;
             }
             Err(why) => return Err(format!("not rebuilt: {why}")),
         };
+        let uses_pointer =
+            shown.is_some() || plan.ops.iter().any(|o| matches!(o, tiling::Op::Insert { near_pointer: true, .. }));
         let addrs: Vec<String> = pairs.iter().map(|(_, c)| c.address.clone()).collect();
-        match hypr::run_tiling(&addrs, &plan.ops, cursor) {
+        match hypr::run_tiling(&addrs, &plan.ops, if uses_pointer { cursor } else { None }, monitor) {
             Ok(()) => {}
             Err(e) if format!("{e:#}").contains("pointer moved") && attempt < ARRANGE_ATTEMPTS => continue,
             Err(e) => return Err(format!("rebuilding failed: {e:#}")),
@@ -621,14 +637,29 @@ fn arrange_workspace(
             .collect();
         let off = off_target(&now);
         let done = format!(
-            "{} tiled windows rebuilt with {} operations, {} of them in place",
+            "{} tiled windows rebuilt with {} operations{}, {} of them in place",
             pairs.len(),
             plan.ops.len(),
+            if shown.is_some() {
+                " on screen"
+            } else if uses_pointer {
+                " (using the pointer)"
+            } else {
+                ""
+            },
             pairs.len() - off.len()
         );
         return Ok((done, off));
     }
     Err("the pointer kept moving".into())
+}
+
+/// A monitor's area in layout coordinates.
+fn monitor_box(m: &hypr::Monitor) -> Rect {
+    let scale = if m.scale > 0.0 { m.scale as f64 } else { 1.0 };
+    let (w, h) = (m.width as f64 / scale, m.height as f64 / scale);
+    let (w, h) = if m.transform % 2 == 1 { (h, w) } else { (w, h) };
+    Rect::new(m.x as f64, m.y as f64, w, h)
 }
 
 fn fmt_rect(r: Option<Rect>) -> String {

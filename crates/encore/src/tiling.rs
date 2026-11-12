@@ -7,50 +7,61 @@
 //! here talks to Hyprland, so all of it is tested without one.
 //!
 //! What the plan rests on (Hyprland 0.56.2,
-//! `src/layout/algorithm/tiled/dwindle/DwindleAlgorithm.cpp`):
+//! `src/layout/algorithm/tiled/dwindle/DwindleAlgorithm.cpp`, `addTarget`):
 //!
-//! - Inserting a window into a workspace that is not shown (`addTarget`, with
-//!   the default `dwindle:use_active_for_splits = true`) splits the leaf
-//!   closest to the *cursor*; ties go to the leaf that entered the tree
-//!   first. The new window becomes the second child with `force_split = 2`,
-//!   the first with `1`, and with `0` the side of the cursor decides. The
-//!   split is side by side when the leaf is wider than tall
-//!   (`w > h * split_width_multiplier`), and with `preserve_split` it stays
-//!   that way afterwards.
-//! - Only leaves are ever split. A window can never be inserted above an
-//!   existing split, so restoring one window into an intact workspace can
-//!   need the others to be taken out and put back.
+//! - With the default `dwindle:use_active_for_splits = true`, a window
+//!   inserted into a workspace that is not shown splits the leaf closest to
+//!   the *pointer* (this is what a launched window does, and the bug).
+//! - With `use_active_for_splits = false` it splits `getFirstNode()`: the
+//!   oldest node of the workspace's tree, which may be a split, in which case
+//!   the new window goes beside that whole subtree. No pointer involved. This
+//!   holds for any workspace that is not the focused monitor's active one.
+//! - On the focused monitor's active workspace it splits the tiled window
+//!   under the pointer; if a *floating* window is under the pointer, the first
+//!   leaf of the tree instead.
+//! - The new split is side by side when the tile is wider than
+//!   `h * split_width_multiplier` (0.1..3), the new window goes first with
+//!   `force_split = 1` and second with `2`, and the split gets
+//!   `default_split_ratio`. With `preserve_split` the direction then stays.
 //! - Floating a tiled window (`hl.dsp.window.float`) takes it out of the tree
 //!   (its sibling takes the parent's place); un-floating it inserts it again
-//!   by the rule above. Both act on the window's own workspace and neither
-//!   moves focus or the cursor.
+//!   by the rules above. Neither moves focus or the pointer.
 //! - Resizing a tiled window (`hl.dsp.window.resize`, relative) moves the
 //!   split of its nearest side-by-side ancestor by `dx` pixels and that of
-//!   its nearest top/bottom ancestor by `dy`, on the window's own workspace.
-//! - `layoutmsg` (togglesplit, swapsplit, splitratio, ...) always goes to the
-//!   focused monitor's active workspace, and `window.swap` and moving a
-//!   window in a direction warp the cursor, so none of them is used.
+//!   its nearest top/bottom ancestor by `dy`.
+//! - `layoutmsg` always goes to the focused monitor's active workspace, and
+//!   `window.swap` and moving a window in a direction warp the pointer, so
+//!   none of them is used.
 //!
-//! The plan therefore floats every window but one, then un-floats them one
-//! by one so that each lands next to the right leaf, adjusting split ratios
-//! with resizes before an insertion (to bring the right leaf under the
-//! cursor, or to give it the right shape) and after it (to the saved ratio).
-//! Everything is simulated first, with the same rules, and a plan is only
-//! returned if the simulation reaches the target.
+//! The plan floats every window but one and un-floats them one by one, each
+//! with the dwindle options set (for the duration of one Lua eval, see
+//! `hypr::run_tiling`) to give the direction, side and ratio it needs. Where
+//! it lands is the oldest node, so the order of insertions and some
+//! detours (floating a window again so that another node becomes the oldest)
+//! are found by a breadth-first search. Everything is simulated first, with
+//! the same rules, and a plan is only returned if the simulation reaches
+//! the target.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Ratios outside this range are clamped by dwindle.
 pub const MIN_RATIO: f64 = 0.1;
 pub const MAX_RATIO: f64 = 1.9;
-/// How far inside its leaf the cursor must be before a leaf is trusted to
-/// receive the next window. `hyprctl cursorpos` rounds down, and a cursor
-/// exactly on a border is equally close to both sides.
-const CURSOR_MARGIN: f64 = 4.0;
-/// How clearly a leaf must be wide or tall to be sure of the split direction.
-const ASPECT_MARGIN: f64 = 4.0;
+/// `split_width_multiplier` bounds: the values used to force a direction.
+const MULT_SIDE: f64 = 0.1;
+const MULT_STACK: f64 = 3.0;
+/// How clearly a tile must be on one side of a multiplier.
+const ASPECT_MARGIN: f64 = 2.0;
+/// How far inside a window the pointer must be (beyond the border grab
+/// area) for that window to be the one under it.
+const POINTER_MARGIN: f64 = 4.0;
 /// Edge-to-edge distance under which two rectangles count as touching.
 const EDGE_TOLERANCE: f64 = 3.0;
+/// Search budget.
+const SEARCH_STATES: usize = 200_000;
+const SEARCH_TIME: std::time::Duration = std::time::Duration::from_millis(1500);
+/// Goal states tried before giving up when realizing them fails.
+const SEARCH_GOALS: usize = 50;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rect {
@@ -82,8 +93,9 @@ impl Rect {
         Rect::new(self.x - d, self.y - d, self.w + 2.0 * d, self.h + 2.0 * d)
     }
 
-    fn center(&self) -> (f64, f64) {
-        (self.x + self.w / 2.0, self.y + self.h / 2.0)
+    /// Inside, at least `m` from every edge (a negative `m` grows the box).
+    pub fn holds(&self, p: (f64, f64), m: f64) -> bool {
+        p.0 >= self.x + m && p.0 <= self.right() - m && p.1 >= self.y + m && p.1 <= self.bottom() - m
     }
 
     /// Squared distance from a point to the rectangle, zero inside or on it.
@@ -110,7 +122,7 @@ impl Rect {
     }
 }
 
-/// The dwindle settings that decide where a window goes.
+/// The user's dwindle settings (what they are outside the plan's eval).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DwindleConfig {
     pub force_split: i64,
@@ -123,6 +135,9 @@ pub struct DwindleConfig {
     pub border: f64,
     /// `general:gaps_in`: extra inset on edges shared with another tile.
     pub gaps_in: f64,
+    /// How far outside a window the pointer still hits it:
+    /// `border_size + extend_border_grab_area` with `resize_on_border`, else 0.
+    pub grab: f64,
 }
 
 impl Default for DwindleConfig {
@@ -137,26 +152,24 @@ impl Default for DwindleConfig {
             default_split_ratio: 1.0,
             border: 1.0,
             gaps_in: 5.0,
+            grab: 0.0,
         }
     }
 }
 
 impl DwindleConfig {
     /// Whether a tile of this size gets a side-by-side split when a window
-    /// is inserted into it.
+    /// is inserted into it with the user's settings.
     fn splits_side_by_side(&self, b: &Rect) -> bool {
         b.w > b.h * self.split_width_multiplier
     }
 
-    /// Which child of a new split the old leaf stays in, when it is fixed.
-    fn old_leaf_side(&self) -> usize {
-        if self.force_split == 1 { 1 } else { 0 }
+    /// The settings in force while a plan runs: `preserve_split` on (so the
+    /// forced directions stay), `smart_split` off.
+    fn during_plan(&self) -> DwindleConfig {
+        DwindleConfig { preserve_split: true, smart_split: false, use_active_for_splits: false, ..*self }
     }
 }
-
-/// A dwindle tree. Leaves carry window indices chosen by the caller.
-/// `ratio` is dwindle's split ratio: the first child gets `ratio / 2` of the
-/// parent's width (side by side) or height (top/bottom).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Tree {
     Leaf(usize),
@@ -322,15 +335,17 @@ struct Node {
     tile: Rect,
 }
 
-/// A model of one workspace's `CDwindleAlgorithm`: the nodes in the order of
-/// `m_dwindleNodesData` (which breaks ties between equally close leaves) and
-/// the insert, remove and resize rules for a workspace that is not shown.
-#[derive(Debug, Clone)]
-pub struct Sim {
-    nodes: Vec<Option<Node>>,
-    order: Vec<usize>,
-    work: Rect,
-    cfg: DwindleConfig,
+/// Where an un-floated window goes while a plan runs (dwindle options
+/// overridden as in [`DwindleConfig::during_plan`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Placement {
+    /// Any workspace that is not the focused monitor's active one: the
+    /// oldest node of the tree.
+    FirstNode,
+    /// The focused monitor's active workspace: the tiled window under the
+    /// pointer; the first leaf instead while one of the plan's floating
+    /// windows covers the pointer, or when the pointer is on another monitor.
+    Visible { pointer: (f64, f64), monitor: Rect },
 }
 
 /// One step of a plan, on window indices.
@@ -338,16 +353,37 @@ pub struct Sim {
 pub enum Op {
     /// Take the window out of the tree.
     Float(usize),
-    /// Put it back; it splits the leaf closest to the cursor.
-    Unfloat(usize),
+    /// Make the (floating) window cover the whole monitor, so that it is
+    /// what lies under the pointer.
+    Cover(usize),
+    /// Put the window back, with the dwindle options set so that the new
+    /// split is side by side or not, the window goes first or second, and
+    /// the split gets `ratio`. With `near_pointer` it lands next to the leaf
+    /// closest to the pointer (`use_active_for_splits` back on for this one
+    /// insertion) instead of by [`Placement`].
+    Insert { win: usize, side_by_side: bool, new_first: bool, ratio: f64, near_pointer: bool },
     /// Move the window's nearest side-by-side split by `dx` and its nearest
     /// top/bottom split by `dy`.
     Resize { win: usize, dx: f64, dy: f64 },
 }
 
+/// A model of one workspace's `CDwindleAlgorithm`: the nodes in the order of
+/// `m_dwindleNodesData` and the insert, remove and resize rules.
+#[derive(Debug, Clone)]
+pub struct Sim {
+    nodes: Vec<Option<Node>>,
+    order: Vec<usize>,
+    work: Rect,
+    cfg: DwindleConfig,
+    /// Floating windows that cover the monitor (visible workspace only).
+    covers: Vec<usize>,
+    /// Where the pointer is, for `near_pointer` insertions.
+    pub pointer: Option<(f64, f64)>,
+}
+
 impl Sim {
     pub fn new(work: Rect, cfg: DwindleConfig) -> Self {
-        Self { nodes: Vec::new(), order: Vec::new(), work, cfg }
+        Self { nodes: Vec::new(), order: Vec::new(), work, cfg, covers: Vec::new(), pointer: None }
     }
 
     fn n(&self, id: usize) -> &Node {
@@ -404,15 +440,12 @@ impl Sim {
         best.map(|(id, _)| id)
     }
 
-    /// `addTarget` for a workspace that is not the focused monitor's active
-    /// one (or has no focused tiled window): split the leaf closest to the
-    /// cursor.
+    /// How a launched window lands with the user's settings
+    /// (`use_active_for_splits` on, nothing focused there): it splits the
+    /// leaf closest to the pointer.
     pub fn insert(&mut self, win: usize, cursor: (f64, f64)) {
-        let work = self.work;
-        let pnode = self.alloc(Node { parent: None, kind: Kind::Leaf(win), tile: work });
-        let Some(opening) = self.closest(cursor, Some(pnode)) else {
-            return;
-        };
+        let pnode = self.alloc(Node { parent: None, kind: Kind::Leaf(win), tile: self.work });
+        let Some(opening) = self.closest(cursor, Some(pnode)) else { return };
         let ob = self.n(opening).tile;
         let side_by_side = self.cfg.splits_side_by_side(&ob);
         let new_first = match self.cfg.force_split {
@@ -422,9 +455,16 @@ impl Sim {
                 if side_by_side { cursor.0 < ob.x + ob.w / 2.0 } else { cursor.1 < ob.y + ob.h / 2.0 }
             }
         };
+        let ratio = self.cfg.default_split_ratio;
+        self.wrap(opening, pnode, side_by_side, new_first, ratio);
+    }
+
+    /// Make `pnode` the sibling of `opening` (a leaf or a split).
+    fn wrap(&mut self, opening: usize, pnode: usize, side_by_side: bool, new_first: bool, ratio: f64) {
+        let ob = self.n(opening).tile;
         let ch = if new_first { [pnode, opening] } else { [opening, pnode] };
         let gp = self.n(opening).parent;
-        let ratio = self.cfg.default_split_ratio.clamp(MIN_RATIO, MAX_RATIO);
+        let ratio = ratio.clamp(MIN_RATIO, MAX_RATIO);
         let parent = self.alloc(Node { parent: gp, kind: Kind::Split { top: !side_by_side, ratio, ch }, tile: ob });
         if let Some(gp) = gp {
             if let Kind::Split { ch, .. } = &mut self.nm(gp).kind {
@@ -438,6 +478,96 @@ impl Sim {
         self.nm(opening).parent = Some(parent);
         self.nm(pnode).parent = Some(parent);
         self.recalc();
+    }
+
+    /// Whether a split of this tile can be forced in the given direction
+    /// with `split_width_multiplier` between 0.1 and 3.
+    fn can_split(&self, tile: &Rect, side_by_side: bool) -> bool {
+        if side_by_side {
+            tile.w > tile.h * MULT_SIDE + ASPECT_MARGIN
+        } else {
+            tile.w < tile.h * MULT_STACK - ASPECT_MARGIN
+        }
+    }
+
+    /// The oldest node (`getFirstNode`).
+    fn first_node(&self) -> Option<usize> {
+        self.order.first().copied()
+    }
+
+    /// The oldest leaf (`addTarget`'s fallback when nothing tiled is under
+    /// the pointer).
+    fn first_leaf(&self) -> Option<usize> {
+        self.leaves().next().map(|(id, _)| id)
+    }
+
+    /// The leaf whose window is unambiguously under `p`.
+    fn pointer_leaf(&self, p: (f64, f64)) -> Option<usize> {
+        let hits: Vec<usize> = self.leaves().filter(|(id, _)| self.n(*id).tile.inflate(self.cfg.grab).holds(p, 0.0)).map(|(id, _)| id).collect();
+        match hits[..] {
+            [id] => {
+                let r = window_rect(&self.n(id).tile, &self.work, &self.cfg);
+                r.holds(p, POINTER_MARGIN).then_some(id)
+            }
+            _ => None,
+        }
+    }
+
+    /// Where an un-floated window lands, or `None` if that cannot be told.
+    fn opening(&self, place: Placement) -> Result<Option<usize>, ()> {
+        if self.order.is_empty() {
+            return Ok(None);
+        }
+        match place {
+            Placement::FirstNode => Ok(self.first_node()),
+            Placement::Visible { pointer, monitor } => {
+                if !monitor.holds(pointer, -1.0) {
+                    Ok(self.first_leaf())
+                } else if !self.work.holds(pointer, 1.0) {
+                    // On the bar or the outer gap: neither rule is certain.
+                    Err(())
+                } else if !self.covers.is_empty() {
+                    Ok(self.first_leaf())
+                } else {
+                    self.pointer_leaf(pointer).map(Some).ok_or(())
+                }
+            }
+        }
+    }
+
+    /// Un-float `win` with forced direction, side and ratio, landing where
+    /// `place` says. False if the landing spot cannot be told or the
+    /// direction cannot be forced there; the state is unchanged then.
+    fn insert_placed(&mut self, win: usize, place: Placement, side_by_side: bool, new_first: bool, ratio: f64) -> bool {
+        self.covers.retain(|&c| c != win);
+        let Ok(opening) = self.opening(place) else { return false };
+        self.insert_at(win, opening, side_by_side, new_first, ratio)
+    }
+
+    fn insert_at(&mut self, win: usize, opening: Option<usize>, side_by_side: bool, new_first: bool, ratio: f64) -> bool {
+        let Some(opening) = opening else {
+            self.alloc(Node { parent: None, kind: Kind::Leaf(win), tile: self.work });
+            return true;
+        };
+        if !self.can_split(&self.n(opening).tile, side_by_side) {
+            return false;
+        }
+        let pnode = self.alloc(Node { parent: None, kind: Kind::Leaf(win), tile: self.work });
+        self.wrap(opening, pnode, side_by_side, new_first, ratio);
+        true
+    }
+
+    /// The same, ignoring whether the direction can be forced with the
+    /// current tile shape (planning the structure; [`realize`] then makes
+    /// the shapes work).
+    fn insert_shape(&mut self, win: usize, opening: Option<usize>, side_by_side: bool, new_first: bool) -> bool {
+        let Some(opening) = opening else {
+            self.alloc(Node { parent: None, kind: Kind::Leaf(win), tile: self.work });
+            return true;
+        };
+        let pnode = self.alloc(Node { parent: None, kind: Kind::Leaf(win), tile: self.work });
+        self.wrap(opening, pnode, side_by_side, new_first, 1.0);
+        true
     }
 
     /// `removeTarget`: the sibling takes the parent's place.
@@ -491,12 +621,27 @@ impl Sim {
         self.recalc();
     }
 
-    pub fn apply(&mut self, op: &Op, cursor: (f64, f64)) {
+    /// Run one op the way Hyprland would; false if its outcome cannot be
+    /// told (see [`Sim::opening`]) or the direction cannot be forced.
+    pub fn apply(&mut self, op: &Op, place: Placement) -> bool {
         match *op {
             Op::Float(w) => self.remove(w),
-            Op::Unfloat(w) => self.insert(w, cursor),
+            Op::Cover(w) => self.covers.push(w),
+            Op::Insert { win, side_by_side, new_first, ratio, near_pointer: false } => {
+                return self.insert_placed(win, place, side_by_side, new_first, ratio);
+            }
+            Op::Insert { win, side_by_side, new_first, ratio, near_pointer: true } => {
+                self.covers.retain(|&c| c != win);
+                let Some(p) = self.pointer else { return false };
+                let Some(opening) = self.closest(p, None) else { return false };
+                if !safely_closest(self, opening, p) {
+                    return false;
+                }
+                return self.insert_at(win, Some(opening), side_by_side, new_first, ratio);
+            }
             Op::Resize { win, dx, dy } => self.resize(win, dx, dy),
         }
+        true
     }
 
     fn recalc(&mut self) {
@@ -547,7 +692,7 @@ impl Sim {
         let len = if top { self.n(id).tile.h } else { self.n(id).tile.w };
         let d = (ratio - cur) * len / 2.0;
         let op = if top { Op::Resize { win, dx: 0.0, dy: d } } else { Op::Resize { win, dx: d, dy: 0.0 } };
-        self.apply(&op, (0.0, 0.0));
+        self.resize(win, if top { 0.0 } else { d }, if top { d } else { 0.0 });
         Some(Some(op))
     }
 
@@ -558,134 +703,28 @@ impl Sim {
         out.sort_by_key(|(w, _)| *w);
         out
     }
+
+    fn shape_of(&self, id: usize) -> String {
+        match self.n(id).kind {
+            Kind::Leaf(w) => w.to_string(),
+            Kind::Split { top, ch, .. } => {
+                format!("({}{}{})", self.shape_of(ch[0]), if top { '/' } else { '|' }, self.shape_of(ch[1]))
+            }
+        }
+    }
+
+    fn shape(&self) -> String {
+        self.root().map(|r| self.shape_of(r)).unwrap_or_default()
+    }
+
+    /// Shape plus node order: everything that decides future insertions.
+    fn key(&self) -> String {
+        let order: Vec<String> = self.order.iter().map(|&id| self.shape_of(id)).collect();
+        format!("{}#{}", self.shape(), order.join(","))
+    }
 }
 
 // ---- planning -----------------------------------------------------------
-
-#[derive(Debug, Clone)]
-enum TKind {
-    Leaf(usize),
-    Split { side_by_side: bool, ratio: f64, ch: [usize; 2] },
-}
-
-fn flatten(tree: &Tree, out: &mut Vec<TKind>) -> usize {
-    let id = out.len();
-    out.push(TKind::Leaf(0));
-    out[id] = match tree {
-        Tree::Leaf(w) => TKind::Leaf(*w),
-        Tree::Split { side_by_side, ratio, first, second } => {
-            let a = flatten(first, out);
-            let b = flatten(second, out);
-            TKind::Split { side_by_side: *side_by_side, ratio: *ratio, ch: [a, b] }
-        }
-    };
-    id
-}
-
-#[derive(Debug, Clone)]
-pub struct Plan {
-    pub ops: Vec<Op>,
-    /// Window rectangles once the plan has run, per window.
-    pub expected: Vec<(usize, Rect)>,
-    /// Insertions that needed split ratios changed first (direct build), or
-    /// windows taken out of the tree (detour found by search).
-    pub steered: usize,
-    /// Whether `expected` is the target. A detour can leave a split whose
-    /// ratio no resize can reach any more.
-    pub exact: bool,
-}
-
-/// Plan the rebuild of a workspace into `target`, whose leaves are the
-/// indices of its tiled windows, all of which are in the tree now.
-///
-/// `work` is the workspace's root tile and `cursor` where the pointer is;
-/// the plan is only valid while the pointer stays there, so the caller
-/// checks it again when it runs the plan.
-pub fn plan_rebuild(target: &Tree, work: Rect, cursor: (f64, f64), cfg: &DwindleConfig) -> Result<Plan, String> {
-    if cfg.smart_split {
-        return Err("dwindle:smart_split is on; window placement then follows the cursor in ways not modelled".into());
-    }
-    if !cfg.use_active_for_splits {
-        return Err("dwindle:use_active_for_splits is off; not modelled".into());
-    }
-    plan_direct(target, work, cursor, cfg).or_else(|e| search(target, work, cursor, cfg, SEARCH_STATES).ok_or(e))
-}
-
-/// Build the target top-down: every split is made by inserting the first
-/// window of its new side next to the leaf that stands for it, with ratio
-/// changes around the insertion when the cursor or the shape require them.
-fn plan_direct(target: &Tree, work: Rect, cursor: (f64, f64), cfg: &DwindleConfig) -> Result<Plan, String> {
-    let mut t = Vec::new();
-    flatten(target, &mut t);
-    let keep = cfg.old_leaf_side();
-    let rep = |mut id: usize| loop {
-        match &t[id] {
-            TKind::Leaf(w) => return *w,
-            TKind::Split { ch, .. } => id = ch[keep],
-        }
-    };
-
-    let anchor = rep(0);
-    let mut ops: Vec<Op> = target.leaves().into_iter().filter(|&w| w != anchor).map(Op::Float).collect();
-    let mut sim = Sim::new(work, *cfg);
-    sim.insert(anchor, cursor);
-
-    // Final ratio of every split created so far, by sim node.
-    let mut final_ratio: HashMap<usize, f64> = HashMap::new();
-    let mut frontier: Vec<usize> = if matches!(t[0], TKind::Split { .. }) { vec![0] } else { vec![] };
-    let mut steered = 0;
-
-    while !frontier.is_empty() {
-        let mut chosen = None;
-        'search: for pass in 0..2 {
-            for (i, &tn) in frontier.iter().enumerate() {
-                let TKind::Split { side_by_side, ratio, ch } = t[tn] else { unreachable!() };
-                let step = Step { old: rep(tn), new: rep(ch[1 - keep]), side_by_side, ratio: Some(ratio), keep };
-                let candidates = if pass == 0 { vec![Vec::new()] } else { steer_candidates(&sim, &step, cursor) };
-                for steer in candidates {
-                    if let Some(done) = try_step(&sim, &step, &steer, &final_ratio, cursor) {
-                        chosen = Some((i, done, !steer.is_empty()));
-                        break 'search;
-                    }
-                }
-            }
-        }
-        let Some((i, (next, step_ops, created), was_steered)) = chosen else {
-            let ws: Vec<String> = frontier
-                .iter()
-                .map(|&tn| match t[tn] {
-                    TKind::Split { side_by_side, .. } => format!("{} next to window {}", if side_by_side { "side by side" } else { "above/below" }, rep(tn)),
-                    _ => String::new(),
-                })
-                .collect();
-            return Err(format!(
-                "with the pointer at {:.0},{:.0} no window can be put {}",
-                cursor.0,
-                cursor.1,
-                ws.join(" or ")
-            ));
-        };
-        let tn = frontier.remove(i);
-        let TKind::Split { ratio, ch, .. } = t[tn] else { unreachable!() };
-        final_ratio.insert(created, ratio);
-        sim = next;
-        ops.extend(step_ops);
-        steered += was_steered as usize;
-        for c in ch {
-            if matches!(t[c], TKind::Split { .. }) {
-                frontier.push(c);
-            }
-        }
-    }
-    Ok(Plan { ops, expected: sim.rects(), steered, exact: true })
-}
-
-/// State budget for [`search`]: enough for every tree of up to five windows.
-const SEARCH_STATES: usize = 40_000;
-/// Time budget for [`search`].
-const SEARCH_TIME: std::time::Duration = std::time::Duration::from_secs(3);
-/// Ratio changes tried per move in [`search`], cheapest first.
-const SEARCH_STEERS: usize = 6;
 
 /// Canonical shape of a tree, ratios left out: `(a|b)` side by side,
 /// `(a/b)` top/bottom.
@@ -698,90 +737,325 @@ fn shape_of_tree(t: &Tree) -> String {
     }
 }
 
-impl Sim {
-    fn shape(&self) -> String {
-        fn walk(s: &Sim, id: usize) -> String {
-            match s.n(id).kind {
-                Kind::Leaf(w) => w.to_string(),
-                Kind::Split { top, ch, .. } => format!("({}{}{})", walk(s, ch[0]), if top { '/' } else { '|' }, walk(s, ch[1])),
+#[derive(Debug, Clone)]
+pub struct Plan {
+    pub ops: Vec<Op>,
+    /// Window rectangles once the plan has run, per window.
+    pub expected: Vec<(usize, Rect)>,
+    /// Whether `expected` is the target. A split whose ratio no resize can
+    /// reach any more, or (without `preserve_split`) directions that dwindle
+    /// will recompute, can leave it off.
+    pub exact: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Move {
+    Float(usize),
+    /// `at`: on a visible workspace, the leaf (by window) the pointer must
+    /// be over for the last insertion.
+    Insert { win: usize, side_by_side: bool, new_first: bool, at: Option<usize> },
+    /// Insert next to `leaf` by the pointer rule, steering split ratios so
+    /// that `leaf` is the one under the pointer (the fallback).
+    Near { win: usize, side_by_side: bool, new_first: bool, leaf: usize },
+}
+
+/// Plan the rebuild of a workspace into `target`, whose leaves are the
+/// indices of its tiled windows, all of which are in the tree now.
+/// `work` is the workspace's root tile.
+///
+/// On a workspace that is not shown the plan does not depend on the pointer,
+/// except as a last resort: if no pointer-free way is found and `pointer` is
+/// given (inside the work area), splits are made next to the leaf under the
+/// pointer, with ratios steered to bring the right leaf there.
+pub fn plan_rebuild(
+    target: &Tree,
+    work: Rect,
+    cfg: &DwindleConfig,
+    place: Placement,
+    pointer: Option<(f64, f64)>,
+) -> Result<Plan, String> {
+    let wins = target.leaves();
+    if wins.len() < 2 {
+        return Ok(Plan { ops: Vec::new(), expected: layout_rects(target, work, cfg), exact: true });
+    }
+    if let Placement::Visible { pointer, monitor } = place {
+        if monitor.holds(pointer, -1.0) && !work.holds(pointer, 1.0) {
+            return Err("the pointer is on the bar or the screen edge of the workspace's monitor".into());
+        }
+    }
+    let mut inexact = None;
+    if place == Placement::FirstNode {
+        for (anchor, path) in constructions(target) {
+            match realize(target, work, cfg, place, anchor, &path, None) {
+                Some(plan) if plan.exact => return Ok(plan),
+                Some(plan) => inexact = inexact.or(Some(plan)),
+                None => {}
             }
         }
-        self.root().map(|r| walk(self, r)).unwrap_or_default()
+    }
+    if let Some(plan) = search(target, work, cfg, place) {
+        if plan.exact {
+            return Ok(plan);
+        }
+        inexact = inexact.or(Some(plan));
+    }
+    if let (Placement::FirstNode, Some(p)) = (place, pointer) {
+        if work.holds(p, 1.0) {
+            for (anchor, path) in pointer_paths(target) {
+                match realize(target, work, cfg, place, anchor, &path, Some(p)) {
+                    Some(plan) if plan.exact => return Ok(plan),
+                    Some(plan) => inexact = inexact.or(Some(plan)),
+                    None => {}
+                }
+            }
+        }
+    }
+    if let Some(plan) = inexact {
+        return Ok(plan);
+    }
+    Err(format!("no way to build {} was found", shape_of_tree(target)))
+}
+
+/// One step of a spine: the split's direction, the leaf beside the spine,
+/// and whether that leaf is the split's first child.
+type SpineStep = (bool, usize, bool);
+
+/// Every way to see `t` as a spine (a caterpillar): a path from the root to
+/// a bottom leaf where every split has a single leaf on the other side.
+fn spines(t: &Tree) -> Vec<(Vec<SpineStep>, usize)> {
+    match t {
+        Tree::Leaf(w) => vec![(Vec::new(), *w)],
+        Tree::Split { side_by_side, first, second, .. } => {
+            let mut out = Vec::new();
+            if let Tree::Leaf(s) = **second {
+                for (mut sp, b) in spines(first) {
+                    sp.insert(0, (*side_by_side, s, false));
+                    out.push((sp, b));
+                }
+            }
+            if let Tree::Leaf(f) = **first {
+                for (mut sp, b) in spines(second) {
+                    sp.insert(0, (*side_by_side, f, true));
+                    out.push((sp, b));
+                }
+            }
+            out
+        }
     }
 }
 
-/// When the direct build is impossible (the cursor is on the wrong side of
-/// a split that needs a tall or wide leaf), look for a detour: breadth-first
-/// over states (tree shape plus the windows still floating), where a move
-/// floats a tiled window or inserts a floating one next to any leaf, in
-/// either direction. Windows can thus be parked in a temporary place that
-/// gives another leaf the shape it needs, then taken out again. Ratios are
-/// kept at their defaults along the way and set at the end.
-fn search(target: &Tree, work: Rect, cursor: (f64, f64), cfg: &DwindleConfig, budget: usize) -> Option<Plan> {
-    use std::collections::{HashSet, VecDeque};
-    struct State {
-        sim: Sim,
-        floating: Vec<usize>,
-        parent: Option<usize>,
-        ops: Vec<Op>,
+fn wraps(spine: &[SpineStep]) -> impl Iterator<Item = Move> + '_ {
+    spine.iter().map(|&(side_by_side, win, new_first)| Move::Insert { win, side_by_side, new_first, at: None })
+}
+
+/// Direct pointer-free constructions, for a workspace that is not shown.
+/// Every insertion wraps the oldest node, so:
+///
+/// - a caterpillar is built by starting from its bottom leaf and wrapping it
+///   with the other leaves from the outside in;
+/// - a split of two caterpillars `(X, Y)` by starting from a placeholder `p`
+///   (a leaf of one side), giving it the other side's bottom leaf as
+///   sibling, wrapping `p` with the leaves of its side, and taking `p` out:
+///   the innermost leaf takes its place and the oldest node is now the other
+///   side's bottom leaf, which is wrapped with its side's leaves, `p`
+///   among them.
+fn constructions(target: &Tree) -> Vec<(usize, Vec<Move>)> {
+    let mut out = Vec::new();
+    for (sp, b) in spines(target) {
+        out.push((b, wraps(&sp).collect()));
     }
-    let goal = shape_of_tree(target);
-    let wins = target.leaves();
-    let keep = cfg.old_leaf_side();
-    let mut states: Vec<State> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut queue = VecDeque::new();
-    let deadline = std::time::Instant::now() + SEARCH_TIME;
-    for &anchor in &wins {
-        let mut sim = Sim::new(work, *cfg);
-        sim.insert(anchor, cursor);
-        let floating: Vec<usize> = wins.iter().copied().filter(|&w| w != anchor).collect();
-        seen.insert(format!("{}{:?}", sim.shape(), floating));
-        let ops = floating.iter().copied().map(Op::Float).collect();
-        states.push(State { sim, floating, parent: None, ops });
-        queue.push_back(states.len() - 1);
-    }
-    while let Some(i) = queue.pop_front() {
-        if states[i].floating.is_empty() && states[i].sim.shape() == goal {
-            return finish(target, &states.iter().map(|s| (s.parent, s.ops.clone())).collect::<Vec<_>>(), i, states[i].sim.clone());
-        }
-        if states.len() > budget || std::time::Instant::now() > deadline {
-            return None;
-        }
-        let mut next: Vec<(Sim, Vec<usize>, Vec<Op>)> = Vec::new();
-        let sim = &states[i].sim;
-        for &w in &states[i].floating {
-            let rest: Vec<usize> = states[i].floating.iter().copied().filter(|&f| f != w).collect();
-            let leaves: Vec<usize> = sim.leaves().map(|(_, lw)| lw).collect();
-            for &old in &leaves {
-                for side_by_side in [true, false] {
-                    let step = Step { old, new: w, side_by_side, ratio: None, keep };
-                    let mut cands = vec![Vec::new()];
-                    cands.extend(steer_candidates(sim, &step, cursor).into_iter().take(SEARCH_STEERS));
-                    for steer in cands {
-                        let back: HashMap<usize, f64> = steer.iter().map(|&(id, _)| (id, sim.ratio(id))).collect();
-                        if let Some((s, ops, _)) = try_step(sim, &step, &steer, &back, cursor) {
-                            next.push((s, rest.clone(), ops));
-                            break;
-                        }
+    let Tree::Split { side_by_side, first, second, .. } = target else { return out };
+    // (placeholder's side, other side, other side is first)
+    for (own, other, other_first) in [(&**second, &**first, true), (&**first, &**second, false)] {
+        for (sp_own, b_own) in spines(own) {
+            for (sp_other, b_other) in spines(other) {
+                for &(_, p, _) in &sp_other {
+                    for temp_side in [true, false] {
+                        let mut path = vec![Move::Insert { win: b_other, side_by_side: *side_by_side, new_first: other_first, at: None }];
+                        path.extend(wraps(&sp_own));
+                        path.push(Move::Insert { win: b_own, side_by_side: temp_side, new_first: false, at: None });
+                        path.push(Move::Float(p));
+                        path.extend(wraps(&sp_other));
+                        out.push((p, path));
                     }
                 }
             }
         }
-        let tiled: Vec<usize> = sim.leaves().map(|(_, w)| w).collect();
-        if tiled.len() > 1 {
-            for &w in &tiled {
-                let mut s = sim.clone();
-                s.remove(w);
-                let mut f = states[i].floating.clone();
-                f.push(w);
-                f.sort();
-                next.push((s, f, vec![Op::Float(w)]));
+    }
+    // An outer spine of single leaves around a core split of two
+    // caterpillars: build the core with two placeholders (`a`, then `r`,
+    // one of the outer leaves), so that once both are taken out the oldest
+    // node is the core's root, and wrap it with the outer leaves.
+    let mut outer: Vec<SpineStep> = Vec::new();
+    let mut core = target;
+    while let Tree::Split { side_by_side, first, second, .. } = core {
+        if !outer.is_empty() {
+            push_outer_core(&mut out, &outer, core);
+        }
+        match (&**first, &**second) {
+            (Tree::Leaf(f), other) if !matches!(other, Tree::Leaf(_)) => {
+                outer.push((*side_by_side, *f, true));
+                core = other;
+            }
+            (other, Tree::Leaf(s)) if !matches!(other, Tree::Leaf(_)) => {
+                outer.push((*side_by_side, *s, false));
+                core = other;
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+fn push_outer_core(out: &mut Vec<(usize, Vec<Move>)>, outer: &[SpineStep], core: &Tree) {
+    let Tree::Split { side_by_side, first, second, .. } = core else { return };
+    let outer_leaves: Vec<usize> = outer.iter().map(|&(_, w, _)| w).collect();
+    for (own, other, other_first) in [(&**second, &**first, true), (&**first, &**second, false)] {
+        for (sp_own, b_own) in spines(own) {
+            for (sp_other, b_other) in spines(other) {
+                for &r in &outer_leaves {
+                    let a_choices = sp_other.iter().map(|&(_, w, _)| w).chain(outer_leaves.iter().copied()).filter(|&a| a != r);
+                    for a in a_choices.collect::<Vec<_>>() {
+                        let mut path = vec![Move::Insert { win: r, side_by_side: *side_by_side, new_first: other_first, at: None }];
+                        path.extend(wraps(&sp_own));
+                        path.push(Move::Insert { win: b_own, side_by_side: true, new_first: false, at: None });
+                        path.push(Move::Float(a));
+                        path.extend(wraps(&sp_other));
+                        path.push(Move::Insert { win: b_other, side_by_side: true, new_first: false, at: None });
+                        path.push(Move::Float(r));
+                        path.extend(wraps(outer));
+                        out.push((a, path));
+                    }
+                }
             }
         }
-        for (s, f, ops) in next {
-            if seen.insert(format!("{}{:?}", s.shape(), f)) {
-                states.push(State { sim: s, floating: f, parent: Some(i), ops });
+    }
+}
+
+/// The fallback: top-down, each split made next to the leaf that stands
+/// for it, by the pointer rule. Several orders, since which split ratios a
+/// window can still reach (to steer and put back) depends on it.
+fn pointer_paths(target: &Tree) -> Vec<(usize, Vec<Move>)> {
+    fn rep(t: &Tree) -> usize {
+        match t {
+            Tree::Leaf(w) => *w,
+            Tree::Split { first, .. } => rep(first),
+        }
+    }
+    let mut out = Vec::new();
+    for (bfs, second_first) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut path = Vec::new();
+        let mut todo = VecDeque::from([target]);
+        while let Some(t) = if bfs { todo.pop_front() } else { todo.pop_back() } {
+            if let Tree::Split { side_by_side, first, second, .. } = t {
+                path.push(Move::Near { win: rep(second), side_by_side: *side_by_side, new_first: false, leaf: rep(first) });
+                let (a, b) = if second_first != !bfs { (&**second, &**first) } else { (&**first, &**second) };
+                todo.push_back(a);
+                todo.push_back(b);
+            }
+        }
+        out.push((rep(target), path));
+    }
+    out
+}
+
+/// Breadth-first search for a way to build `target`: moves are taking out
+/// the oldest leaf or putting a floating window back (it lands by
+/// `place`). Bounded in states and time; finds every tree of up to five
+/// windows.
+fn search(target: &Tree, work: Rect, cfg: &DwindleConfig, place: Placement) -> Option<Plan> {
+    let wins = target.leaves();
+    let goal = shape_of_tree(target);
+    let plan_cfg = cfg.during_plan();
+
+    struct State {
+        sim: Sim,
+        floating: Vec<usize>,
+        parent: usize,
+        mv: Option<Move>,
+    }
+    let mut states: Vec<State> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut queue = VecDeque::new();
+    for &anchor in &wins {
+        let mut sim = Sim::new(work, plan_cfg);
+        sim.insert_at(anchor, None, true, false, 1.0);
+        let floating: Vec<usize> = wins.iter().copied().filter(|&w| w != anchor).collect();
+        seen.insert(format!("{}{:?}", sim.key(), floating));
+        states.push(State { sim, floating, parent: usize::MAX, mv: None });
+        queue.push_back(states.len() - 1);
+    }
+    let deadline = std::time::Instant::now() + SEARCH_TIME;
+    let mut goals = 0;
+    while let Some(i) = queue.pop_front() {
+        if states[i].floating.is_empty() && states[i].sim.shape() == goal {
+            let mut path = Vec::new();
+            let mut cur = i;
+            while states[cur].parent != usize::MAX {
+                path.push(states[cur].mv.unwrap());
+                cur = states[cur].parent;
+            }
+            path.reverse();
+            let anchor = states[cur].sim.leaves().next().map(|(_, w)| w).unwrap();
+            if let Some(plan) = realize(target, work, cfg, place, anchor, &path, None) {
+                return Some(plan);
+            }
+            goals += 1;
+            if goals >= SEARCH_GOALS {
+                break;
+            }
+            continue;
+        }
+        if states.len() > SEARCH_STATES || std::time::Instant::now() > deadline {
+            break;
+        }
+        let mut next: Vec<(Sim, Vec<usize>, Move)> = Vec::new();
+        {
+            let st = &states[i];
+            for &w in &st.floating {
+                let rest: Vec<usize> = st.floating.iter().copied().filter(|&f| f != w).collect();
+                // Where `w` would land; for the last insertion on a visible
+                // workspace any leaf, which the pointer must then be over.
+                let openings: Vec<(Option<usize>, Option<usize>)> = match place {
+                    Placement::FirstNode => vec![(st.sim.first_node(), None)],
+                    Placement::Visible { pointer, monitor } => {
+                        if !monitor.holds(pointer, -1.0) || !rest.is_empty() {
+                            vec![(st.sim.first_leaf(), None)]
+                        } else {
+                            st.sim.leaves().map(|(id, lw)| (Some(id), Some(lw))).collect()
+                        }
+                    }
+                };
+                for (opening, at) in openings {
+                    for (side_by_side, new_first) in [(true, false), (false, false), (true, true), (false, true)] {
+                        let mut s = st.sim.clone();
+                        if s.insert_shape(w, opening, side_by_side, new_first) {
+                            next.push((s, rest.clone(), Move::Insert { win: w, side_by_side, new_first, at }));
+                        }
+                    }
+                }
+            }
+            let tiled: Vec<usize> = st.sim.leaves().map(|(_, w)| w).collect();
+            if tiled.len() > 1 {
+                // Only the oldest leaf: taking it out is what moves the
+                // landing spot on (other floats were never needed in
+                // practice and multiply the search).
+                if let Some(w) = st.sim.first_leaf().map(|id| match st.sim.n(id).kind {
+                    Kind::Leaf(w) => w,
+                    _ => unreachable!(),
+                }) {
+                    let mut s = st.sim.clone();
+                    s.remove(w);
+                    let mut f = st.floating.clone();
+                    f.push(w);
+                    f.sort();
+                    next.push((s, f, Move::Float(w)));
+                }
+            }
+        }
+        for (sim, floating, mv) in next {
+            if seen.insert(format!("{}{:?}", sim.key(), floating)) {
+                states.push(State { sim, floating, parent: i, mv: Some(mv) });
                 queue.push_back(states.len() - 1);
             }
         }
@@ -789,245 +1063,316 @@ fn search(target: &Tree, work: Rect, cursor: (f64, f64), cfg: &DwindleConfig, bu
     None
 }
 
-/// Collect the ops along a search path and set the target ratios top-down.
-fn finish(target: &Tree, path: &[(Option<usize>, Vec<Op>)], end: usize, mut sim: Sim) -> Option<Plan> {
-    let mut chain = Vec::new();
-    let mut cur = Some(end);
-    while let Some(i) = cur {
-        chain.push(i);
-        cur = path[i].0;
+/// Pair the nodes of a finished tree with the target's splits.
+fn target_ratios(sim: &Sim, id: usize, t: &Tree, out: &mut HashMap<usize, f64>) {
+    if let (Kind::Split { ch, .. }, Tree::Split { ratio, first, second, .. }) = (&sim.n(id).kind, t) {
+        out.insert(id, *ratio);
+        target_ratios(sim, ch[0], first, out);
+        target_ratios(sim, ch[1], second, out);
     }
-    let mut ops: Vec<Op> = chain.iter().rev().flat_map(|&i| path[i].1.clone()).collect();
+}
+
+/// Turn a search path into ops, with the target ratios: given at creation
+/// to the splits that survive (so that ones no resize can reach later are
+/// right from the start), and set by resizes for the rest at the end. On a
+/// visible workspace the last insertion may need ratios changed first to
+/// bring its leaf under the pointer.
+fn realize(
+    target: &Tree,
+    work: Rect,
+    cfg: &DwindleConfig,
+    place: Placement,
+    anchor: usize,
+    path: &[Move],
+    pointer: Option<(f64, f64)>,
+) -> Option<Plan> {
+    let plan_cfg = cfg.during_plan();
+    let visible = matches!(place, Placement::Visible { .. });
+    let wins = target.leaves();
+
+    // Pass 1: which node each insertion creates, and which survive.
+    let mut sim = Sim::new(work, plan_cfg);
+    sim.insert_at(anchor, None, true, false, 1.0);
+    let mut created: Vec<usize> = Vec::new();
+    for mv in path {
+        match *mv {
+            Move::Float(w) => sim.remove(w),
+            Move::Insert { win, side_by_side, new_first, at } => {
+                let opening = match at {
+                    Some(lw) => sim.leaf(lw),
+                    None => match place {
+                        Placement::FirstNode => sim.first_node(),
+                        Placement::Visible { .. } => sim.first_leaf(),
+                    },
+                };
+                created.push(sim.nodes.len() + 1);
+                if !sim.insert_shape(win, opening, side_by_side, new_first) {
+                    return None;
+                }
+            }
+            Move::Near { win, side_by_side, new_first, leaf } => {
+                let opening = sim.leaf(leaf);
+                created.push(sim.nodes.len() + 1);
+                if !sim.insert_shape(win, opening, side_by_side, new_first) {
+                    return None;
+                }
+            }
+        }
+    }
+    let mut want: HashMap<usize, f64> = HashMap::new();
+    target_ratios(&sim, sim.root()?, target, &mut want);
+
+    // Pass 2: the real ops, checked against the rules.
+    let mut sim = Sim::new(work, plan_cfg);
+    sim.pointer = pointer;
+    sim.insert_at(anchor, None, true, false, 1.0);
+    let mut ops: Vec<Op> = Vec::new();
+    for &w in wins.iter().filter(|&&w| w != anchor) {
+        ops.push(Op::Float(w));
+    }
+    if visible {
+        for &w in wins.iter().filter(|&&w| w != anchor) {
+            ops.push(Op::Cover(w));
+            sim.covers.push(w);
+        }
+    }
+    let mut k = 0;
+    for mv in path {
+        match *mv {
+            Move::Float(w) => {
+                sim.remove(w);
+                ops.push(Op::Float(w));
+                if visible {
+                    sim.covers.push(w);
+                    ops.push(Op::Cover(w));
+                }
+            }
+            Move::Insert { win, side_by_side, new_first, at } => {
+                let ratio = want.get(&created[k]).copied().unwrap_or(1.0);
+                k += 1;
+                let mut steered: Vec<(usize, f64)> = Vec::new();
+                if let (Some(lw), Placement::Visible { pointer, .. }) = (at, place) {
+                    let leaf = sim.leaf(lw)?;
+                    if sim.pointer_leaf(pointer) != Some(leaf) {
+                        let mut done = false;
+                        for cand in steer_into(&sim, leaf, pointer) {
+                            let mut s = sim.clone();
+                            let mut o = Vec::new();
+                            let mut ok = true;
+                            for &(id, r) in &cand {
+                                match s.set_ratio(id, r) {
+                                    Some(op) => o.extend(op),
+                                    None => {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if ok && s.pointer_leaf(pointer) == Some(leaf) {
+                                steered = cand.iter().map(|&(id, _)| (id, sim.ratio(id))).collect();
+                                sim = s;
+                                ops.extend(o);
+                                done = true;
+                                break;
+                            }
+                        }
+                        if !done {
+                            return None;
+                        }
+                    }
+                }
+                let before = sim.clone();
+                let op = Op::Insert { win, side_by_side, new_first, ratio, near_pointer: false };
+                if !sim.apply(&op, place) {
+                    // The target ratio makes the tile the wrong shape; try
+                    // the default and fix it by a resize at the end.
+                    sim = before;
+                    let op = Op::Insert { win, side_by_side, new_first, ratio, near_pointer: false };
+                    // The tile it lands in has the wrong shape for the
+                    // direction (the layout around it is not final yet):
+                    // stretch it with its ancestors' ratios first. The
+                    // final pass sets every ratio to its target.
+                    let opening = sim.opening(place).ok()??;
+                    let mut stretch = Vec::new();
+                    let mut child = opening;
+                    while let Some(par) = sim.n(child).parent {
+                        let Kind::Split { top, ch, .. } = sim.n(par).kind else { unreachable!() };
+                        // Taller for a top/bottom split: grow along top
+                        // splits, shrink along side-by-side ones; the
+                        // other way round for side by side.
+                        let grow = top != side_by_side;
+                        let first = ch[0] == child;
+                        stretch.push((par, if grow == first { MAX_RATIO } else { MIN_RATIO }));
+                        child = par;
+                    }
+                    stretch.reverse();
+                    let mut undo = Vec::new();
+                    for (id, r) in stretch {
+                        let was = sim.ratio(id);
+                        if let Some(o) = sim.set_ratio(id, r) {
+                            undo.push((id, was));
+                            ops.extend(o);
+                        }
+                    }
+                    if !sim.apply(&op, place) {
+                        return None;
+                    }
+                    ops.push(op);
+                    // Put them back while a window can still reach them.
+                    for (id, was) in undo {
+                        if let Some(o) = sim.set_ratio(id, was) {
+                            ops.extend(o);
+                        }
+                    }
+                } else {
+                    ops.push(op);
+                }
+                for (id, r) in steered {
+                    ops.extend(sim.set_ratio(id, r)?);
+                }
+            }
+            Move::Near { win, side_by_side, new_first, leaf } => {
+                let ratio = want.get(&created[k]).copied().unwrap_or(1.0);
+                k += 1;
+                let p = pointer?;
+                let id = sim.leaf(leaf)?;
+                let mut cands = vec![Vec::new()];
+                if !safely_closest(&sim, id, p) {
+                    cands = steer_into(&sim, id, p);
+                }
+                // A candidate counts only if every steered split can be put
+                // back after the insertion.
+                let step = cands.into_iter().find_map(|cand| {
+                    let mut s = sim.clone();
+                    let mut o = Vec::new();
+                    for &(n, r) in &cand {
+                        o.extend(s.set_ratio(n, r)?);
+                    }
+                    if !safely_closest(&s, id, p) {
+                        return None;
+                    }
+                    let op = Op::Insert { win, side_by_side, new_first, ratio, near_pointer: true };
+                    if !s.apply(&op, place) {
+                        return None;
+                    }
+                    o.push(op);
+                    for &(n, _) in &cand {
+                        o.extend(s.set_ratio(n, sim.ratio(n))?);
+                    }
+                    Some((s, o))
+                });
+                let (s, o) = step?;
+                sim = s;
+                ops.extend(o);
+            }
+        }
+    }
+    if sim.shape() != shape_of_tree(target) {
+        return None;
+    }
+
+    // Remaining ratios, top-down.
     let mut exact = true;
-    fn walk(t: &Tree, id: usize, sim: &mut Sim, ops: &mut Vec<Op>, exact: &mut bool) {
+    fn fix(sim: &mut Sim, id: usize, t: &Tree, ops: &mut Vec<Op>, exact: &mut bool) {
         let Tree::Split { ratio, first, second, .. } = t else { return };
         match sim.set_ratio(id, *ratio) {
             Some(op) => ops.extend(op),
             None => *exact = false,
         }
         let Kind::Split { ch, .. } = sim.n(id).kind else { return };
-        walk(first, ch[0], sim, ops, exact);
-        walk(second, ch[1], sim, ops, exact);
+        fix(sim, ch[0], first, ops, exact);
+        fix(sim, ch[1], second, ops, exact);
     }
     let root = sim.root()?;
-    walk(target, root, &mut sim, &mut ops, &mut exact);
-    let steered = ops.iter().filter(|o| matches!(o, Op::Float(_))).count();
-    Some(Plan { ops, expected: sim.rects(), steered, exact })
+    fix(&mut sim, root, target, &mut ops, &mut exact);
+
+    // Without preserve_split, dwindle recomputes every direction from the
+    // tile's shape at the next layout pass.
+    let mut after = sim.clone();
+    after.cfg = *cfg;
+    after.recalc();
+    if after.shape() != sim.shape() {
+        exact = false;
+    }
+    Some(Plan { ops, expected: after.rects(), exact })
 }
 
-struct Step {
-    /// The leaf that stands for the split's subtree so far.
-    old: usize,
-    /// The window to insert next to it.
-    new: usize,
-    side_by_side: bool,
-    /// The new split's ratio, or `None` to leave dwindle's default.
-    ratio: Option<f64>,
-    keep: usize,
+/// The leaf contains the pointer and every other leaf is clearly farther.
+fn safely_closest(s: &Sim, leaf: usize, p: (f64, f64)) -> bool {
+    let d = s.n(leaf).tile.dist2(p).sqrt();
+    s.leaves().all(|(id, _)| id == leaf || s.n(id).tile.dist2(p).sqrt() >= d + POINTER_MARGIN)
 }
 
-/// Steer the given splits to the given ratios, insert `step.new`, check it
-/// landed where planned, give the new split its ratio and set the steered
-/// splits to their ratio in `restore`. Returns the new state, the ops and the
-/// new split's node.
-fn try_step(
-    sim: &Sim,
-    step: &Step,
-    steer: &[(usize, f64)],
-    restore: &HashMap<usize, f64>,
-    cursor: (f64, f64),
-) -> Option<(Sim, Vec<Op>, usize)> {
-    let mut s = sim.clone();
-    let mut ops = Vec::new();
-    for &(id, r) in steer {
-        ops.extend(s.set_ratio(id, r)?);
-    }
-    let old = s.leaf(step.old)?;
-    if !safely_closest(&s, old, cursor) || !shape_ok(&s, old, step, cursor) {
-        return None;
-    }
-    s.insert(step.new, cursor);
-    ops.push(Op::Unfloat(step.new));
-    let new = s.leaf(step.new)?;
-    let parent = s.n(new).parent?;
-    let Kind::Split { top, ch, .. } = s.n(parent).kind else { return None };
-    if ch[step.keep] != old || ch[1 - step.keep] != new {
-        return None;
-    }
-    if s.cfg.preserve_split && top == step.side_by_side {
-        return None;
-    }
-    if let Some(r) = step.ratio {
-        ops.extend(s.set_ratio(parent, r)?);
-    }
-    for &(id, _) in steer {
-        let r = *restore.get(&id)?;
-        ops.extend(s.set_ratio(id, r)?);
-    }
-    Some((s, ops, parent))
-}
-
-/// The leaf is the closest to the cursor by a clear margin.
-fn safely_closest(s: &Sim, leaf: usize, cursor: (f64, f64)) -> bool {
-    let d = s.n(leaf).tile.dist2(cursor).sqrt();
-    s.leaves().all(|(id, _)| id == leaf || s.n(id).tile.dist2(cursor).sqrt() >= d + CURSOR_MARGIN)
-}
-
-/// The leaf will be split in the planned direction, with the new window on
-/// the planned side.
-fn shape_ok(s: &Sim, leaf: usize, step: &Step, cursor: (f64, f64)) -> bool {
-    let b = s.n(leaf).tile;
-    let cfg = &s.cfg;
-    let wide = b.w - b.h * cfg.split_width_multiplier;
-    if cfg.preserve_split && ((step.side_by_side && wide <= ASPECT_MARGIN) || (!step.side_by_side && wide >= -ASPECT_MARGIN)) {
-        return false;
-    }
-    if cfg.force_split != 1 && cfg.force_split != 2 {
-        // The new window goes second when the cursor is in the second half.
-        let (c, mid) = if cfg.splits_side_by_side(&b) { (cursor.0, b.center().0) } else { (cursor.1, b.center().1) };
-        if c < mid + CURSOR_MARGIN {
-            return false;
-        }
-    }
-    true
-}
-
-/// Ratio changes, cheapest first, that would put the cursor inside the leaf
-/// standing for the next split and give it the shape that split needs.
-fn steer_candidates(sim: &Sim, step: &Step, cursor: (f64, f64)) -> Vec<Vec<(usize, f64)>> {
+/// Ratio changes, fewest first, that put `p` inside `leaf`'s window.
+fn steer_into(sim: &Sim, leaf: usize, p: (f64, f64)) -> Vec<Vec<(usize, f64)>> {
     const GRID: [f64; 19] = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9];
-    const MAX_VARIED: usize = 4;
-    let Some(leaf) = sim.leaf(step.old) else { return Vec::new() };
-    if sim.work.dist2(cursor) > 0.0 {
-        return Vec::new();
-    }
-
-    // Ancestors per axis, root first: (node, side of the leaf, can be resized).
-    let mut chain: [Vec<(usize, usize, bool)>; 2] = [Vec::new(), Vec::new()];
+    // How deep inside the tile the pointer must be: gaps, border, grab area.
+    let margin = sim.cfg.gaps_in + sim.cfg.border + sim.cfg.grab + POINTER_MARGIN;
+    // Ancestors per axis, root first: (node, side of the leaf).
+    let mut chain: [Vec<(usize, usize)>; 2] = [Vec::new(), Vec::new()];
     let mut child = leaf;
-    while let Some(p) = sim.n(child).parent {
-        let Kind::Split { top, ch, .. } = sim.n(p).kind else { unreachable!() };
-        let side = if ch[0] == child { 0 } else { 1 };
-        chain[top as usize].push((p, side, sim.handle(p).is_some()));
-        child = p;
+    while let Some(par) = sim.n(child).parent {
+        let Kind::Split { top, ch, .. } = sim.n(par).kind else { unreachable!() };
+        chain[top as usize].push((par, if ch[0] == child { 0 } else { 1 }));
+        child = par;
     }
     for c in chain.iter_mut() {
         c.reverse();
     }
-
-    // Per axis: (cost, length, assignment) for every way to vary up to
-    // MAX_VARIED of the nearest adjustable splits that keeps the cursor in.
-    /// Split ratios to set: (sim node, ratio).
-    type Assignment = Vec<(usize, f64)>;
-    /// (splits changed, total ratio change, tile length, assignment)
-    type Choice = (usize, f64, f64, Assignment);
-    // With force_split 0 the new window goes second only when the cursor is
-    // in the second half of the leaf, along the split.
-    let half_axis = (sim.cfg.force_split != 1 && sim.cfg.force_split != 2).then_some(if step.side_by_side { 0 } else { 1 });
-    let per_axis = |axis: usize| -> Vec<Choice> {
-        let c = &chain[axis];
-        let (start, len, p) =
-            if axis == 0 { (sim.work.x, sim.work.w, cursor.0) } else { (sim.work.y, sim.work.h, cursor.1) };
-        let varied: Vec<usize> = (0..c.len()).rev().filter(|&i| c[i].2).take(MAX_VARIED).collect();
-        let mut out = Vec::new();
-        // Depth-first over the chain. Candidate ratios for a varied split: its
-        // current one, a coarse grid, and ones that put the cut just past the
-        // cursor (the tightest tiles that still hold it).
-        #[allow(clippy::too_many_arguments)]
-        fn walk(
-            sim: &Sim,
-            c: &[(usize, usize, bool)],
-            varied: &[usize],
-            k: usize,
-            lo: f64,
-            hi: f64,
-            p: f64,
-            half: bool,
-            assign: &mut Vec<(usize, f64)>,
-            drift: f64,
-            out: &mut Vec<Choice>,
-        ) {
-            if lo >= p - CURSOR_MARGIN || hi <= p + CURSOR_MARGIN {
-                return;
-            }
-            if k == c.len() {
-                if !half || p > (lo + hi) / 2.0 + CURSOR_MARGIN {
-                    out.push((assign.len(), drift, hi - lo, assign.clone()));
-                }
-                return;
-            }
-            let (node, side, _) = c[k];
-            let cur = sim.ratio(node);
-            let mut options = vec![cur];
-            if varied.contains(&k) {
-                options.extend(GRID);
-                for d in [1.0, 4.0, 16.0, 64.0] {
-                    let cut = if side == 0 { p + CURSOR_MARGIN + d } else { p - CURSOR_MARGIN - d };
-                    options.push(2.0 * (cut - lo) / (hi - lo));
-                }
-            }
-            let mut seen: Vec<f64> = Vec::new();
-            for r in options {
-                let r = r.clamp(MIN_RATIO, MAX_RATIO);
-                if seen.iter().any(|s| (s - r).abs() < 1e-9) {
-                    continue;
-                }
-                seen.push(r);
-                let cut = lo + (hi - lo) / 2.0 * r;
-                let (nlo, nhi) = if side == 0 { (lo, cut) } else { (cut, hi) };
-                let changed = (r - cur).abs() > 1e-9;
-                if changed {
-                    assign.push((node, r));
-                }
-                walk(sim, c, varied, k + 1, nlo, nhi, p, half, assign, drift + (r - cur).abs(), out);
-                if changed {
-                    assign.pop();
-                }
+    type Assign = Vec<(usize, f64)>;
+    #[allow(clippy::too_many_arguments)]
+    fn walk(sim: &Sim, c: &[(usize, usize)], k: usize, lo: f64, hi: f64, p: f64, m: f64, assign: &mut Assign, out: &mut Vec<Assign>) {
+        if lo > p - m || hi < p + m {
+            return;
+        }
+        if k == c.len() {
+            out.push(assign.clone());
+            return;
+        }
+        let (node, side) = c[k];
+        let cur = sim.ratio(node);
+        let mut options = vec![cur];
+        if sim.handle(node).is_some() {
+            options.extend(GRID);
+            for d in [2.0, 16.0, 64.0] {
+                let cut = if side == 0 { p + m + d } else { p - m - d };
+                options.push(2.0 * (cut - lo) / (hi - lo));
             }
         }
-        walk(sim, c, &varied, 0, start, start + len, p, half_axis == Some(axis), &mut Vec::new(), 0.0, &mut out);
-        out
-    };
-
-    // Keep, per cost, the narrowest and the widest choice: the shape test
-    // only ever needs one extreme or the other.
-    let extremes = |mut v: Vec<Choice>| {
-        v.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.partial_cmp(&b.1).unwrap()));
-        let mut keep: Vec<Choice> = Vec::new();
-        let max_cost = v.iter().map(|e| e.0).max().unwrap_or(0);
-        for cost in 0..=max_cost {
-            let at: Vec<_> = v.iter().filter(|e| e.0 == cost).collect();
-            if at.is_empty() {
-                continue;
+        for r in options {
+            let r = r.clamp(MIN_RATIO, MAX_RATIO);
+            let cut = lo + (hi - lo) / 2.0 * r;
+            let (nlo, nhi) = if side == 0 { (lo, cut) } else { (cut, hi) };
+            let changed = (r - cur).abs() > 1e-9;
+            if changed {
+                assign.push((node, r));
             }
-            let least = at.iter().min_by(|a, b| a.1.partial_cmp(&b.1).unwrap()).unwrap();
-            let min = at.iter().min_by(|a, b| a.2.partial_cmp(&b.2).unwrap()).unwrap();
-            let max = at.iter().max_by(|a, b| a.2.partial_cmp(&b.2).unwrap()).unwrap();
-            for e in [least, min, max] {
-                if !keep.iter().any(|k| k.3 == e.3) {
-                    keep.push((*e).clone());
-                }
+            walk(sim, c, k + 1, nlo, nhi, p, m, assign, out);
+            if changed {
+                assign.pop();
             }
-        }
-        keep
-    };
-    let xs = extremes(per_axis(0));
-    let ys = extremes(per_axis(1));
-
-    let mut pairs: Vec<(usize, f64, Assignment)> = Vec::new();
-    for x in &xs {
-        for y in &ys {
-            let cost = x.0 + y.0;
-            if cost == 0 {
-                continue;
+            if out.len() > 2000 {
+                return;
             }
-            let mut assign = x.3.clone();
-            assign.extend(y.3.iter().copied());
-            pairs.push((cost, x.1 + y.1, assign));
         }
     }
-    pairs.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.partial_cmp(&b.1).unwrap()));
-    pairs.into_iter().map(|(_, _, a)| a).collect()
+    let w = sim.work;
+    let mut xs = Vec::new();
+    walk(sim, &chain[0], 0, w.x, w.right(), p.0, margin, &mut Vec::new(), &mut xs);
+    let mut ys = Vec::new();
+    walk(sim, &chain[1], 0, w.y, w.bottom(), p.1, margin, &mut Vec::new(), &mut ys);
+    xs.sort_by_key(|a| a.len());
+    ys.sort_by_key(|a| a.len());
+    let mut out: Vec<Assign> = Vec::new();
+    for x in xs.iter().take(20) {
+        for y in ys.iter().take(20) {
+            let mut a = x.clone();
+            a.extend(y.iter().copied());
+            out.push(a);
+        }
+    }
+    out.sort_by_key(|a| a.len());
+    out
 }
 
 /// How the live windows compare with the target: `true` per window that is
@@ -1050,6 +1395,7 @@ mod tests {
             preserve_split: true,
             border: 2.0,
             gaps_in: 2.0,
+            grab: 10.0,
             ..DwindleConfig::default()
         }
     }
@@ -1194,17 +1540,27 @@ mod tests {
     }
 
     /// Run a plan against a workspace whose current tree is `live`, the way
-    /// Hyprland would, and return the resulting rectangles.
-    fn run(plan: &Plan, live: &Sim, cursor: (f64, f64)) -> Vec<(usize, Rect)> {
+    /// Hyprland would with the plan's option overrides, then restore the
+    /// user's settings (one more layout pass) and return the rectangles.
+    fn run(plan: &Plan, live: &Sim, place: Placement) -> Vec<(usize, Rect)> {
+        run_at(plan, live, place, None)
+    }
+
+    fn run_at(plan: &Plan, live: &Sim, place: Placement, pointer: Option<(f64, f64)>) -> Vec<(usize, Rect)> {
         let mut s = live.clone();
+        s.pointer = pointer;
+        let user = s.cfg;
+        s.cfg = user.during_plan();
         for op in &plan.ops {
-            s.apply(op, cursor);
+            assert!(s.apply(op, place), "op {op:?} would land somewhere unpredictable");
         }
+        s.cfg = user;
+        s.recalc();
         s.rects()
     }
 
-    /// Build `n` windows into a workspace in index order with the cursor at
-    /// `c`: a stand-in for whatever state the restore left behind.
+    /// `n` windows inserted in index order with the pointer at `c`: a
+    /// stand-in for whatever state the launch left behind.
     fn messy(work: Rect, n: usize, c: (f64, f64)) -> Sim {
         let mut s = Sim::new(work, omarchy());
         for w in 0..n {
@@ -1213,166 +1569,238 @@ mod tests {
         s
     }
 
-    fn check_plan(target: &Tree, work: Rect, cursor: (f64, f64)) -> Plan {
+    fn check(target: &Tree, work: Rect, place: Placement) -> Plan {
+        check_at(target, work, place, None)
+    }
+
+    fn uses_pointer(plan: &Plan) -> bool {
+        plan.ops.iter().any(|o| matches!(o, Op::Insert { near_pointer: true, .. }))
+    }
+
+    fn check_at(target: &Tree, work: Rect, place: Placement, pointer: Option<(f64, f64)>) -> Plan {
         let cfg = omarchy();
-        let plan = plan_rebuild(target, work, cursor, &cfg).unwrap_or_else(|e| panic!("cursor {cursor:?}: {e}"));
+        let plan = plan_rebuild(target, work, &cfg, place, pointer).unwrap_or_else(|e| panic!("{target:?} {place:?}: {e}"));
+        assert!(plan.exact, "{target:?}");
         let want = layout_rects(target, work, &cfg);
         assert_rects(&plan.expected, &want);
-        let live = messy(work, target.leaves().len(), (work.x + 10.0, work.y + 10.0));
-        assert_rects(&run(&plan, &live, cursor), &want);
+        let n = target.leaves().len();
+        for start in [(work.x + 10.0, work.y + 10.0), (work.right() - 10.0, work.bottom() - 10.0)] {
+            assert_rects(&run_at(&plan, &messy(work, n, start), place, pointer), &want);
+        }
         plan
     }
 
-
+    /// The run on workspace 9 with the options overridden: float b and c,
+    /// put c above a (ratio 0.8), then b right of a (ratio 1.2). The
+    /// rectangles are what Hyprland reported.
     #[test]
-    fn plan_bug_layout_cursor_left_or_center() {
-        let t = sbs(1.0, tb(1.0, leaf(0), leaf(1)), leaf(2));
-        for c in [(300.0, 300.0), (300.0, 1200.0), (1280.0, 735.0), (1200.0, 1400.0)] {
-            check_plan(&t, work_2560(), c);
+    fn first_node_matches_live_experiment() {
+        let live = messy(work_1920(), 3, (960.0, 540.0));
+        let plan = Plan {
+            ops: vec![
+                Op::Float(1),
+                Op::Float(2),
+                Op::Insert { win: 2, side_by_side: false, new_first: true, ratio: 0.8, near_pointer: false },
+                Op::Insert { win: 1, side_by_side: true, new_first: false, ratio: 1.2, near_pointer: false },
+            ],
+            expected: Vec::new(),
+            exact: true,
+        };
+        assert_rects(
+            &run(&plan, &live, Placement::FirstNode),
+            &[(0, r(7, 453, 1140, 620)), (1, r(1155, 453, 758, 620)), (2, r(7, 33, 1906, 412))],
+        );
+    }
+
+    /// Every tree shape with leaves `lo..hi` in order, both directions at
+    /// every split, 50/50.
+    fn all_trees(lo: usize, hi: usize) -> Vec<Tree> {
+        if hi - lo == 1 {
+            return vec![leaf(lo)];
+        }
+        let mut out = Vec::new();
+        for m in lo + 1..hi {
+            for a in all_trees(lo, m) {
+                for b in all_trees(m, hi) {
+                    out.push(sbs(1.0, a.clone(), b.clone()));
+                    out.push(tb(1.0, a.clone(), b.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether dwindle could hold this tree at all with the options the
+    /// plan can set: every split's tile must allow its direction.
+    fn splittable(t: &Tree, tile: Rect) -> bool {
+        match t {
+            Tree::Leaf(_) => true,
+            Tree::Split { side_by_side, ratio, first, second } => {
+                let ok = if *side_by_side { tile.w > tile.h * MULT_SIDE + ASPECT_MARGIN } else { tile.w < tile.h * MULT_STACK - ASPECT_MARGIN };
+                let (a, b) = split_box(&tile, *side_by_side, *ratio);
+                ok && splittable(first, a) && splittable(second, b)
+            }
         }
     }
 
-    /// With the cursor far right, Claude's tile would have to reach the
-    /// cursor and still be taller than wide: impossible on a 16:9 screen.
+    /// On a workspace that is not shown, every tree of up to five windows
+    /// is built from any starting state, almost always without the pointer.
     #[test]
-    fn plan_bug_layout_cursor_far_right_is_refused() {
-        let t = sbs(1.0, tb(1.0, leaf(0), leaf(1)), leaf(2));
-        let e = plan_rebuild(&t, work_2560(), (2400.0, 700.0), &omarchy()).unwrap_err();
-        assert!(e.contains("above/below next to window 0"), "{e}");
+    fn hidden_builds_every_tree_up_to_five() {
+        let w = work_2560();
+        let mut free = 0;
+        let mut pointer = Vec::new();
+        let mut skipped = Vec::new();
+        for n in 2..=5 {
+            for t in all_trees(0, n) {
+                match plan_rebuild(&t, w, &omarchy(), Placement::FirstNode, None) {
+                    Ok(p) if p.exact => {
+                        check(&t, w, Placement::FirstNode);
+                        free += 1;
+                    }
+                    _ if splittable(&t, w) => {
+                        // The fallback, with the pointer in each quadrant.
+                        for c in quadrants(w).into_iter().take(4) {
+                            assert!(uses_pointer(&check_at(&t, w, Placement::FirstNode, Some(c))));
+                        }
+                        pointer.push(shape_of_tree(&t));
+                    }
+                    _ => skipped.push(shape_of_tree(&t)),
+                }
+            }
+        }
+        // 2+8+40+224 shapes. Skipped: ones dwindle cannot hold at all (a tile
+        // more than three times wider than tall split into top and bottom).
+        assert_eq!(free + pointer.len() + skipped.len(), 274);
+        eprintln!("pointer-free {free}, need the pointer {pointer:?}, impossible {skipped:?}");
+        assert!(free >= 261 && pointer.len() <= 2 && skipped.len() <= 11, "{free} {pointer:?} {skipped:?}");
+        // Every tree of up to four windows that dwindle can split that way,
+        // caterpillars and grids among them, is pointer-free. The impossible
+        // ones stack four or more full-width rows: a tile more than three
+        // times wider than tall would have to be split top/bottom.
+        assert!(pointer.iter().all(|s| s.matches(['|', '/']).count() == 4), "{pointer:?}");
+        assert!(skipped.iter().all(|s| s.matches('/').count() >= 3), "{skipped:?}");
     }
 
     #[test]
-    fn plan_two_three_four_caterpillars() {
+    fn hidden_six_windows() {
+        let w = work_2560();
+        let caterpillar = sbs(1.0, leaf(0), tb(1.0, leaf(1), sbs(1.0, leaf(2), tb(1.0, leaf(3), sbs(1.0, leaf(4), leaf(5))))));
+        let grid_2x3 = tb(1.0, sbs(0.66, leaf(0), sbs(1.0, leaf(1), leaf(2))), sbs(0.66, leaf(3), sbs(1.0, leaf(4), leaf(5))));
+        for t in [caterpillar, grid_2x3] {
+            let plan = check(&t, w, Placement::FirstNode);
+            assert!(!uses_pointer(&plan));
+        }
+        // Three columns of two: three regions of several windows, which the
+        // oldest-node rule cannot build; the pointer fallback does.
+        let grid_3x2 = sbs(0.66, tb(1.0, leaf(0), leaf(1)), sbs(1.0, tb(1.0, leaf(2), leaf(3)), tb(1.0, leaf(4), leaf(5))));
+        assert!(plan_rebuild(&grid_3x2, w, &omarchy(), Placement::FirstNode, None).is_err());
+        for c in quadrants(w).into_iter().take(4) {
+            check_at(&grid_3x2, w, Placement::FirstNode, Some(c));
+        }
+    }
+
+    #[test]
+    fn hidden_uneven_ratios_and_grid() {
         let w = work_1920();
+        check(&sbs(1.3, tb(0.6, leaf(0), leaf(1)), leaf(2)), w, Placement::FirstNode);
+        check(&sbs(1.0, tb(1.0, leaf(0), leaf(1)), tb(1.0, leaf(2), leaf(3))), w, Placement::FirstNode);
+        // A grid whose root ratio no resize can reach once it is built: it
+        // must be given at creation.
+        check(&sbs(0.7, sbs(1.4, leaf(0), leaf(1)), sbs(0.6, leaf(2), leaf(3))), w, Placement::FirstNode);
+    }
+
+    fn quadrants(w: Rect) -> [(f64, f64); 5] {
+        let (x, y) = (w.x + w.w * 0.25, w.y + w.h * 0.25);
+        let (x2, y2) = (w.x + w.w * 0.75, w.y + w.h * 0.75);
+        [(x, y), (x2, y), (x, y2), (x2, y2), (2400.0, 700.0)]
+    }
+
+    /// The user's case on 2560x1440: (Claude over grok) | x.com, saved
+    /// geometry from the bug report, with x.com closed and relaunched.
+    #[test]
+    fn bug_case_2560_any_pointer() {
+        let cfg = omarchy();
+        let t = infer_tree(&bug_saved(), &cfg).unwrap();
+        let want: Vec<(usize, Rect)> = bug_saved().into_iter().enumerate().collect();
+        let monitor = Rect::new(0.0, 0.0, 2560.0, 1440.0);
+        // What the launch left: x.com split grok.
+        let mut live = Sim::new(work_2560(), cfg);
+        for (w, p) in [(0, (500.0, 300.0)), (2, (500.0, 300.0)), (1, (500.0, 300.0))] {
+            live.insert(w, p);
+        }
+        live.remove(2);
+        live.insert(2, (600.0, 1000.0));
+        // Hidden workspace: the pointer is not even an input.
+        let plan = check(&t, work_2560(), Placement::FirstNode);
+        assert_rects(&run(&plan, &live, Placement::FirstNode), &want);
+        // On screen: the pointer decides the last insertion only.
+        for pointer in quadrants(work_2560()) {
+            let place = Placement::Visible { pointer, monitor };
+            let plan = check(&t, work_2560(), place);
+            assert_rects(&run(&plan, &live, place), &want);
+        }
+    }
+
+    #[test]
+    fn visible_trees_any_pointer() {
+        let w = work_1920();
+        let monitor = Rect::new(0.0, 0.0, 1920.0, 1080.0);
         let trees = [
             sbs(1.0, leaf(0), leaf(1)),
             sbs(1.0, leaf(0), tb(1.0, leaf(1), leaf(2))),
             sbs(1.0, leaf(0), tb(1.0, leaf(1), sbs(1.0, leaf(2), leaf(3)))),
-        ];
-        // Which cursor positions (x in 5% steps, y in 25% steps) work.
-        let expected = [
-            // Two side by side: anywhere.
-            "xxxxxxxxxxxxxxxxxxxxx/xxxxxxxxxxxxxxxxxxxxx/xxxxxxxxxxxxxxxxxxxxx/xxxxxxxxxxxxxxxxxxxxx/xxxxxxxxxxxxxxxxxxxxx",
-            // 0 | (1 / 2): the right column must hold the cursor and stay
-            // taller than wide, so the cursor must be right of about w - h.
-            "...........xxxxxxxxxx/..........xxxxxxxxxxx/..........xxxxxxxxxxx/..........xxxxxxxxxxx/...........xxxxxxxxxx",
-            // 0 | (1 / (2 | 3)): a fourth window can be parked to shape the
-            // others, which helps everywhere but along the top edge.
-            "...................../..xxxxxxxxxxxxxxxxxx./..xxxxxxxxxxxxxxxxxx./..xxxxxxxxxxxxxxxxxxx/...........xxxxxxxxxx",
-        ];
-        for (t, want) in trees.iter().zip(expected) {
-            let mut map = String::new();
-            for fy in 0..=4 {
-                if fy > 0 {
-                    map.push('/');
-                }
-                for fx in 0..=20 {
-                    let c = (w.x + w.w * fx as f64 / 20.0, w.y + w.h * fy as f64 / 4.0);
-                    match plan_rebuild(t, w, c, &omarchy()) {
-                        Ok(_) => {
-                            check_plan(t, w, c);
-                            map.push('x');
-                        }
-                        Err(_) => map.push('.'),
-                    }
-                }
-            }
-            assert_eq!(map, want, "{t:?}");
-        }
-    }
-
-    /// Whatever the cursor and the target, a plan that is returned reaches
-    /// the target from any starting tree.
-    #[test]
-    fn plans_are_correct_or_refused() {
-        let w = work_2560();
-        let trees = [
-            sbs(1.0, tb(1.0, leaf(0), leaf(1)), leaf(2)),
-            sbs(1.0, leaf(0), tb(1.0, leaf(1), leaf(2))),
-            sbs(0.7, leaf(0), tb(1.4, leaf(1), sbs(0.8, leaf(2), leaf(3)))),
             sbs(1.0, tb(1.0, leaf(0), leaf(1)), tb(1.0, leaf(2), leaf(3))),
-            tb(1.0, leaf(0), leaf(1)),
-            sbs(1.0, leaf(0), sbs(1.0, leaf(1), leaf(2))),
+            sbs(1.3, tb(0.6, leaf(0), leaf(1)), leaf(2)),
         ];
         for t in &trees {
-            for fx in 0..=10 {
-                for fy in 0..=4 {
-                    let c = (w.x + w.w * fx as f64 / 10.0, w.y + w.h * fy as f64 / 4.0);
-                    if let Ok(plan) = plan_rebuild(t, w, c, &omarchy()) {
-                        let want = layout_rects(t, w, &omarchy());
-                        for start in [(10.0, 40.0), (2500.0, 1400.0), c] {
-                            assert_rects(&run(&plan, &messy(w, t.leaves().len(), start), c), &want);
-                        }
-                    }
+            for fx in [0.1, 0.3, 0.5, 0.7, 0.9] {
+                for fy in [0.1, 0.5, 0.9] {
+                    let pointer = (w.x + w.w * fx, w.y + w.h * fy);
+                    check(t, w, Placement::Visible { pointer, monitor });
                 }
             }
-        }
-    }
-
-    /// A root split top/bottom on a landscape screen cannot be built: the
-    /// only leaf to split is the whole screen, which is wider than tall.
-    #[test]
-    fn search_is_quick_enough() {
-        // Worst case: a five-window target that is impossible from here, so
-        // the search runs out its budget.
-        let t = tb(1.0, leaf(0), sbs(1.0, leaf(1), tb(1.0, leaf(2), sbs(1.0, leaf(3), leaf(4)))));
-        let start = std::time::Instant::now();
-        assert!(plan_rebuild(&t, work_2560(), (2550.0, 40.0), &omarchy()).is_err());
-        assert!(start.elapsed() < std::time::Duration::from_secs(20), "{:?}", start.elapsed());
-    }
-
-    #[test]
-    fn plan_refuses_impossible_root() {
-        assert!(plan_rebuild(&tb(1.0, leaf(0), leaf(1)), work_2560(), (900.0, 500.0), &omarchy()).is_err());
-    }
-
-    #[test]
-    fn plan_grid_and_uneven_ratios() {
-        let w = work_1920();
-        let grid = sbs(1.0, tb(1.0, leaf(0), leaf(1)), tb(1.0, leaf(2), leaf(3)));
-        let uneven = sbs(1.3, tb(0.6, leaf(0), leaf(1)), leaf(2));
-        for c in [(960.0, 540.0), (300.0, 300.0), (500.0, 900.0)] {
-            check_plan(&grid, w, c);
-            check_plan(&uneven, w, c);
+            // Pointer on another monitor: the first-leaf rule throughout.
+            check(t, w, Placement::Visible { pointer: (3000.0, 500.0), monitor });
         }
     }
 
     #[test]
-    fn plan_single_window_needs_nothing_but_no_floats() {
-        let plan = check_plan(&leaf(0), work_1920(), (960.0, 540.0));
+    fn visible_refuses_pointer_on_the_bar() {
+        let monitor = Rect::new(0.0, 0.0, 1920.0, 1080.0);
+        let t = sbs(1.0, leaf(0), leaf(1));
+        let e = plan_rebuild(&t, work_1920(), &omarchy(), Placement::Visible { pointer: (900.0, 10.0), monitor }, None).unwrap_err();
+        assert!(e.contains("bar"), "{e}");
+    }
+
+    #[test]
+    fn plan_single_window_needs_nothing() {
+        let plan = plan_rebuild(&leaf(0), work_1920(), &omarchy(), Placement::FirstNode, None).unwrap();
         assert!(plan.ops.is_empty());
     }
 
     #[test]
-    fn plan_ops_only_float_what_they_unfloat() {
+    fn plan_floats_only_what_it_puts_back() {
         let t = sbs(1.0, leaf(0), tb(1.0, leaf(1), leaf(2)));
-        let plan = check_plan(&t, work_1920(), (960.0, 540.0));
-        let floats: Vec<usize> = plan.ops.iter().filter_map(|o| if let Op::Float(w) = o { Some(*w) } else { None }).collect();
-        let mut unfloats: Vec<usize> = plan.ops.iter().filter_map(|o| if let Op::Unfloat(w) = o { Some(*w) } else { None }).collect();
-        unfloats.sort();
-        assert_eq!(floats, unfloats);
-        assert!(!floats.contains(&0), "the anchor stays tiled");
+        let plan = check(&t, work_1920(), Placement::FirstNode);
+        let mut floats: Vec<usize> = plan.ops.iter().filter_map(|o| if let Op::Float(w) = o { Some(*w) } else { None }).collect();
+        let mut inserts: Vec<usize> = plan.ops.iter().filter_map(|o| if let Op::Insert { win, .. } = o { Some(*win) } else { None }).collect();
+        floats.sort();
+        inserts.sort();
+        assert_eq!(floats, inserts);
     }
 
+    /// Without preserve_split the directions are recomputed from the tile
+    /// shapes after the plan; a layout dwindle could never hold that way is
+    /// planned, but flagged as not exact.
     #[test]
-    fn plan_force_split_one() {
-        let cfg = DwindleConfig { force_split: 1, ..omarchy() };
-        let w = work_1920();
-        let t = sbs(1.0, leaf(0), tb(1.0, leaf(1), leaf(2)));
-        let plan = plan_rebuild(&t, w, (900.0, 500.0), &cfg).unwrap();
-        let mut s = Sim::new(w, cfg);
-        for i in 0..3 {
-            s.insert(i, (10.0, 40.0));
-        }
-        for op in &plan.ops {
-            s.apply(op, (900.0, 500.0));
-        }
-        assert_rects(&s.rects(), &layout_rects(&t, w, &cfg));
-    }
-
-    #[test]
-    fn refuses_unmodelled_settings() {
-        let cfg = DwindleConfig { smart_split: true, ..omarchy() };
-        assert!(plan_rebuild(&leaf(0), work_1920(), (1.0, 1.0), &cfg).is_err());
+    fn without_preserve_split_inconsistent_shapes_are_flagged() {
+        let cfg = DwindleConfig { preserve_split: false, ..omarchy() };
+        let w = work_2560();
+        let ok = sbs(1.0, tb(1.0, leaf(0), leaf(1)), leaf(2));
+        assert!(plan_rebuild(&ok, w, &cfg, Placement::FirstNode, None).unwrap().exact);
+        let odd = tb(1.0, leaf(0), leaf(1));
+        assert!(!plan_rebuild(&odd, w, &cfg, Placement::FirstNode, None).unwrap().exact);
     }
 }
+

@@ -31,13 +31,22 @@ omarchy/           integration pieces: post-boot hook, autostart line
   After the windows have mapped, restore rebuilds the tiling of each dwindle
   workspace it launched into: it infers the saved split tree from the saved
   rectangles, then, in one Lua eval, floats all windows but one and
-  un-floats them in order, resizing splits so that the right tile is under
-  the pointer and has the right shape, and finally sets the saved ratios.
-  It never moves the pointer or focus, and leaves alone workspaces that are
-  on screen, use another layout, hold windows that are not in the layout,
-  or have fullscreen or grouped windows. Some trees cannot be built with
-  the pointer where it is (for example a stack in the left column while
-  the pointer is far right); those are reported, not forced.
+  un-floats them in a planned order. For the length of that eval only, it
+  sets the runtime values of `dwindle:use_active_for_splits` (off, so an
+  un-floated window splits the oldest node of the tree, not the one under
+  the pointer), `force_split`, `split_width_multiplier` and
+  `default_split_ratio` (side, direction and ratio of each new split), plus
+  `preserve_split` on and `smart_split`/`split_bias` off. The values read
+  at the start are written back at the end on every path, including a
+  failed step; no config file is touched (`hyprctl getoption` will show
+  them as `set` until the next reload). On a workspace that is not on
+  screen almost every tree of up to five windows is built without the
+  pointer; for the rest (three columns of stacks, for example) the
+  pointer's position is used, with split ratios steered so the right tile
+  is under it. On the workspace being looked at, the last window put back
+  goes next to the window under the pointer. It never moves the pointer or
+  focus, and leaves alone workspaces that use another layout, hold windows
+  that are not in the layout, or have fullscreen or grouped windows.
 - **Watch** follows the event socket and keeps the `last` layout current.
   It never writes an empty session, holds back a snapshot that lost windows
   for two minutes (so a logout cannot shrink `last`), stays quiet while a
