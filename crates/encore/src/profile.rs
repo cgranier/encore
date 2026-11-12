@@ -22,6 +22,11 @@
 //! the original, with the original's permissions) and minimal: only the
 //! value's characters change. A file that does not parse, or does not have
 //! the expected shape, is left alone.
+//!
+//! Only profiles set to "Continue where you left off"
+//! (`session.restore_on_startup` is 1) are marked. With any other startup
+//! setting a cleanly exited browser opens its start page only, so the
+//! bubble is worth keeping there: it is the offer to restore the tabs.
 
 use crate::browser;
 use anyhow::{bail, Context, Result};
@@ -35,6 +40,9 @@ const CLEAN: &str = "Normal";
 /// Values that are rewritten to [`CLEAN`]. Anything else is left alone, in
 /// case a future Chromium gives it a meaning of its own.
 const UNCLEAN: &[&str] = &["Crashed", "SessionEnded"];
+/// `session.restore_on_startup` for "Continue where you left off": the only
+/// startup setting with which a cleanly exited browser reopens its tabs.
+const CONTINUE: i64 = 1;
 
 /// Base directory of Chromium's default user-data directories:
 /// `$CHROME_CONFIG_HOME`, else `$XDG_CONFIG_HOME`, else `~/.config`, as in
@@ -182,6 +190,12 @@ pub fn in_use(dir: &Path, program: &str, config_home: &Path) -> Option<String> {
         .map(|pid| format!("a browser using it is running (pid {pid})"))
 }
 
+/// Whether a browser process using `dir` is running: the ordinary reason a
+/// directory is left alone, not worth a note in the restore report.
+pub fn browser_running(dir: &Path, config_home: &Path) -> bool {
+    process_using(dir, &live_processes(), config_home).is_some()
+}
+
 fn pid_state(pid: i32) -> Pid {
     let proc_dir = PathBuf::from(format!("/proc/{pid}"));
     if !proc_dir.exists() {
@@ -270,6 +284,18 @@ pub fn mark_text(text: &str) -> Edit {
         Some(Value::String(s)) if s == CLEAN => return Edit::Clean,
         Some(Value::String(s)) if UNCLEAN.contains(&s.as_str()) => s.clone(),
         Some(other) => return Edit::Skip(format!("unexpected exit_type {other}")),
+    };
+    // With any other startup setting a `Normal` exit makes the browser open
+    // its start page and nothing else, and the "Restore pages?" bubble that
+    // `Crashed` brings is then the only offer to get the tabs back.
+    if root.pointer("/session/restore_on_startup") != Some(&Value::from(CONTINUE)) {
+        return Edit::Skip(
+            "the profile is not set to continue where you left off, so the browser's own restore prompt is kept"
+                .into(),
+        );
+    }
+    let Some(profile) = root.get_mut("profile").and_then(Value::as_object_mut) else {
+        return Edit::Skip("`profile` is not an object".into());
     };
     profile.insert("exit_type".into(), Value::String(CLEAN.into()));
     let text = replace_in_place(text, &was, &root)
@@ -428,7 +454,7 @@ mod tests {
 
     /// Shaped like a real Chromium `Preferences` file: compact JSON, with an
     /// unrelated `exit_type` key elsewhere.
-    const CRASHED: &str = r#"{"NewTabPage":{"prev_navigation_time":"13438980798276558"},"extensions":{"x":{"exit_type":"Crashed"}},"profile":{"avatar_index":26,"content_settings":{"a":1.5},"exit_type":"Crashed","name":"Person 1"},"zoom":{"z":-0.25}}"#;
+    const CRASHED: &str = r#"{"NewTabPage":{"prev_navigation_time":"13438980798276558"},"extensions":{"x":{"exit_type":"Crashed"}},"profile":{"avatar_index":26,"content_settings":{"a":1.5},"exit_type":"Crashed","name":"Person 1"},"session":{"restore_on_startup":1},"zoom":{"z":-0.25}}"#;
 
     #[test]
     fn user_data_dir_from_argv_or_default() {
@@ -564,12 +590,12 @@ mod tests {
         assert_eq!(v["profile"]["exit_type"], "Normal");
         assert_eq!(v["extensions"]["x"]["exit_type"], "Crashed");
 
-        let spaced = "{ \"profile\" : { \"exit_type\" :  \"SessionEnded\" } }";
+        let spaced = "{ \"profile\" : { \"exit_type\" :  \"SessionEnded\" }, \"session\": {\"restore_on_startup\": 1} }";
         assert_eq!(
             mark_text(spaced),
             Edit::Marked {
                 was: "SessionEnded".into(),
-                text: "{ \"profile\" : { \"exit_type\" :  \"Normal\" } }".into()
+                text: "{ \"profile\" : { \"exit_type\" :  \"Normal\" }, \"session\": {\"restore_on_startup\": 1} }".into()
             }
         );
     }
@@ -577,12 +603,16 @@ mod tests {
     #[test]
     fn falls_back_to_reserializing() {
         // The value is written with an escape, so the text edit cannot find it.
-        let escaped = r#"{"profile":{"exit_type":"Crashed"}}"#;
+        let escaped =
+            r#"{"profile":{"exit_type":"Cr\u0061shed"},"session":{"restore_on_startup":1}}"#;
         let Edit::Marked { was, text } = mark_text(escaped) else {
             panic!("expected a change");
         };
         assert_eq!(was, "Crashed");
-        assert_eq!(text, r#"{"profile":{"exit_type":"Normal"}}"#);
+        assert_eq!(
+            text,
+            r#"{"profile":{"exit_type":"Normal"},"session":{"restore_on_startup":1}}"#
+        );
     }
 
     #[test]
@@ -600,6 +630,10 @@ mod tests {
             r#"{"profile":"x"}"#,
             r#"{"profile":{"exit_type":3}}"#,
             r#"{"profile":{"exit_type":"SomethingNew"}}"#,
+            // Not "continue where you left off": the bubble is kept.
+            r#"{"profile":{"exit_type":"Crashed"}}"#,
+            r#"{"profile":{"exit_type":"Crashed"},"session":{"restore_on_startup":5}}"#,
+            r#"{"profile":{"exit_type":"Crashed"},"session":{"restore_on_startup":"1"}}"#,
         ] {
             assert!(matches!(mark_text(odd), Edit::Skip(_)), "{odd}");
         }
