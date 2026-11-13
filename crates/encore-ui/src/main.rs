@@ -6,6 +6,7 @@
 
 mod describe;
 mod edit;
+mod report;
 mod text_input;
 
 use edit::Draft;
@@ -92,6 +93,14 @@ impl Theme {
 }
 
 /// The window whose launch command is being edited.
+struct LastRestore {
+    layout: String,
+    /// Local time it ended, `HH:MM`.
+    at: String,
+    /// The report's sections, or why the restore failed as a whole.
+    result: Result<Vec<report::Section>, String>,
+}
+
 /// What the text field is editing.
 #[derive(Clone, PartialEq, Eq)]
 enum Editing {
@@ -122,6 +131,8 @@ struct Manager {
     close_warned: bool,
     /// Rows showing their whole command, by layout name and window index.
     expanded: HashSet<(String, usize)>,
+    /// What the last restore started from this window did.
+    last_restore: Option<LastRestore>,
     focus: FocusHandle,
     _input_events: Subscription,
 }
@@ -151,6 +162,7 @@ impl Manager {
             confirm_delete: None,
             close_warned: false,
             expanded: HashSet::new(),
+            last_restore: None,
             focus: cx.focus_handle(),
             _input_events: sub,
         };
@@ -571,22 +583,25 @@ impl Manager {
                 .await;
             this.update(cx, |this, cx| {
                 this.restoring = false;
+                let at = chrono::Local::now().format("%H:%M").to_string();
                 match result {
-                    Ok(report) => {
-                        let mut text = format!(
-                            "launched {} window(s) from `{name}`, skipped {}",
-                            report.launched.len(),
-                            report.skipped.len()
-                        );
-                        if !report.moved.is_empty() {
-                            text.push_str(&format!(", moved {}", report.moved.len()));
-                        }
-                        if !report.failed.is_empty() {
-                            text.push_str(&format!(", failed {}", report.failed.len()));
-                        }
-                        this.set_status(text, report.failed.is_empty())
+                    Ok(r) => {
+                        this.set_status(report::summary(&name, &r), r.failed.is_empty());
+                        this.last_restore = Some(LastRestore {
+                            layout: name,
+                            at,
+                            result: Ok(report::sections(&r)),
+                        });
                     }
-                    Err(e) => this.set_status(format!("restore failed: {e:#}"), false),
+                    Err(e) => {
+                        let text = format!("restore failed: {e:#}");
+                        this.set_status(text.clone(), false);
+                        this.last_restore = Some(LastRestore {
+                            layout: name,
+                            at,
+                            result: Err(text),
+                        });
+                    }
                 }
                 cx.notify();
             })
@@ -847,6 +862,9 @@ impl Manager {
                             .child("Restore launches only the windows below that are not already open; under each, how it comes back (click a command to see all of it)."),
                     ),
             )
+            .when_some(self.last_restore.as_ref(), |d, lr| {
+                d.child(self.restore_panel(lr, cx))
+            })
             .when_some(auto, |d, why| {
                 d.child(
                     div()
@@ -892,6 +910,87 @@ impl Manager {
                         self.window_row(i, w, auto.is_none(), changed, cx)
                     }))
             }))
+            .into_any_element()
+    }
+
+    /// What the last restore from this window did, list by list.
+    fn restore_panel(&self, lr: &LastRestore, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        let tone = |tone: report::Tone| match tone {
+            report::Tone::Good => t.green,
+            report::Tone::Plain => t.fg,
+            report::Tone::Warn => t.yellow,
+            report::Tone::Bad => t.red,
+        };
+        let body = match &lr.result {
+            Err(e) => div()
+                .text_xs()
+                .text_color(t.red)
+                .child(e.clone())
+                .into_any_element(),
+            Ok(sections) if sections.is_empty() => div()
+                .text_xs()
+                .text_color(t.fg_dim)
+                .child("Nothing to do.")
+                .into_any_element(),
+            Ok(sections) => div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .children(sections.iter().map(|s| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(tone(s.tone))
+                                .font_weight(FontWeight::BOLD)
+                                .child(s.title.clone()),
+                        )
+                        .children(s.items.iter().map(|item| {
+                            div()
+                                .pl_2()
+                                .text_xs()
+                                .text_color(t.fg_dim)
+                                .child(item.clone())
+                        }))
+                }))
+                .into_any_element(),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .border_1()
+            .border_color(t.muted)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(t.fg_bright)
+                            .child(format!("Last restore: `{}` at {}", lr.layout, lr.at)),
+                    )
+                    .child(small_button(
+                        "dismiss-report",
+                        "Dismiss",
+                        t,
+                        cx.listener(|this, _, _, cx| {
+                            this.last_restore = None;
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .child(body)
             .into_any_element()
     }
 
