@@ -31,8 +31,13 @@ enum Cmd {
         /// Milliseconds to wait between launches
         #[arg(long, default_value_t = 250)]
         stagger: u64,
-        /// Launch only windows that are not already open (compared by class)
+        /// Launch every window of the layout, also those already open. By
+        /// default only windows that are not open are launched (compared
+        /// by class)
         #[arg(long)]
+        all: bool,
+        /// The default since `--all` exists; still accepted
+        #[arg(long, hide = true, conflicts_with = "all")]
         missing: bool,
         /// Seconds to watch for windows that ignored their placement rules
         /// (apps that hand off to a running instance) and move them
@@ -80,7 +85,8 @@ fn main() -> Result<()> {
             name,
             dry_run,
             stagger,
-            missing,
+            all,
+            missing: _,
             fixup,
             no_fixup,
             no_arrange,
@@ -91,7 +97,7 @@ fn main() -> Result<()> {
             let opts = restore::Options {
                 dry_run,
                 stagger: Duration::from_millis(stagger),
-                missing_only: missing,
+                missing_only: !all,
                 fixup: if no_fixup {
                     Duration::ZERO
                 } else {

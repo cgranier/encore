@@ -140,9 +140,10 @@ are added to the built-in ones.
 
 ```
 encore save [name]              snapshot the live session (default name: last)
-encore restore [name] [--dry-run] [--missing] [--stagger ms] [--fixup s | --no-fixup]
+encore restore [name] [--dry-run] [--all] [--stagger ms] [--fixup s | --no-fixup]
                [--no-arrange | --no-arrange-on-screen]
-                                --missing launches only windows not already open;
+                                launches only windows not already open (compared
+                                by class), --all launches every window of the layout;
                                 after launching, windows that landed on the wrong
                                 workspace are moved for up to --fixup seconds, then
                                 the tiling of those workspaces is rebuilt (not with
@@ -212,6 +213,17 @@ unrelated `encore` (a music player with the same `/usr/bin/encore`), and an
 AUR helper replaces a local package of that name with it on the next
 upgrade. If that has happened (`encore save` complains about playlists),
 remove it with `sudo pacman -R encore` and install this package again.
+
+A different name only helps until someone registers it too, so also tell
+pacman never to upgrade the package from anywhere. In `/etc/pacman.conf`,
+under `[options]`:
+
+```
+IgnorePkg = encore-session
+```
+
+AUR helpers such as yay and paru respect it, and installing with
+`makepkg -i` still works.
 
 The package installs:
 

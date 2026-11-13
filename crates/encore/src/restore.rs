@@ -57,7 +57,9 @@ pub struct Options {
     pub dry_run: bool,
     /// Pause between launches so apps don't all start at once.
     pub stagger: Duration,
-    /// Launch only the windows that have no live counterpart (`--missing`).
+    /// Launch only the windows that have no live counterpart. The default:
+    /// restoring into a session that still has some of the windows must not
+    /// open them twice. Off with `--all`.
     pub missing_only: bool,
     /// After launching, watch this long for windows that missed their exec
     /// rules and move them to their saved workspace. Zero disables it, and
@@ -76,7 +78,7 @@ impl Default for Options {
         Self {
             dry_run: false,
             stagger: Duration::from_millis(250),
-            missing_only: false,
+            missing_only: true,
             fixup: Duration::from_secs(20),
             arrange: true,
             arrange_on_screen: true,
