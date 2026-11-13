@@ -124,6 +124,21 @@ pub fn save_draft(dir: &Path, draft: &Draft) -> Result<PathBuf> {
     store::save_in(dir, &draft.edited)
 }
 
+/// The new name typed for layout `from`, checked: a valid name, a
+/// different one, and not one the watcher writes (a layout renamed to
+/// `last` would be replaced within a minute).
+pub fn rename_target(from: &str, text: &str) -> Result<String> {
+    let to = text.trim();
+    store::validate(to)?;
+    if to == from {
+        bail!("`{from}` already has that name");
+    }
+    if auto_layout(to).is_some() {
+        bail!("`{to}` is written by `encore watch`; pick another name");
+    }
+    Ok(to.to_string())
+}
+
 /// Name for a copy of `name` made at `stamp` (e.g. `20261113-101500`).
 pub fn copy_name(name: &str, stamp: &str) -> String {
     let suffix = format!("-copy-{stamp}");
@@ -274,6 +289,18 @@ mod tests {
         let mut d = Draft::new(store::load_in(&tmp.0, "last").unwrap());
         d.set_disabled(0, true);
         assert!(save_draft(&tmp.0, &d).is_err());
+    }
+
+    #[test]
+    fn rename_targets_are_checked() {
+        assert_eq!(rename_target("work", "  desk ").unwrap(), "desk");
+        assert!(rename_target("work", "work").is_err());
+        assert!(rename_target("work", "").is_err());
+        assert!(rename_target("work", "a/b").is_err());
+        assert!(rename_target("work", "last").is_err());
+        assert!(rename_target("work", "last-2").is_err());
+        // Renaming the auto layout away is fine.
+        assert_eq!(rename_target("last", "kept").unwrap(), "kept");
     }
 
     #[test]

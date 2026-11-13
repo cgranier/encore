@@ -92,10 +92,13 @@ impl Theme {
 }
 
 /// The window whose launch command is being edited.
+/// What the text field is editing.
 #[derive(Clone, PartialEq, Eq)]
-struct EditingCommand {
-    layout: String,
-    index: usize,
+enum Editing {
+    /// The launch command of window `index` of a layout.
+    Command { layout: String, index: usize },
+    /// A layout's name.
+    Rename { layout: String },
 }
 
 struct Manager {
@@ -111,7 +114,9 @@ struct Manager {
     drafts: HashMap<String, Draft>,
     /// The one text field, moved to whichever row is being edited.
     input: Entity<TextInput>,
-    editing: Option<EditingCommand>,
+    editing: Option<Editing>,
+    /// Layout whose Delete was clicked and awaits confirmation.
+    confirm_delete: Option<String>,
     /// Set by a close request refused for unsaved edits; a second one
     /// closes.
     close_warned: bool,
@@ -129,7 +134,7 @@ impl Manager {
             &input,
             window,
             |this, _, ev: &InputEvent, window, cx| match ev {
-                InputEvent::Submit => this.apply_command(window, cx),
+                InputEvent::Submit => this.submit_input(window, cx),
                 InputEvent::Cancel => this.cancel_edit(window, cx),
             },
         );
@@ -143,6 +148,7 @@ impl Manager {
             drafts: HashMap::new(),
             input,
             editing: None,
+            confirm_delete: None,
             close_warned: false,
             expanded: HashSet::new(),
             focus: cx.focus_handle(),
@@ -169,7 +175,10 @@ impl Manager {
                 // next edit starts from the file as it is now.
                 // Not the one whose command field is open, which Apply
                 // writes into.
-                let open = self.editing.as_ref().map(|e| e.layout.clone());
+                let open = match &self.editing {
+                    Some(Editing::Command { layout, .. }) => Some(layout.clone()),
+                    _ => None,
+                };
                 self.drafts
                     .retain(|n, d| d.is_dirty() || open.as_ref() == Some(n));
                 // Edits to a layout that is gone cannot be saved.
@@ -251,6 +260,7 @@ impl Manager {
     fn select(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected != i {
             self.close_editor(window, cx);
+            self.confirm_delete = None;
         }
         self.selected = i;
         cx.notify();
@@ -307,32 +317,130 @@ impl Manager {
             .or_else(|| edit::recorded_command(w))
             .unwrap_or_default();
         let layout = d.edited.name.clone();
-        self.editing = Some(EditingCommand { layout, index: i });
-        self.input.update(cx, |input, cx| {
-            input.set(text, "shell command (empty: no override)", cx)
-        });
+        self.open_editor(
+            Editing::Command { layout, index: i },
+            text,
+            "shell command (empty: no override)",
+            window,
+            cx,
+        );
+    }
+
+    fn open_editor(
+        &mut self,
+        what: Editing,
+        text: String,
+        placeholder: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.editing = Some(what);
+        self.confirm_delete = None;
+        self.input
+            .update(cx, |input, cx| input.set(text, placeholder, cx));
         window.focus(&self.input.focus_handle(cx));
         cx.notify();
     }
 
-    fn apply_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(e) = self.editing.clone() else {
-            return;
-        };
+    /// Enter in the text field, or its Apply button.
+    fn submit_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.input.read(cx).text().to_string();
-        if let Some(d) = self.drafts.get_mut(&e.layout) {
-            d.set_command(e.index, &text);
+        match self.editing.clone() {
+            Some(Editing::Command { layout, index }) => {
+                if let Some(d) = self.drafts.get_mut(&layout) {
+                    d.set_command(index, &text);
+                }
+                self.close_editor(window, cx);
+            }
+            Some(Editing::Rename { layout }) => self.rename(&layout, &text, window, cx),
+            None => {}
+        }
+    }
+
+    fn clear_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(Editing::Command { layout, index }) = self.editing.clone() {
+            if let Some(d) = self.drafts.get_mut(&layout) {
+                d.set_command(index, "");
+            }
         }
         self.close_editor(window, cx);
     }
 
-    fn clear_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(e) = self.editing.clone() {
-            if let Some(d) = self.drafts.get_mut(&e.layout) {
-                d.set_command(e.index, "");
-            }
+    fn start_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(name) = self.selected_name() else {
+            return;
+        };
+        if self.dirty(&name) {
+            self.set_status(
+                format!("`{name}` has unsaved edits; save or discard them before renaming"),
+                false,
+            );
+            cx.notify();
+            return;
         }
+        self.open_editor(
+            Editing::Rename {
+                layout: name.clone(),
+            },
+            name,
+            "new name: letters, digits, - and _",
+            window,
+            cx,
+        );
+    }
+
+    /// Rename layout `from` to the typed name. The field stays open on an
+    /// error, so the name can be corrected.
+    fn rename(&mut self, from: &str, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dirty(from) {
+            self.set_status(format!("`{from}` has unsaved edits"), false);
+            cx.notify();
+            return;
+        }
+        let result =
+            edit::rename_target(from, text).and_then(|to| store::rename(from, &to).map(|_| to));
+        match result {
+            Ok(to) => {
+                self.drafts.remove(from);
+                self.close_editor(window, cx);
+                self.load_layouts();
+                self.select_name(&to);
+                self.set_status(format!("renamed `{from}` to `{to}`"), true);
+            }
+            Err(e) => self.set_status(format!("rename failed: {e:#}"), false),
+        }
+        cx.notify();
+    }
+
+    fn ask_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_editor(window, cx);
+        self.confirm_delete = self.selected_name();
+        cx.notify();
+    }
+
+    fn delete_confirmed(&mut self, cx: &mut Context<Self>) {
+        let Some(name) = self.confirm_delete.take() else {
+            return;
+        };
+        match store::delete(&name) {
+            Ok(()) => {
+                self.drafts.remove(&name);
+                self.load_layouts();
+                let mut text = format!("deleted `{name}`");
+                if name == store::AUTO {
+                    text.push_str("; `encore watch` writes a new one within a minute");
+                }
+                self.set_status(text, true);
+            }
+            Err(e) => self.set_status(format!("delete failed: {e:#}"), false),
+        }
+        cx.notify();
+    }
+
+    fn select_name(&mut self, name: &str) {
+        if let Some(i) = self.layouts.iter().position(|l| l.name == name) {
+            self.selected = i;
+        }
     }
 
     fn cancel_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -560,6 +668,105 @@ impl Manager {
                             )
                     })),
             )
+            .child(self.sidebar_actions(cx))
+    }
+
+    /// Rename and Delete for the selected layout, with the rename field or
+    /// the delete confirmation in their place while open.
+    fn sidebar_actions(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        let Some(name) = self.selected_name() else {
+            return div().into_any_element();
+        };
+        let bar = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .px_4()
+            .py_3()
+            .border_t_1()
+            .border_color(t.muted);
+        if matches!(&self.editing, Some(Editing::Rename { layout }) if *layout == name) {
+            return bar
+                .child(div().text_xs().text_color(t.fg_dim).child("New name"))
+                .child(input_box(t, self.input.clone()))
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(small_button(
+                            "rename-apply",
+                            "Rename",
+                            t,
+                            cx.listener(|this, _, window, cx| this.submit_input(window, cx)),
+                        ))
+                        .child(small_button(
+                            "rename-cancel",
+                            "Cancel",
+                            t,
+                            cx.listener(|this, _, window, cx| this.cancel_edit(window, cx)),
+                        )),
+                )
+                .into_any_element();
+        }
+        if self.confirm_delete.as_deref() == Some(name.as_str()) {
+            let mut warning =
+                format!("Delete `{name}`? The file is removed; this cannot be undone.");
+            if name == store::AUTO {
+                warning.push_str(
+                    " Login restore uses `last`; there is none until the watcher writes a new one.",
+                );
+            }
+            return bar
+                .child(div().text_xs().text_color(t.red).child(warning))
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("delete-confirm")
+                                .flex_shrink_0()
+                                .text_xs()
+                                .px_2()
+                                .rounded_sm()
+                                .bg(t.red)
+                                .text_color(t.bg)
+                                .cursor_pointer()
+                                .hover(|s| s.opacity(0.85))
+                                .on_click(cx.listener(|this, _, _, cx| this.delete_confirmed(cx)))
+                                .child("Delete"),
+                        )
+                        .child(small_button(
+                            "delete-cancel",
+                            "Cancel",
+                            t,
+                            cx.listener(|this, _, _, cx| {
+                                this.confirm_delete = None;
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .into_any_element();
+        }
+        bar.child(
+            div()
+                .flex()
+                .gap_2()
+                .child(small_button(
+                    "rename",
+                    "Rename",
+                    t,
+                    cx.listener(|this, _, window, cx| this.start_rename(window, cx)),
+                ))
+                .child(small_button(
+                    "delete",
+                    "Delete…",
+                    t,
+                    cx.listener(|this, _, window, cx| this.ask_delete(window, cx)),
+                )),
+        )
+        .into_any_element()
     }
 
     fn detail(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -700,10 +907,12 @@ impl Manager {
         let how = describe::how(w);
         let command = describe::command(w);
         let name = self.selected_name().unwrap_or_default();
-        let editing = self
-            .editing
-            .as_ref()
-            .is_some_and(|e| e.index == i && e.layout == name);
+        let editing = self.editing.as_ref().is_some_and(|e| {
+            *e == Editing::Command {
+                layout: name.clone(),
+                index: i,
+            }
+        });
         let expanded = self.expanded.contains(&(name, i));
         let mut badges: Vec<&'static str> = Vec::new();
         if w.floating {
@@ -803,25 +1012,12 @@ impl Manager {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .px_2()
-                                .py_1()
-                                .rounded_sm()
-                                .bg(t.bg_dark)
-                                .border_1()
-                                .border_color(t.accent)
-                                .text_xs()
-                                .child(self.input.clone()),
-                        )
+                        .child(input_box(t, self.input.clone()))
                         .child(small_button(
                             "apply-command",
                             "Apply",
                             t,
-                            cx.listener(|this, _, window, cx| this.apply_command(window, cx)),
+                            cx.listener(|this, _, window, cx| this.submit_input(window, cx)),
                         ))
                         .child(small_button(
                             "clear-command",
@@ -948,6 +1144,22 @@ fn button(
                 .on_click(on_click)
         })
         .child(label)
+}
+
+/// The text field in its frame.
+fn input_box(t: Theme, input: Entity<TextInput>) -> impl IntoElement {
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .px_2()
+        .py_1()
+        .rounded_sm()
+        .bg(t.bg_dark)
+        .border_1()
+        .border_color(t.accent)
+        .text_xs()
+        .child(input)
 }
 
 fn small_button(

@@ -183,6 +183,9 @@ encore watch [--debounce s]     keep `last` current; exits when Hyprland does
       live session)
 - [x] the UI shows how each window comes back and the command it runs
       (not yet exercised on a live session)
+- [x] rename and delete (with a confirmation) layouts from the UI; a rename
+      never replaces an existing layout and keeps the name inside the file
+      in step (not yet exercised on a live session)
 - [ ] theme hot-reload on `theme-set` (currently read at start and on Refresh)
 - [ ] Omarchy menu entry and bar widget
 - [x] PKGBUILD + desktop file

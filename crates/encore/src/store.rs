@@ -116,6 +116,14 @@ pub fn save_at(dir: &Path, layout: &Layout, now: SystemTime) -> Result<PathBuf> 
 /// Write `bytes` to `path` through a private temp file and a rename, so a
 /// reader (or a crash) sees either the old file or the new one, never a mix.
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_via_temp(path, bytes, true)
+}
+
+/// Write `bytes` to `path` with a private temp file. With `replace`, the
+/// temp file is renamed over `path`; without, it is hard-linked to `path`,
+/// which fails if `path` exists (also when it appears concurrently), and
+/// the temp file is removed either way.
+fn write_via_temp(path: &Path, bytes: &[u8], replace: bool) -> Result<()> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let dir = path.parent().unwrap_or(Path::new("."));
     let file_name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -136,7 +144,13 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
             .open(&tmp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
-        fs::rename(&tmp, path)
+        if replace {
+            fs::rename(&tmp, path)
+        } else {
+            let linked = fs::hard_link(&tmp, path);
+            let _ = fs::remove_file(&tmp);
+            linked
+        }
     })();
     if let Err(e) = result {
         let _ = fs::remove_file(&tmp);
@@ -217,6 +231,41 @@ pub fn delete(name: &str) -> Result<()> {
 pub fn delete_in(dir: &Path, name: &str) -> Result<()> {
     let path = path_in(dir, name)?;
     fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))
+}
+
+/// Rename layout `from` to `to`: the file, and the `name` stored inside it.
+/// Never replaces an existing layout.
+pub fn rename(from: &str, to: &str) -> Result<PathBuf> {
+    rename_in(&layouts_dir(), from, to)
+}
+
+pub fn rename_in(dir: &Path, from: &str, to: &str) -> Result<PathBuf> {
+    let src = path_in(dir, from)?;
+    let dst = path_in(dir, to)?;
+    if from == to {
+        bail!("`{from}` already has that name");
+    }
+    let mut layout = load_in(dir, from)?;
+    layout.name = to.to_string();
+    let bytes = serde_json::to_vec_pretty(&layout)?;
+    if dst.exists() {
+        bail!("a layout named `{to}` already exists");
+    }
+    // Written as a new file (refused if `to` appeared in the meantime),
+    // then the old one removed: a failure leaves at least one of them.
+    write_via_temp(&dst, &bytes, false).map_err(|e| {
+        if dst.exists() {
+            anyhow!("a layout named `{to}` already exists")
+        } else {
+            e
+        }
+    })?;
+    if let Err(e) = fs::remove_file(&src) {
+        // Do not leave the layout under both names.
+        let _ = fs::remove_file(&dst);
+        return Err(e).with_context(|| format!("removing {}", src.display()));
+    }
+    Ok(dst)
 }
 
 /// All saved layouts, newest first.
@@ -435,6 +484,59 @@ mod tests {
         for bad in ["", "../x", "a/b", "a.b", "a b", &"x".repeat(65)] {
             assert!(path_in(tmp.path(), bad).is_err(), "{bad:?}");
         }
+    }
+
+    fn name_in_file(p: &Path) -> String {
+        let v: serde_json::Value = serde_json::from_slice(&fs::read(p).unwrap()).unwrap();
+        v["name"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn rename_moves_the_file_and_the_name_inside_it() {
+        let tmp = TempDir::new();
+        let dir = tmp.path();
+        save_in(dir, &layout("work", &["kitty", "firefox"])).unwrap();
+        let before = load_in(dir, "work").unwrap();
+        let path = rename_in(dir, "work", "desk").unwrap();
+        assert_eq!(path, dir.join("desk.json"));
+        assert!(!dir.join("work.json").exists());
+        assert_eq!(name_in_file(&path), "desk");
+        assert_eq!(mode(&path), 0o600);
+        assert!(tmp_files(dir).is_empty());
+        let after = load_in(dir, "desk").unwrap();
+        assert_eq!(after.windows.len(), 2);
+        assert_eq!(after.saved_at, before.saved_at);
+    }
+
+    #[test]
+    fn rename_never_replaces_a_layout() {
+        let tmp = TempDir::new();
+        let dir = tmp.path();
+        save_in(dir, &layout("a", &["kitty"])).unwrap();
+        save_in(dir, &layout("b", &["firefox", "foot"])).unwrap();
+        let err = format!("{:#}", rename_in(dir, "a", "b").unwrap_err());
+        assert!(err.contains("already exists"), "{err}");
+        assert_eq!(load_in(dir, "a").unwrap().windows[0].class, "kitty");
+        assert_eq!(load_in(dir, "b").unwrap().windows.len(), 2);
+        assert!(tmp_files(dir).is_empty());
+        // The no-replace write itself refuses an existing file, so a layout
+        // that appears after the check is not replaced either.
+        assert!(write_via_temp(&dir.join("b.json"), b"{}", false).is_err());
+        assert_eq!(load_in(dir, "b").unwrap().windows.len(), 2);
+        assert!(tmp_files(dir).is_empty());
+    }
+
+    #[test]
+    fn rename_refuses_bad_names_a_missing_layout_and_the_same_name() {
+        let tmp = TempDir::new();
+        let dir = tmp.path();
+        save_in(dir, &layout("a", &["kitty"])).unwrap();
+        assert!(rename_in(dir, "a", "../x").is_err());
+        assert!(rename_in(dir, "a", "a b").is_err());
+        assert!(rename_in(dir, "a", "a").is_err());
+        assert!(rename_in(dir, "nope", "c").is_err());
+        assert!(!dir.join("c.json").exists());
+        assert!(load_in(dir, "a").is_ok());
     }
 
     #[test]
