@@ -133,9 +133,12 @@ line.
 
 Optional settings live in `~/.config/encore/config.toml`: `ignore_classes`,
 `capture_special_workspaces`, `terminal_classes`, `relaunch_foreground`,
-`mark_browser_clean_exit` (default `true`), `new_window_commands`. A list in
-the file replaces the built-in default list; `new_window_commands` entries
-are added to the built-in ones.
+`mark_browser_clean_exit` (default `true`), `new_window_commands`,
+`never_signal`, `signal_anyway`. A list in the file replaces the built-in
+default list; `new_window_commands` entries are added to the built-in ones,
+and `never_signal` / `signal_anyway` add entries to and drop entries from
+the built-in do-not-signal list of `encore prepare-exit` (see
+`omarchy/README.md`).
 
 ## CLI
 
@@ -156,6 +159,14 @@ encore restored                 name of the layout restored last; prints nothing
 encore show [name]              JSON; with no name, a fresh live snapshot
 encore delete <name>
 encore watch [--debounce s]     keep `last` current; exits when Hyprland does
+encore prepare-exit [--dry-run] [--timeout s]
+                                before logout/reboot/shutdown: save `last`, stop
+                                autosave for the rest of the session, send SIGTERM
+                                to apps owning windows (not terminals, the desktop,
+                                or the do-not-signal list) and wait up to --timeout
+                                (default 5) for them to exit; does not log out or
+                                power off itself. --dry-run prints what would be
+                                signalled and skipped, and why, and changes nothing
 ```
 
 ## Status
@@ -170,8 +181,10 @@ encore watch [--debounce s]     keep `last` current; exits when Hyprland does
       plugin; see [omarchy/README.md](omarchy/README.md); not yet exercised
       on a live session)
 - [x] PKGBUILD + desktop file
-- [ ] graceful quit before logout, reboot and shutdown: ask apps to close
-      cleanly from the power menu so they save their own state first
+- [x] graceful quit before logout, reboot and shutdown: `encore
+      prepare-exit`, run from the power menu rows in `omarchy/README.md`,
+      asks apps to quit cleanly so they save their own state first (not
+      yet exercised across a real logout or reboot)
 - [x] mark Chromium-family profiles as cleanly exited before relaunch, so
       the browser restores its tabs without the "restore pages?" prompt
       (verified across a real reboot)

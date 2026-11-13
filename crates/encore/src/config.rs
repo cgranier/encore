@@ -32,6 +32,18 @@
 //! "code" = ["code", "--new-window"]
 //! "firefox" = []
 //! ```
+//!
+//! `encore prepare-exit` never sends SIGTERM to apps on its do-not-signal
+//! list (see [`DEFAULT_NEVER_SIGNAL`]). The two keys below edit that list
+//! instead of replacing it, so built-in entries added later still apply:
+//!
+//! ```toml
+//! # Added to the built-in list. Matched against the window class and the
+//! # program's file name (argv[0], executable, kernel name).
+//! never_signal = ["blender", "krita"]
+//! # Built-in entries to drop, by their exact text.
+//! signal_anyway = ["gimp*"]
+//! ```
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -58,6 +70,16 @@ pub const DEFAULT_IGNORE_CLASSES: &[&str] = &[
     // Nautilus quick-look preview.
     "org.gnome.NautilusPreviewer",
 ];
+
+/// Apps `encore prepare-exit` never sends SIGTERM to: on SIGTERM they quit
+/// without the save prompt a window close shows, so unsaved work is lost
+/// (or, for LibreOffice, left to its crash recovery). Their windows are left
+/// to the normal logout/shutdown, which closes them one by one. Matched like
+/// class patterns, against the window class and the program's file names:
+/// LibreOffice runs as `soffice.bin` with classes `libreoffice-writer`,
+/// `soffice`, ...; GIMP as `gimp`, `gimp-2.10` or `gimp-3.0` with class
+/// `gimp` or `Gimp-2.10`.
+pub const DEFAULT_NEVER_SIGNAL: &[&str] = &["soffice*", "libreoffice*", "gimp*", "Gimp*"];
 
 /// Terminal emulators. Mirrors the `terminal` tag of Omarchy's window rules
 /// (default/hypr/apps/terminals.lua), which also covers the TUIs Omarchy
@@ -93,6 +115,10 @@ pub struct Config {
     /// whose windows share one process. Merged over
     /// [`crate::new_window::BUILTIN`]; empty by default.
     pub new_window_commands: BTreeMap<String, Vec<String>>,
+    /// Patterns added to [`DEFAULT_NEVER_SIGNAL`].
+    pub never_signal: Vec<String>,
+    /// Entries of [`DEFAULT_NEVER_SIGNAL`] to drop (exact text).
+    pub signal_anyway: Vec<String>,
 }
 
 impl Default for Config {
@@ -110,6 +136,8 @@ impl Default for Config {
             relaunch_foreground: Vec::new(),
             mark_browser_clean_exit: true,
             new_window_commands: BTreeMap::new(),
+            never_signal: Vec::new(),
+            signal_anyway: Vec::new(),
         }
     }
 }
@@ -141,6 +169,17 @@ impl Config {
         self.terminal_classes
             .iter()
             .any(|p| class_matches(p, class))
+    }
+
+    /// The effective do-not-signal list: the built-in entries not named in
+    /// `signal_anyway`, then `never_signal`.
+    pub fn never_signal_patterns(&self) -> Vec<String> {
+        DEFAULT_NEVER_SIGNAL
+            .iter()
+            .map(|s| s.to_string())
+            .filter(|p| !self.signal_anyway.contains(p))
+            .chain(self.never_signal.iter().cloned())
+            .collect()
     }
 
     /// Whether a foreground program may be relaunched. Matches the file name
@@ -249,6 +288,22 @@ mod tests {
         assert!(cfg.new_window_commands["firefox"].is_empty());
         assert_eq!(cfg.ignore_classes, Config::default().ignore_classes);
         assert!(Config::parse("[new_window_commands]\ncode = \"code -n\"").is_err());
+    }
+
+    #[test]
+    fn never_signal_list_is_edited_not_replaced() {
+        let d = Config::default().never_signal_patterns();
+        assert_eq!(d, DEFAULT_NEVER_SIGNAL);
+        let cfg = Config::parse(
+            "never_signal = [\"blender\"]\nsignal_anyway = [\"gimp*\", \"not-there\"]",
+        )
+        .unwrap();
+        let p = cfg.never_signal_patterns();
+        assert!(p.contains(&"blender".to_string()));
+        assert!(p.contains(&"soffice*".to_string()));
+        assert!(!p.contains(&"gimp*".to_string()));
+        assert!(p.contains(&"Gimp*".to_string()));
+        assert!(Config::parse("never_signal = \"blender\"").is_err());
     }
 
     #[test]

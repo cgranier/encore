@@ -92,6 +92,98 @@ session with a broken one:
   a window you close on purpose drops out of `last` 2 minutes later.
 - Not when nothing changed but the time and window titles.
 - Never on the way out when Hyprland exits.
+- Not after `encore prepare-exit` (below) has saved the session, until the
+  session ends. If the logout or power-off is cancelled instead, autosave
+  resumes by itself 5 minutes later; apps that quit by then count as
+  windows gone (the 2-minute wait above starts afresh), and a session left
+  with no window open is still never saved. The hold is a
+  `session-ending` file in `~/.local/state/encore/` naming the Hyprland
+  instance, so it never applies to the next login, and the watcher
+  deletes it when it starts.
+
+## Quitting apps cleanly before logout, reboot and shutdown
+
+Omarchy's Logout, Reboot and Shutdown close every window one by one and
+end the session about 2 seconds later. Apps that keep their own session
+(browser tabs, editor windows) do not always get to save it that way.
+`encore prepare-exit` runs before that and:
+
+1. saves the session to `last` (through the normal path, so `last-1..3`
+   rotate as usual). It skips this if no window worth restoring is open,
+   a restore is running, or it already ran in this session;
+2. stops the watcher from writing `last` for the rest of the session (see
+   above);
+3. sends SIGTERM to each app that owns a saved window, so the whole app
+   quits as if you had quit it, then waits for them to exit, at most
+   5 seconds (`--timeout SECS`). Nothing is killed: whatever is still
+   running is left to the logout or power-off.
+
+It does not log out, reboot or power off itself. Never signalled: Encore,
+the processes it was started from (the terminal or menu it ran in),
+another user's processes, the desktop itself (Hyprland, Xwayland, the
+Omarchy shell and bar, the lock screen and the like), terminal emulators
+(closing their windows ends their shells just the same) and the
+do-not-signal list: apps that on SIGTERM quit without the save prompt a
+window close would show. Built in are LibreOffice (`soffice*`,
+`libreoffice*`) and GIMP (`gimp*`, `Gimp*`). Edit the list in
+`~/.config/encore/config.toml`; patterns match the window class or the
+program's file name, and a trailing `*` matches any rest:
+
+```toml
+never_signal = ["blender", "krita"]   # added to the built-in list
+signal_anyway = ["gimp*"]             # built-in entries to drop
+```
+
+See what it would do first; this sends nothing and writes nothing:
+
+```
+encore prepare-exit --dry-run
+```
+
+A Chromium-family browser that quits on SIGTERM writes its session and
+marks its profile itself, so the clean-exit marking restore does before a
+relaunch then has nothing to change; the two do not get in each other's
+way (restore only touches a profile while no browser uses it).
+
+### Omarchy power menu entries
+
+In Omarchy 4.0.0.alpha (installed under `/usr/share/omarchy`), the System
+menu (`omarchy menu system`, also opened by the power key) is defined in
+`/usr/share/omarchy/default/omarchy/omarchy-menu.jsonc`:
+
+```jsonc
+"system.logout":   {"icon":"󰍃","label":"Logout","action":"omarchy-system logout"},
+"system.reboot":   {"icon":"󰜉","label":"Reboot","action":"omarchy-system reboot"},
+"system.shutdown": {"icon":"󰐥","label":"Shutdown","action":"omarchy-system shutdown"},
+```
+
+`omarchy-system` shows the OSD, runs
+`timeout 2s omarchy-hyprland-window-close-all --wait`, then `uwsm stop`,
+`systemctl reboot` or `systemctl poweroff`. There is no pre-logout or
+pre-shutdown hook (the hooks are `post-boot`, `post-update`, `theme-set`,
+`font-set`, `battery-low` and `pre-refresh-pacman`). The supported way to
+change a menu row is the user extension file
+`~/.config/omarchy/extensions/omarchy-menu.jsonc`: a row with the same id
+is merged over the default key by key, so only `action` needs to be given,
+and the shell picks up the change without a restart. Add, inside its
+outer `{ }`:
+
+```jsonc
+"system.logout":   {"action":"timeout 20 encore prepare-exit; omarchy-system logout"},
+"system.reboot":   {"action":"timeout 20 encore prepare-exit; omarchy-system reboot"},
+"system.shutdown": {"action":"timeout 20 encore prepare-exit; omarchy-system shutdown"},
+```
+
+The `;` runs Omarchy's own action whatever happens before it: `encore`
+missing, failing, or stopped by `timeout`. Suspend and Hibernate are left
+as they are. The menu runs each action with `bash -lc`, so `encore` is
+found in `/usr/bin` or `~/.local/bin`. Remove the three rows to go back.
+
+Not covered, because they call `omarchy-system` directly instead of the
+menu: `omarchy logout`, `omarchy reboot` and `omarchy shutdown` on the
+command line, and the reboot offered after an update
+(`omarchy-update-restart`). Run `encore prepare-exit` before those by
+hand if you want it.
 
 ## Backups and recovery
 
