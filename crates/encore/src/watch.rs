@@ -25,6 +25,12 @@
 //!    and a terminal with an animated title changes it every second, which
 //!    would otherwise rewrite `last` every `max_wait` all day long.
 //! 6. Nothing is written when the event socket closes.
+//! 7. Never snapshot while the session is ending: `encore prepare-exit`
+//!    has saved `last` and is asking apps to quit, and logout or power-off
+//!    follows (see [`crate::guard::Ending`]). That hold expires on its own
+//!    (a cancelled power-off); any windows lost by then get a full
+//!    `shrink_grace` of their own afterwards (rule 4), and rule 3 still
+//!    applies, so even then a session closed down to nothing is not saved.
 
 use crate::guard::RestoreStatus;
 use crate::model::{Layout, WindowEntry};
@@ -114,6 +120,8 @@ pub struct Watcher {
     next_periodic: Instant,
     blocked_until: Option<Instant>,
     shrink: Option<Shrink>,
+    /// The session-ending probe said yes when last consulted.
+    ending: bool,
 }
 
 impl Watcher {
@@ -127,11 +135,17 @@ impl Watcher {
             next_periodic: now + timing.periodic,
             blocked_until: None,
             shrink: None,
+            ending: false,
         }
     }
 
     pub fn timing(&self) -> &Timing {
         &self.timing
+    }
+
+    /// Whether the last probe found the session ending (rule 7).
+    pub fn ending(&self) -> bool {
+        self.ending
     }
 
     /// Feed one event from the socket (any name; uninteresting ones are
@@ -166,7 +180,25 @@ impl Watcher {
     /// Whether to take a snapshot now. `restore` is only consulted when the
     /// timers say a snapshot is due.
     pub fn poll(&mut self, now: Instant, restore: impl FnOnce() -> RestoreStatus) -> bool {
+        self.poll_session(now, || false, restore)
+    }
+
+    /// `poll`, also holding off while `ending` says the session is ending
+    /// (rule 7). Both probes are only consulted when a snapshot is due.
+    pub fn poll_session(
+        &mut self,
+        now: Instant,
+        ending: impl FnOnce() -> bool,
+        restore: impl FnOnce() -> RestoreStatus,
+    ) -> bool {
         if !self.due(now) {
+            return false;
+        }
+        self.ending = ending();
+        if self.ending {
+            // Windows are going away on purpose. Should the hold lift with
+            // the session still there, a loss is judged afresh.
+            self.shrink = None;
             return false;
         }
         match restore() {
@@ -570,6 +602,95 @@ mod tests {
         // A restore long ago does not block.
         let mut w = Watcher::new(Timing::default(), t0);
         assert!(w.poll(t0 + 2 * S, || RestoreStatus::Ended(3600 * S)));
+    }
+
+    /// `encore prepare-exit` at 10 s, shortly after the user closed one
+    /// window on purpose (its grace would end at 122 s). Apps quit one by
+    /// one, then the power-off is cancelled and the hold expires at 310 s
+    /// with only some windows back. Nothing is written during the hold,
+    /// although both the old grace and a whole new one pass inside it, and
+    /// the smaller session is written only a full grace after the hold.
+    #[test]
+    fn session_ending_holds_autosave_until_it_expires() {
+        let t0 = Instant::now();
+        let mut w = Watcher::new(Timing::default(), t0);
+        let all = ["kitty", "firefox", "code", "obsidian", "spotify", "signal"];
+        let last = layout("last", &all);
+        let mut t = t0 + 2 * S;
+        assert!(w.poll_session(t, || false, never));
+        assert!(matches!(
+            w.decide(t, &layout("last", &all[..5]), Some(&last)),
+            Decision::Shrinking { .. }
+        ));
+        let hold_end = t0 + 310 * S;
+        let ending = |t: Instant| t >= t0 + 10 * S && t < hold_end;
+        let mut open = 5;
+        let mut wrote = None;
+        let mut probes_while_held = 0;
+        while t < t0 + 600 * S {
+            t += S / 2;
+            let secs = (t - t0).as_secs();
+            // Apps quit every 2 s from 12 s down to two windows.
+            if (12..=20).contains(&secs) && (t - t0).subsec_millis() == 0 && secs.is_multiple_of(2)
+            {
+                open = (open - 1).max(2);
+                w.event(t, "closewindow");
+            }
+            let held = ending(t);
+            if w.poll_session(t, || held, never) {
+                assert!(!held, "snapshot due while held at {secs}s");
+                let snap = layout("last", &all[..open]);
+                if w.decide(t, &snap, Some(&last)) == Decision::Write {
+                    wrote = Some(t - t0);
+                    break;
+                }
+            } else if held && w.ending() {
+                probes_while_held += 1;
+            }
+        }
+        assert!(probes_while_held > 0);
+        let wrote = wrote.expect("the session outlived the hold, so it is saved");
+        assert!(
+            wrote >= 310 * S + w.timing().shrink_grace,
+            "written {wrote:?}, before a full grace after the hold"
+        );
+        assert!(
+            wrote <= 310 * S + w.timing().shrink_grace + 2 * S,
+            "{wrote:?}"
+        );
+    }
+
+    /// After the hold, a session closed down to no window is still never
+    /// written (rule 3).
+    #[test]
+    fn session_ending_then_everything_closed_writes_nothing() {
+        let t0 = Instant::now();
+        let mut w = Watcher::new(Timing::default(), t0);
+        let last = layout("last", &["kitty", "firefox"]);
+        let mut t = t0;
+        while t < t0 + 900 * S {
+            t += S / 2;
+            let held = t < t0 + 300 * S;
+            if w.poll_session(t, || held, never) {
+                assert!(!held);
+                assert_eq!(
+                    w.decide(t, &layout("last", &[]), Some(&last)),
+                    Decision::Empty
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn session_ending_is_only_probed_when_due() {
+        let t0 = Instant::now();
+        let mut w = Watcher::new(Timing::default(), t0);
+        assert!(!w.poll_session(t0 + S, || panic!("not due yet"), never));
+        // Held: the restore marker is not consulted either.
+        assert!(!w.poll_session(t0 + 2 * S, || true, || panic!("held")));
+        assert!(w.ending());
+        assert!(w.poll_session(t0 + 3 * S, || false, never));
+        assert!(!w.ending());
     }
 
     #[test]

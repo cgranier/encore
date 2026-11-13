@@ -12,6 +12,7 @@ pub mod hypr;
 pub mod model;
 pub mod new_window;
 pub mod profile;
+pub mod quit;
 pub mod restore;
 pub mod store;
 pub mod terminal;

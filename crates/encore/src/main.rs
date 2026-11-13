@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use encore::{capture, guard, hypr, restore, store, watch};
+use encore::{capture, config, guard, hypr, quit, restore, store, watch};
 use std::time::{Duration, Instant};
 
 #[derive(Parser)]
@@ -65,6 +65,20 @@ enum Cmd {
         /// Seconds of quiet before a change is written
         #[arg(long, default_value_t = 2)]
         debounce: u64,
+    },
+    /// Before logout, reboot or shutdown: save "last", stop autosave for the
+    /// rest of the session, and send SIGTERM to apps that own windows so
+    /// they quit cleanly and save their own state. Waits for them with a
+    /// bound, then returns. It does not log out, reboot or power off: run
+    /// that afterwards
+    PrepareExit {
+        /// Print what would be saved, signalled and skipped, and why. Sends
+        /// no signal and writes nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Seconds to wait for signalled apps to exit
+        #[arg(long, default_value_t = quit::DEFAULT_TIMEOUT.as_secs_f64(), value_name = "SECS")]
+        timeout: f64,
     },
 }
 
@@ -164,13 +178,164 @@ fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&layout)?);
         }
         Cmd::Watch { debounce } => watch(Duration::from_secs(debounce))?,
+        Cmd::PrepareExit { dry_run, timeout } => {
+            if !timeout.is_finite() || timeout < 0.0 {
+                anyhow::bail!("--timeout must be a number of seconds, 0 or more");
+            }
+            if !prepare_exit(dry_run, Duration::from_secs_f64(timeout.min(600.0)))? {
+                std::process::exit(1);
+            }
+        }
     }
     Ok(())
+}
+
+/// `encore prepare-exit`. Returns false when a step failed (the caller's
+/// logout or power-off should go ahead regardless).
+fn prepare_exit(dry_run: bool, timeout: Duration) -> Result<bool> {
+    let cfg = config::Config::load()?;
+    let snap = capture::snapshot_with(store::AUTO, &cfg)?;
+    let instance = guard::hyprland_instance();
+    let mut ok = true;
+
+    // 1. The final snapshot, unless that would replace a good `last` with a
+    //    worse one.
+    let already = matches!(
+        guard::ending_status(instance.as_deref()),
+        guard::Ending::Active(_)
+    );
+    let keep_last = if already {
+        Some("prepare-exit already ran in this session; keeping the snapshot it saved")
+    } else if guard::restore_status() == guard::RestoreStatus::Active {
+        Some("a restore is running, so the session is incomplete")
+    } else if watch::launchable_count(&snap) == 0 {
+        Some("no window to restore is open")
+    } else {
+        None
+    };
+    let path = store::path_for(store::AUTO)?;
+    match (keep_last, dry_run) {
+        (Some(why), _) => println!("not saving `{}`: {why}", store::AUTO),
+        (None, true) => println!(
+            "would save {} window(s) to {}",
+            snap.windows.len(),
+            path.display()
+        ),
+        (None, false) => {}
+    }
+    // 2. Hold the watcher off before saving, so nothing it sees while the
+    //    apps quit can replace this snapshot.
+    if dry_run {
+        println!(
+            "would stop autosave for the rest of this session (at most {}s)",
+            guard::ENDING_EXPIRY.as_secs()
+        );
+    } else {
+        match &instance {
+            Some(i) => match guard::mark_ending_in(&store::state_dir(), i) {
+                Ok(()) => println!(
+                    "autosave stopped for the rest of this session (at most {}s)",
+                    guard::ENDING_EXPIRY.as_secs()
+                ),
+                Err(e) => {
+                    eprintln!("encore: could not stop autosave: {e:#}");
+                    ok = false;
+                }
+            },
+            None => {
+                eprintln!("encore: HYPRLAND_INSTANCE_SIGNATURE is not set; autosave not stopped");
+                ok = false;
+            }
+        }
+        if keep_last.is_none() {
+            match store::save(&snap) {
+                Ok(p) => println!("saved {} window(s) to {}", snap.windows.len(), p.display()),
+                Err(e) => {
+                    eprintln!("encore: saving `{}` failed: {e:#}", store::AUTO);
+                    ok = false;
+                }
+            }
+        }
+    }
+
+    // 3. Ask the apps to quit.
+    let plan = quit::plan_live(&snap.windows, &cfg)?;
+    let label = |pid: i32, name: &str, classes: &[String]| {
+        format!("pid {pid} {name} ({})", classes.join(", "))
+    };
+    for s in &plan.skip {
+        println!("skip {}: {}", label(s.pid, &s.name, &s.classes), s.reason);
+    }
+    if dry_run {
+        for t in &plan.signal {
+            println!(
+                "would send SIGTERM to {}",
+                label(t.pid, &t.name, &t.classes)
+            );
+        }
+        println!(
+            "would wait up to {}s for {} app(s) to exit",
+            timeout.as_secs_f64(),
+            plan.signal.len()
+        );
+        return Ok(ok);
+    }
+    let uid = quit::Context::current()?.uid;
+    let mut sent = Vec::new();
+    for t in &plan.signal {
+        match quit::send_term(t, uid) {
+            Ok(()) => {
+                println!("sent SIGTERM to {}", label(t.pid, &t.name, &t.classes));
+                sent.push(t.clone());
+            }
+            Err(e) => println!("not signalled {}: {e:#}", label(t.pid, &t.name, &t.classes)),
+        }
+    }
+    if sent.is_empty() {
+        return Ok(ok);
+    }
+    let waited = quit::wait_for_exit(
+        &sent,
+        timeout,
+        Duration::from_millis(100),
+        quit::alive,
+        std::thread::sleep,
+        Instant::now,
+    );
+    println!(
+        "{} of {} app(s) exited in {:.1}s",
+        waited.exited.len(),
+        sent.len(),
+        waited.elapsed.as_secs_f64()
+    );
+    for t in sent.iter().filter(|t| waited.running.contains(&t.pid)) {
+        println!(
+            "still running: {} (left to the logout or power-off)",
+            label(t.pid, &t.name, &t.classes)
+        );
+    }
+    Ok(ok)
 }
 
 fn watch(debounce: Duration) -> Result<()> {
     // One watcher per user; the lock is released when this process exits.
     let _lock = guard::WatchLock::acquire()?;
+    // A `session-ending` marker from an earlier session, or one left by a
+    // cancelled logout, must not keep autosave off.
+    let instance = guard::hyprland_instance();
+    if guard::clear_stale_ending_in(
+        &store::state_dir(),
+        std::time::SystemTime::now(),
+        instance.as_deref(),
+    ) {
+        eprintln!("encore: removed a stale session-ending marker");
+    }
+    let ending = || {
+        matches!(
+            guard::ending_status(instance.as_deref()),
+            guard::Ending::Active(_)
+        )
+    };
     let timing = watch::Timing {
         debounce,
         ..Default::default()
@@ -182,7 +347,16 @@ fn watch(debounce: Duration) -> Result<()> {
         let ev = ev?;
         let now = Instant::now();
         w.event(now, &ev.name);
-        if w.poll(now, guard::restore_status) {
+        let was_ending = w.ending();
+        let due = w.poll_session(now, ending, guard::restore_status);
+        if w.ending() != was_ending {
+            if w.ending() {
+                eprintln!("encore: the session is ending (prepare-exit); not saving");
+            } else {
+                eprintln!("encore: the session-ending hold is over; saving again");
+            }
+        }
+        if due {
             autosave(&mut w);
         }
     }
