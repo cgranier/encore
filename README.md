@@ -136,6 +136,18 @@ Optional settings live in `~/.config/encore/config.toml`: `ignore_classes`,
 the file replaces the built-in default list; `new_window_commands` entries
 are added to the built-in ones.
 
+The window (`encore-ui`) can edit a layout: per window, a launch command
+override (`launch.command`; empty, or the recorded command left as it is,
+means none) and the `disabled` flag. Edits are held in the window, marked
+unsaved, and written only by **Save edits**, and only if the file is still
+what was loaded (a layout saved from the CLI in the meantime is never
+overwritten; the save is refused). Restore is refused while the layout has
+unsaved edits, and closing the window with unsaved edits needs a second
+close. `last` and its backups are not edited in place: the watcher rewrites
+`last` from the live session (without the edits) within a minute, and the
+backups are replaced by copies of it. **Keep a copy** saves one under a new
+name that can be edited.
+
 ## CLI
 
 ```
@@ -160,7 +172,9 @@ encore watch [--debounce s]     keep `last` current; exits when Hyprland does
 - [x] live restore verified on Hyprland 0.56.2 (floating window, workspace,
       size and position honoured; quoting with `'` and `"` in args)
 - [x] GPUI window: layout list, per-workspace window view, save/restore
-- [ ] edit launch command / disable a window from the UI
+- [x] edit launch command / disable a window from the UI (not for `last`
+      and its backups, which the watcher rewrites; not yet exercised on a
+      live session)
 - [ ] theme hot-reload on `theme-set` (currently read at start and on Refresh)
 - [ ] Omarchy menu entry and bar widget
 - [x] PKGBUILD + desktop file

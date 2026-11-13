@@ -1,0 +1,289 @@
+//! Unsaved edits to a layout, and how they are written back.
+//!
+//! Edits are not written as they are made. A layout being edited is held as
+//! a [`Draft`]: the layout as it was read from disk and the edited copy.
+//! The window marks a layout with unsaved edits and writes it only on an
+//! explicit Save, and only if the file on disk is still what was read
+//! (see [`save_draft`]); otherwise the save is refused and nothing is
+//! overwritten. A half-typed command never reaches the file, and a layout
+//! saved from the CLI in the meantime is never silently replaced.
+//!
+//! The auto-saved layouts (`last` and its backups `last-1` ..) cannot be
+//! edited (see [`auto_layout`]): the watcher rewrites `last` from the live
+//! session, without what was edited, within about a minute.
+
+use anyhow::{bail, Context, Result};
+use encore::model::{Layout, WindowEntry};
+use encore::store;
+use std::path::{Path, PathBuf};
+
+/// Why a layout cannot be edited in place, or `None` if it can.
+pub fn auto_layout(name: &str) -> Option<&'static str> {
+    if name == store::AUTO {
+        Some("`encore watch` rewrites this layout from the live session about once a minute, so edits here would be lost. Keep a copy to edit it.")
+    } else if (1..=store::BACKUPS).any(|n| name == store::backup_name(n)) {
+        Some("This is a backup of `last`; it is replaced by an older copy of `last` from time to time, so edits here would be lost. Keep a copy to edit it.")
+    } else {
+        None
+    }
+}
+
+/// The override for a command field: trimmed, and `None` (no override)
+/// when empty.
+pub fn normalize_command(text: &str) -> Option<String> {
+    let t = text.trim();
+    (!t.is_empty()).then(|| t.to_string())
+}
+
+/// The command restore runs for `w` when it has no override.
+pub fn recorded_command(w: &WindowEntry) -> Option<String> {
+    let mut plain = w.clone();
+    plain.launch.command = None;
+    plain.shell_command()
+}
+
+/// Two layouts with the same content, `saved_at` and name included.
+pub fn same_layout(a: &Layout, b: &Layout) -> bool {
+    serde_json::to_value(a).ok() == serde_json::to_value(b).ok()
+}
+
+#[derive(Debug, Clone)]
+pub struct Draft {
+    /// The layout as it was read from disk.
+    pub original: Layout,
+    /// The layout with the edits.
+    pub edited: Layout,
+}
+
+impl Draft {
+    pub fn new(layout: Layout) -> Self {
+        Self {
+            original: layout.clone(),
+            edited: layout,
+        }
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        !same_layout(&self.original, &self.edited)
+    }
+
+    /// Set (or, with an empty text, clear) window `i`'s launch command
+    /// override. A text that is the command restore would run without an
+    /// override clears it too: the field starts out holding that command,
+    /// and confirming it unchanged must not freeze it into an override
+    /// that later changes to how windows are relaunched would not reach.
+    /// Returns whether anything changed.
+    pub fn set_command(&mut self, i: usize, text: &str) -> bool {
+        let Some(w) = self.edited.windows.get_mut(i) else {
+            return false;
+        };
+        let new = normalize_command(text).filter(|t| Some(t) != recorded_command(w).as_ref());
+        let changed = w.launch.command != new;
+        w.launch.command = new;
+        changed
+    }
+
+    pub fn set_disabled(&mut self, i: usize, disabled: bool) -> bool {
+        let Some(w) = self.edited.windows.get_mut(i) else {
+            return false;
+        };
+        let changed = w.disabled != disabled;
+        w.disabled = disabled;
+        changed
+    }
+
+    /// Whether window `i` differs from what is on disk.
+    pub fn window_changed(&self, i: usize) -> bool {
+        match (self.original.windows.get(i), self.edited.windows.get(i)) {
+            (Some(a), Some(b)) => a.disabled != b.disabled || a.launch.command != b.launch.command,
+            _ => false,
+        }
+    }
+
+    /// How many windows differ from what is on disk.
+    pub fn changed_windows(&self) -> usize {
+        (0..self.edited.windows.len())
+            .filter(|&i| self.window_changed(i))
+            .count()
+    }
+}
+
+/// Write a draft's edits to `dir`, if the file there still holds what the
+/// draft was made from. The file keeps its `saved_at` (when the session was
+/// captured). Returns the path written.
+pub fn save_draft(dir: &Path, draft: &Draft) -> Result<PathBuf> {
+    let name = &draft.edited.name;
+    if let Some(why) = auto_layout(name) {
+        bail!("`{name}` is not saved from the editor: {why}");
+    }
+    let on_disk = store::load_in(dir, name)
+        .with_context(|| format!("`{name}` can no longer be read; edits not saved"))?;
+    if !same_layout(&on_disk, &draft.original) {
+        bail!("`{name}` was changed on disk since it was loaded; edits not saved (Discard, then edit again)");
+    }
+    store::save_in(dir, &draft.edited)
+}
+
+/// Name for a copy of `name` made at `stamp` (e.g. `20261113-101500`).
+pub fn copy_name(name: &str, stamp: &str) -> String {
+    let suffix = format!("-copy-{stamp}");
+    let keep = 64usize.saturating_sub(suffix.len());
+    let base: String = name.chars().take(keep).collect();
+    format!("{base}{suffix}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use encore::model::{Launch, SCHEMA};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new() -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let p = std::env::temp_dir().join(format!(
+                "encore-ui-test-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn layout(name: &str) -> Layout {
+        let w = |class: &str| WindowEntry {
+            class: class.into(),
+            initial_class: class.into(),
+            workspace_id: 1,
+            workspace_name: "1".into(),
+            launch: Launch {
+                argv: vec![class.into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        Layout {
+            schema: SCHEMA,
+            name: name.into(),
+            saved_at: chrono::Utc::now(),
+            monitors: Vec::new(),
+            windows: vec![w("kitty"), w("firefox")],
+        }
+    }
+
+    #[test]
+    fn commands_are_trimmed_and_empty_clears() {
+        assert_eq!(
+            normalize_command("  foot -e nvim \n"),
+            Some("foot -e nvim".into())
+        );
+        assert_eq!(normalize_command("   "), None);
+        assert_eq!(normalize_command(""), None);
+    }
+
+    #[test]
+    fn dirty_follows_the_edits_and_undoing_them_cleans() {
+        let mut d = Draft::new(layout("work"));
+        assert!(!d.is_dirty());
+        assert!(d.set_command(0, " foot "));
+        assert_eq!(d.edited.windows[0].launch.command.as_deref(), Some("foot"));
+        assert!(!d.set_command(0, "foot"), "same text is no change");
+        assert!(d.set_disabled(1, true));
+        assert!(d.is_dirty());
+        assert_eq!(d.changed_windows(), 2);
+        assert!(d.window_changed(0) && d.window_changed(1));
+        // Back to what is on disk: clean again.
+        d.set_command(0, "");
+        d.set_disabled(1, false);
+        assert!(!d.is_dirty());
+        assert_eq!(d.changed_windows(), 0);
+        // Out of range is ignored.
+        assert!(!d.set_command(9, "x") && !d.set_disabled(9, true));
+    }
+
+    #[test]
+    fn confirming_the_recorded_command_sets_no_override() {
+        let mut d = Draft::new(layout("work"));
+        let recorded = recorded_command(&d.edited.windows[0]).unwrap();
+        assert_eq!(recorded, "kitty");
+        assert!(!d.set_command(0, &format!(" {recorded} ")));
+        assert!(d.edited.windows[0].launch.command.is_none());
+        // With an override set, putting the recorded command back clears it.
+        d.set_command(0, "foot");
+        assert_eq!(recorded_command(&d.edited.windows[0]).unwrap(), "kitty");
+        assert!(d.set_command(0, "kitty"));
+        assert!(d.edited.windows[0].launch.command.is_none());
+    }
+
+    #[test]
+    fn save_writes_the_edits_and_keeps_saved_at() {
+        let tmp = TempDir::new();
+        let l = layout("work");
+        store::save_in(&tmp.0, &l).unwrap();
+        let mut d = Draft::new(store::load_in(&tmp.0, "work").unwrap());
+        d.set_command(0, "foot");
+        d.set_disabled(1, true);
+        save_draft(&tmp.0, &d).unwrap();
+        let back = store::load_in(&tmp.0, "work").unwrap();
+        assert_eq!(back.windows[0].launch.command.as_deref(), Some("foot"));
+        assert!(back.windows[1].disabled);
+        assert_eq!(back.saved_at, l.saved_at);
+        // Clearing the override writes it back as absent.
+        let mut d = Draft::new(back);
+        d.set_command(0, " ");
+        save_draft(&tmp.0, &d).unwrap();
+        assert!(store::load_in(&tmp.0, "work").unwrap().windows[0]
+            .launch
+            .command
+            .is_none());
+    }
+
+    #[test]
+    fn save_refuses_a_file_changed_or_removed_since_it_was_read() {
+        let tmp = TempDir::new();
+        store::save_in(&tmp.0, &layout("work")).unwrap();
+        let mut d = Draft::new(store::load_in(&tmp.0, "work").unwrap());
+        d.set_disabled(0, true);
+        // `encore save work` from a terminal in the meantime.
+        let newer = layout("work");
+        store::save_in(&tmp.0, &newer).unwrap();
+        let err = format!("{:#}", save_draft(&tmp.0, &d).unwrap_err());
+        assert!(err.contains("changed on disk"), "{err}");
+        assert!(!store::load_in(&tmp.0, "work").unwrap().windows[0].disabled);
+        // Deleted in the meantime: not recreated.
+        store::delete_in(&tmp.0, "work").unwrap();
+        assert!(save_draft(&tmp.0, &d).is_err());
+        assert!(store::load_in(&tmp.0, "work").is_err());
+    }
+
+    #[test]
+    fn auto_layouts_are_not_edited() {
+        assert!(auto_layout("last").is_some());
+        assert!(auto_layout("last-1").is_some() && auto_layout("last-3").is_some());
+        assert!(auto_layout("last-4").is_none() && auto_layout("work").is_none());
+        let tmp = TempDir::new();
+        store::save_in(&tmp.0, &layout("last")).unwrap();
+        let mut d = Draft::new(store::load_in(&tmp.0, "last").unwrap());
+        d.set_disabled(0, true);
+        assert!(save_draft(&tmp.0, &d).is_err());
+    }
+
+    #[test]
+    fn copy_names_are_valid() {
+        assert_eq!(
+            copy_name("last", "20261113-101500"),
+            "last-copy-20261113-101500"
+        );
+        let long = copy_name(&"x".repeat(64), "20261113-101500");
+        assert_eq!(long.len(), 64);
+        assert!(store::validate(&long).is_ok());
+    }
+}
