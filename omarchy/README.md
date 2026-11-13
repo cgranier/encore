@@ -109,6 +109,98 @@ logins in a row whose session died within a minute of the restore, it skips
 the restore, keeps the layout as `last-skipped`, and shows a notification.
 Skipping with `skip-restore` also keeps `last-skipped`.
 
+## Switching layouts from the Omarchy menu and the bar
+
+Two pieces, both thin wrappers around the CLI, so quick switching does not
+need the Encore window:
+
+- `encore-menu` lists the saved layouts in Omarchy's own menu (through
+  `omarchy-menu-select`, the picker Omarchy's own menus use) with "Save
+  current layout…" on top. Choosing a layout runs `encore restore <name>`
+  (only windows not open yet are launched), shows a notification when it is
+  done, and appends what it reported to `~/.local/state/encore/restore.log`.
+  The layout restored last has a ✓. "Save current layout…" asks for a name
+  and runs `encore save <name>`, asking first before it replaces a layout of
+  that name. Nothing is saved when the prompt is left empty or dismissed:
+  Omarchy's prompt cannot tell the two apart, and an accidental Escape should
+  not overwrite `last` (the watcher keeps `last` current anyway; type `last`
+  to save it by hand). `encore-menu restore` lists layouts only,
+  `encore-menu save` goes straight to the prompt.
+- The `cgranier.encore` bar widget shows the name of the layout restored
+  last (`encore restored`, read every 5 s), or an icon before any restore.
+  Click runs `encore-menu`; right click opens `encore-ui`.
+
+Omarchy has no way to add a list that is filled in at run time to its menu
+from user files (the menu's `provider`s are a fixed table in Omarchy's
+`Menu.qml`), so the menu gets one row, "Layouts", that runs `encore-menu`,
+and the list itself opens in the same menu as a picker.
+
+### Menu row
+
+With the package, `encore-menu` is in `/usr/bin`. From a source checkout:
+
+```
+install -Dm755 omarchy/encore-menu ~/.local/bin/encore-menu
+```
+
+Then add the row to `~/.config/omarchy/extensions/omarchy-menu.jsonc`, the
+file Omarchy reads menu additions from. That file is yours and may already
+hold rows, so do not overwrite it: open it
+
+```
+omarchy-launch-editor ~/.config/omarchy/extensions/omarchy-menu.jsonc
+```
+
+and paste the `"encore": {…}` line from
+`/usr/share/encore/omarchy/omarchy-menu.jsonc` (source checkout:
+`omarchy/omarchy-menu.jsonc`) inside the outer `{ }`, with a comma after
+the row before it. Only if the file does not exist yet, copy it instead:
+
+```
+install -Dm644 /usr/share/encore/omarchy/omarchy-menu.jsonc ~/.config/omarchy/extensions/omarchy-menu.jsonc
+```
+
+The shell picks up the change on save; `omarchy menu refresh` forces it.
+"Layouts" is then on the first page of the Omarchy menu, and these open the
+picker directly (the row's id and alias are menu routes):
+
+```
+omarchy menu summon encore
+encore-menu
+```
+
+The row hides itself while `encore-menu` is not on `PATH`. To file it under
+Trigger, rename its id to `trigger.encore` (then summon `trigger.encore`
+or the alias `layouts`).
+
+### Bar widget
+
+The plugin is a folder that Omarchy loads from `~/.config/omarchy/plugins/`.
+Copy it there (a copy, not a symlink: Omarchy refuses symlinks in plugins),
+check it, and put it on the bar:
+
+```
+cp -r /usr/share/encore/omarchy/cgranier.encore ~/.config/omarchy/plugins/
+omarchy plugin validate ~/.config/omarchy/plugins/cgranier.encore
+omarchy-shell shell rescanPlugins
+omarchy plugin enable cgranier.encore --section right
+```
+
+From a source checkout, copy `omarchy/cgranier.encore` instead. Move it with
+`omarchy bar move cgranier.encore --section <left|centerBegin|centerEnd|right>`,
+and take it off with `omarchy plugin disable cgranier.encore`. Copy it again
+after an upgrade that changes it; the shell reloads plugin files on save.
+
+The widget runs `encore restored` itself, without a login shell, so `encore`
+must be on the shell's own `PATH` (`/usr/bin` with the package). If it lives
+in `~/.local/bin` and the widget shows only its icon after a restore, point
+it at the binary; the click command can be changed the same way:
+
+```
+omarchy bar set cgranier.encore encoreCommand "$HOME/.local/bin/encore"
+omarchy bar set cgranier.encore menuCommand "encore-menu restore"
+```
+
 ## Keybindings
 
 Example for `~/.config/hypr/bindings.lua`:
@@ -116,4 +208,5 @@ Example for `~/.config/hypr/bindings.lua`:
 ```lua
 o.bind("SUPER + SHIFT + S", "Save session", "encore save")
 o.bind("SUPER + SHIFT + E", "Session manager", { launch = "encore-ui" })
+o.bind("SUPER + SHIFT + L", "Switch layout", "encore-menu")
 ```

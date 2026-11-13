@@ -784,6 +784,18 @@ pub fn restore(layout: &Layout, opts: &Options) -> Result<Report> {
         .ok()
         .map(|ms| ms.into_iter().map(|m| m.name).collect());
 
+    // The session is now on its way to this layout: tell `encore restored`
+    // (the bar widget) right away rather than after the fix-up wait. Best
+    // effort; a failed note must not stop the restore.
+    if !opts.dry_run {
+        if let Err(e) = crate::store::record_restored(&layout.name) {
+            eprintln!(
+                "encore: recording `{}` as restored failed: {e:#}",
+                layout.name
+            );
+        }
+    }
+
     // Entries that would be launched, in layout order.
     let mut candidates: Vec<&WindowEntry> = Vec::new();
     for w in &layout.windows {

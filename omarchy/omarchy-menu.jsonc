@@ -1,0 +1,15 @@
+{
+  // Encore's row for the Omarchy menu. Copy the "encore" line below into
+  // ~/.config/omarchy/extensions/omarchy-menu.jsonc, inside its outer { },
+  // next to any rows already there (do not replace that file: it is yours).
+  //
+  // It adds "Layouts" to the root of the menu. Choosing it runs encore-menu,
+  // which lists the saved layouts in the same menu to restore one, with
+  // "Save current layout…" on top. Because the row is an action with the id
+  // "encore", `omarchy menu summon encore` (or the alias `layouts`) runs it
+  // directly, which is what the bar widget and a keybinding can call.
+  //
+  // To file it under Trigger instead of the root, rename the id to
+  // "trigger.encore". The row hides itself while encore-menu is not on PATH.
+  "encore": {"icon":"󰕮","label":"Layouts","description":"Restore or save an Encore session layout","aliases":["layouts"],"when":"command -v encore-menu >/dev/null","action":"encore-menu"}
+}

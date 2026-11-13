@@ -1,0 +1,138 @@
+#!/bin/bash
+# Pick an Encore layout to restore, or save the current one, in Omarchy's
+# own menu (omarchy-menu-select / omarchy-menu-input). Run from the Omarchy
+# menu row in omarchy-menu.jsonc, the cgranier.encore bar widget, or a key.
+#
+#   encore-menu           list layouts, plus "Save current layout…"
+#   encore-menu restore   list layouts only
+#   encore-menu save      go straight to the name prompt
+#
+# Everything is done by the `encore` CLI on PATH; ENCORE overrides it.
+set -uo pipefail
+
+ENCORE=${ENCORE:-encore}
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}/encore"
+SAVE_ROW="Save current layout…"
+ICON_LAYOUT=$'\U000f056e'
+ICON_CURRENT="✓"
+ICON_SAVE=$'\U000f0193'
+
+notify() {
+  if command -v notify-send >/dev/null; then
+    notify-send -a Encore "$@" >/dev/null 2>&1
+  else
+    printf '%s\n' "$*" >&2
+  fi
+}
+
+die() {
+  notify -u critical "Encore" "$1"
+  exit 1
+}
+
+for tool in omarchy-menu-select omarchy-menu-input; do
+  command -v "$tool" >/dev/null || die "$tool not found: encore-menu needs Omarchy's menu."
+done
+command -v "$ENCORE" >/dev/null || die "The encore command was not found on PATH."
+
+valid_name() {
+  [[ $1 =~ ^[A-Za-z0-9_-]{1,64}$ ]]
+}
+
+# `encore list` rows: "<name>  <n> windows  <date> <time>". Names are
+# [A-Za-z0-9_-] only, so the first field is the name; anything else on the
+# output (the "no layouts saved" line) does not match and is dropped.
+# Prints "<name><TAB><n> windows, saved <when>" per layout, newest first.
+layouts() {
+  local line
+  "$ENCORE" list 2>/dev/null | while IFS= read -r line; do
+    if [[ $line =~ ^([A-Za-z0-9_-]+)[[:space:]]+([0-9]+)[[:space:]]+windows[[:space:]]+(.+)$ ]]; then
+      printf '%s\t%s windows, saved %s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}"
+    fi
+  done
+}
+
+layout_exists() {
+  local name
+  while IFS=$'\t' read -r name _; do
+    [[ $name == "$1" ]] && return 0
+  done < <(layouts)
+  return 1
+}
+
+restore() {
+  local name=$1 output status
+  notify -t 4000 "Restoring $name" "Launching the windows that are not open yet."
+  mkdir -p -m 700 "$STATE"
+  # Same log the login hook writes, so a menu restore can be looked into too.
+  output=$(
+    {
+      echo "=== $(date '+%F %T %z') encore restore $name (menu)"
+      "$ENCORE" restore "$name" 2>&1
+      echo "=== exit status $?"
+    } | tee -a "$STATE/restore.log"
+  )
+  status=$(sed -n 's/^=== exit status \([0-9]*\)$/\1/p' <<<"$output" | tail -n1)
+  # The second line is encore's summary: "launched N window(s) from `name`".
+  if [[ $status == 0 ]]; then
+    notify "Restored $name" "$(sed -n 2p <<<"$output")"
+  else
+    notify -u critical "Restore of $name had problems" \
+      "$(grep -v '^===' <<<"$output" | grep -E '^ *failed |[Ee]rror' | head -n 5)"
+  fi
+}
+
+save() {
+  local name output
+  name=$(omarchy-menu-input "Save layout as") || exit 0
+  # Trim the ends; a space inside is refused below, not silently dropped.
+  name=${name#"${name%%[![:space:]]*}"}
+  name=${name%"${name##*[![:space:]]}"}
+  [[ -n $name ]] || exit 0
+  valid_name "$name" || die "“$name” is not a layout name: use 1-64 letters, digits, - or _."
+  if layout_exists "$name"; then
+    [[ $(omarchy-menu-select "Replace $name?" "Replace" "Cancel") == "Replace" ]] || exit 0
+  fi
+  if output=$("$ENCORE" save "$name" 2>&1); then
+    notify "Saved $name" "$output"
+  else
+    die "Saving $name failed: $output"
+  fi
+}
+
+pick() {
+  local with_save=$1 current rows=() name detail selection icon
+  current=$("$ENCORE" restored 2>/dev/null)
+  (( with_save )) && rows+=("$ICON_SAVE"$'\t'"$SAVE_ROW")
+  while IFS=$'\t' read -r name detail; do
+    icon=$ICON_LAYOUT
+    [[ $name == "$current" ]] && icon=$ICON_CURRENT
+    rows+=("$icon"$'\t'"$name"$'\t'"$detail")
+  done < <(layouts)
+  if (( ${#rows[@]} == 0 )); then
+    notify "Encore" "No layouts saved yet."
+    exit 0
+  fi
+
+  selection=$(omarchy-menu-select "Layouts" "${rows[@]}") || exit 0
+  # A row with subtext comes back as "<label><TAB><subtext>".
+  name=${selection%%$'\t'*}
+  if [[ $name == "$SAVE_ROW" ]]; then
+    save
+  elif valid_name "$name"; then
+    restore "$name"
+  fi
+}
+
+case "${1:-}" in
+  "") pick 1 ;;
+  restore) pick 0 ;;
+  save) save ;;
+  -h | --help)
+    sed -n '2,10s/^# \{0,1\}//p' "$0"
+    ;;
+  *)
+    echo "Usage: encore-menu [restore|save]" >&2
+    exit 2
+    ;;
+esac
