@@ -17,3 +17,6 @@ serde.workspace = true
 gpui = "0.2.2"
 toml = "1"
 chrono.workspace = true
+serde_json.workspace = true
+# Already in the tree through gpui; the text field moves by grapheme.
+unicode-segmentation = "1"

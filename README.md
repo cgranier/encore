@@ -140,6 +140,24 @@ and `never_signal` / `signal_anyway` add entries to and drop entries from
 the built-in do-not-signal list of `encore prepare-exit` (see
 `omarchy/README.md`).
 
+The window (`encore-ui`) can edit a layout: per window, a launch command
+override (`launch.command`; empty, or the recorded command left as it is,
+means none) and the `disabled` flag. Edits are held in the window, marked
+unsaved, and written only by **Save edits**, and only if the file is still
+what was loaded (a layout saved from the CLI in the meantime is never
+overwritten; the save is refused). Restore is refused while the layout has
+unsaved edits, and closing the window with unsaved edits needs a second
+close. `last` and its backups are not edited in place: the watcher rewrites
+`last` from the live session (without the edits) within a minute, and the
+backups are replaced by copies of it. **Keep a copy** saves one under a new
+name that can be edited.
+
+Each window's row says how restore brings it back (its recorded command
+line, the override, the desktop entry, the app's new-window command, the
+browser's own session restore, or not at all: disabled, a later window of a
+shared process, no command) and the command that runs. The wording comes
+from `restore::method`, which restore's own skip decision is built on.
+
 ## CLI
 
 ```
@@ -175,8 +193,20 @@ encore prepare-exit [--dry-run] [--timeout s]
 - [x] live restore verified on Hyprland 0.56.2 (floating window, workspace,
       size and position honoured; quoting with `'` and `"` in args)
 - [x] GPUI window: layout list, per-workspace window view, save/restore
-- [ ] edit launch command / disable a window from the UI
-- [ ] theme hot-reload on `theme-set` (currently read at start and on Refresh)
+- [x] edit launch command / disable a window from the UI (not for `last`
+      and its backups, which the watcher rewrites; not yet exercised on a
+      live session)
+- [x] the UI shows how each window comes back and the command it runs
+      (not yet exercised on a live session)
+- [x] rename and delete (with a confirmation) layouts from the UI; a rename
+      never replaces an existing layout and keeps the name inside the file
+      in step (not yet exercised on a live session)
+- [x] the UI shows the report of the last restore it started (launched,
+      not launched and why, moved, failed, tiling, notes; not yet exercised
+      on a live session)
+- [x] theme hot-reload on `theme-set`: the window checks the theme's
+      `colors.toml` every 2 s and repaints when it changed (not yet
+      exercised with a real theme switch)
 - [x] Omarchy menu entry and bar widget (`encore-menu`, the `cgranier.encore`
       plugin; see [omarchy/README.md](omarchy/README.md); not yet exercised
       on a live session)
