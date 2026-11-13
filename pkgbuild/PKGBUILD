@@ -8,7 +8,10 @@
 # Add -d when Rust comes from rustup's installer rather than pacman, so
 # makepkg does not look for a `cargo` package.
 
-pkgname=encore
+# Not `encore`: the AUR has an unrelated package of that name (a TUI music
+# player, also /usr/bin/encore), and an AUR helper "upgrades" a local package
+# of the same name to it. The binaries keep their names, hence the conflict.
+pkgname=encore-session
 pkgver=0.1.0
 pkgrel=1
 pkgdesc='Session save and restore for Hyprland on Omarchy'
@@ -21,6 +24,7 @@ license=('MIT')
 # stat (util-linux, coreutils, both in base).
 depends=('glibc' 'libgcc' 'hyprland' 'libxcb' 'libxkbcommon' 'libxkbcommon-x11'
          'wayland' 'vulkan-icd-loader')
+conflicts=('encore')
 optdepends=('libnotify: notification when login restore is skipped')
 makedepends=('cargo')
 # The release profile already strips and runs thin LTO on the Rust code, so

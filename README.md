@@ -207,6 +207,12 @@ cd pkgbuild
 makepkg -fi          # add -d if Rust comes from rustup rather than pacman
 ```
 
+The package is called `encore-session`, not `encore`: the AUR has an
+unrelated `encore` (a music player with the same `/usr/bin/encore`), and an
+AUR helper replaces a local package of that name with it on the next
+upgrade. If that has happened (`encore save` complains about playlists),
+remove it with `sudo pacman -R encore` and install this package again.
+
 The package installs:
 
 ```
