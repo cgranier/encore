@@ -666,6 +666,36 @@ pub fn find_new_window(
         .map(|c| c.address.clone())
 }
 
+/// Whether a process already runs the program this entry was recorded
+/// from, given the executables of the live processes. Launching then most
+/// likely hands the window to that process (a single-instance app that
+/// outlived its windows, such as Nautilus for a few seconds after its last
+/// window closes, or a browser with only web app windows open), where the
+/// exec rules cannot reach it. Terminals start a process per window and are
+/// never handed off; with a command override the recorded program is not
+/// what runs.
+pub fn program_running<'a>(w: &WindowEntry, exes: impl IntoIterator<Item = &'a str>) -> bool {
+    if w.launch.terminal.is_some() || w.launch.command.is_some() {
+        return false;
+    }
+    let Some(recorded) = w.launch.argv.first().filter(|a| !a.is_empty()) else {
+        return false;
+    };
+    exes.into_iter().any(|e| same_exe(recorded, e))
+}
+
+/// The executables of the live processes, from `/proc`.
+fn live_exes() -> Vec<String> {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok())
+        .filter_map(read_exe)
+        .collect()
+}
+
 fn read_exe(pid: i32) -> Option<String> {
     fs::read_link(format!("/proc/{pid}/exe"))
         .ok()
@@ -881,7 +911,14 @@ pub fn restore(layout: &Layout, opts: &Options) -> Result<Report> {
         // after it maps, as before. A secondary window's command is always
         // handed off: to the process launched for the first window, or to
         // one already running (`--missing`).
-        let handed_off = leader.is_some() || w.secondary;
+        // So is a launch whose program is already running without a window
+        // for this entry: placed by exec rules alone, its window would show
+        // on the current workspace until the placement fallback moved it.
+        let already_running = leader.is_none()
+            && !w.secondary
+            && !opts.dry_run
+            && program_running(w, live_exes().iter().map(String::as_str));
+        let handed_off = leader.is_some() || w.secondary || already_running;
         let mut handoff_rule = None;
         if handed_off {
             if opts.dry_run {
@@ -909,11 +946,13 @@ pub fn restore(layout: &Layout, opts: &Options) -> Result<Report> {
                 // Handed off: check that the window came, and try once more
                 // if it did not. Not for a secondary window: it asked a
                 // running app for a window, which only takes long when the
-                // app is busy, and asking twice could open two.
+                // app is busy, and asking twice could open two. Nor when
+                // the hand-off is only likely (`already_running`): a new
+                // process may just be slow to show its window.
                 let want = Expect::of(w, false);
                 let secs = HANDOFF_WINDOW_TIMEOUT.as_secs();
                 let found = wait_for_window(&want, known, HANDOFF_WINDOW_TIMEOUT).is_some();
-                if !found && w.secondary {
+                if !found && (w.secondary || already_running) {
                     report.notes.push((
                         label(w),
                         format!("no window within {secs} s; not launched again, so that it cannot open twice"),
@@ -1628,6 +1667,35 @@ mod tests {
         let mut launched = all;
         launched[0] = false;
         assert_eq!(handoff_leader(&order, &launched, 2), None);
+    }
+
+    #[test]
+    fn a_running_program_means_a_handed_off_launch() {
+        let mut w = entry("org.gnome.Nautilus", "", 4, "4");
+        w.launch.argv = vec!["/usr/bin/nautilus".into(), "--gapplication-service".into()];
+        let live = ["/usr/lib/chromium/chromium", "/usr/bin/nautilus"];
+        assert!(program_running(&w, live));
+        assert!(!program_running(&w, ["/usr/bin/bash"]));
+        assert!(program_running(&w, ["/usr/bin/nautilus (deleted)"]));
+        // A bare recorded name is compared by file name.
+        w.launch.argv = vec!["nautilus".into()];
+        assert!(program_running(&w, live));
+        // Not with an override, for a terminal, or with nothing recorded.
+        w.launch.command = Some("nautilus -w".into());
+        assert!(!program_running(&w, live));
+        w.launch.command = None;
+        w.launch.argv.clear();
+        assert!(!program_running(&w, live));
+        let mut t = entry("Alacritty", "", 1, "1");
+        t.launch.argv = vec!["alacritty".into()];
+        t.launch.terminal = Some(crate::model::TerminalHint {
+            kind: crate::terminal::TerminalKind::Alacritty,
+            shell_cwd: None,
+            shell: None,
+            foreground: None,
+            relaunch_foreground: false,
+        });
+        assert!(!program_running(&t, ["/usr/bin/alacritty"]));
     }
 
     #[test]
