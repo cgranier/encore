@@ -4,6 +4,7 @@
 //! edited; edits are written back on an explicit Save (see [`edit`]).
 //! Colors follow the active Omarchy theme.
 
+mod describe;
 mod edit;
 mod text_input;
 
@@ -15,7 +16,7 @@ use gpui::{
     ElementId, Entity, FocusHandle, Focusable, FontWeight, Rgba, SharedString, Subscription,
     TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use text_input::{InputColors, InputEvent, TextInput};
 
@@ -114,6 +115,8 @@ struct Manager {
     /// Set by a close request refused for unsaved edits; a second one
     /// closes.
     close_warned: bool,
+    /// Rows showing their whole command, by layout name and window index.
+    expanded: HashSet<(String, usize)>,
     focus: FocusHandle,
     _input_events: Subscription,
 }
@@ -141,6 +144,7 @@ impl Manager {
             input,
             editing: None,
             close_warned: false,
+            expanded: HashSet::new(),
             focus: cx.focus_handle(),
             _input_events: sub,
         };
@@ -263,6 +267,16 @@ impl Manager {
                 self.set_status(format!("saved `{name}`"), true);
             }
             Err(e) => self.set_status(format!("save failed: {e:#}"), false),
+        }
+        cx.notify();
+    }
+
+    fn toggle_expanded(&mut self, i: usize, cx: &mut Context<Self>) {
+        if let Some(name) = self.selected_name() {
+            let key = (name, i);
+            if !self.expanded.remove(&key) {
+                self.expanded.insert(key);
+            }
         }
         cx.notify();
     }
@@ -618,6 +632,12 @@ impl Manager {
                             .text_xs()
                             .text_color(t.fg_dim)
                             .child(format!("Monitors: {monitors}")),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(t.fg_dim)
+                            .child("Restore launches only the windows below that are not already open; under each, how it comes back (click a command to see all of it)."),
                     ),
             )
             .when_some(auto, |d, why| {
@@ -677,12 +697,14 @@ impl Manager {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme;
-        let command = w
-            .shell_command()
-            .unwrap_or_else(|| "(no launch command recorded)".into());
-        let editing = self.editing.as_ref().is_some_and(|e| {
-            e.index == i && self.layouts.get(self.selected).map(|l| &l.name) == Some(&e.layout)
-        });
+        let how = describe::how(w);
+        let command = describe::command(w);
+        let name = self.selected_name().unwrap_or_default();
+        let editing = self
+            .editing
+            .as_ref()
+            .is_some_and(|e| e.index == i && e.layout == name);
+        let expanded = self.expanded.contains(&(name, i));
         let mut badges: Vec<&'static str> = Vec::new();
         if w.floating {
             badges.push("float");
@@ -692,15 +714,6 @@ impl Manager {
         }
         if w.fullscreen > 0 {
             badges.push("fullscreen");
-        }
-        if w.secondary {
-            badges.push("shared process");
-        }
-        if w.launch.command.is_some() {
-            badges.push("command override");
-        }
-        if w.disabled {
-            badges.push("disabled");
         }
         div()
             .flex()
@@ -761,12 +774,26 @@ impl Manager {
                         })
                     }),
             )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(if how.method.launched() {
+                        t.fg
+                    } else {
+                        t.yellow
+                    })
+                    .child(how.text),
+            )
             .when(!editing, |d| {
+                // Click to show the whole command, wrapped.
                 d.child(
                     div()
+                        .id(ElementId::NamedInteger("command".into(), i as u64))
                         .text_xs()
                         .text_color(t.fg_dim)
-                        .truncate()
+                        .cursor_pointer()
+                        .when(!expanded, |d| d.truncate())
+                        .on_click(cx.listener(move |this, _, _, cx| this.toggle_expanded(i, cx)))
                         .child(command),
                 )
             })

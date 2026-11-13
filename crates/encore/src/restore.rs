@@ -746,16 +746,125 @@ pub fn launches_late(w: &WindowEntry) -> bool {
 /// Why an entry is not launched, or `None` if it is. A secondary window is
 /// launched when it has a new-window command or a command override (see
 /// [`crate::new_window::relaunched`]); `encore watch` expects back the same
-/// windows (see [`crate::watch::launchable`]).
+/// windows (see [`crate::watch::launchable`]). The skip cases of
+/// [`method`].
 pub fn skip_reason(w: &WindowEntry) -> Option<&'static str> {
+    method(w).skip_reason()
+}
+
+/// How restore brings a window back, from the layout alone (whether the
+/// window is already open, which decides whether it is launched at all
+/// without `--all`, is up to the live session).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Method {
+    /// Not launched: `disabled` is set.
+    Disabled,
+    /// Not launched: a later normal window of a browser, which the
+    /// browser's own session restore brings back.
+    BrowserSession,
+    /// Not launched: a later window of another app's process, with no
+    /// new-window command and no override.
+    SharedProcess,
+    /// Not launched: nothing recorded to run.
+    NoCommand,
+    /// The user's `launch.command`, as it is.
+    Override,
+    /// The app's desktop entry (`launch.desktop` marked `relaunch`).
+    DesktopEntry,
+    /// The app's new-window command, once its first window is up.
+    NewWindow,
+    /// The terminal, opened in its shell's directory; `foreground` when
+    /// it also reruns the program that was in the foreground.
+    Terminal { foreground: bool },
+    /// The browser's first normal window; the browser's session restore
+    /// reopens its tabs and its other normal windows.
+    Browser,
+    /// A browser web app window (`--app=` or `--app-id=`).
+    WebApp,
+    /// The recorded command line, replayed.
+    Replay,
+}
+
+impl Method {
+    /// Why a window with this method is not launched, or `None` if it is.
+    pub fn skip_reason(self) -> Option<&'static str> {
+        match self {
+            Method::Disabled => Some("disabled"),
+            Method::BrowserSession | Method::SharedProcess => {
+                Some("shares a process with an earlier window")
+            }
+            Method::NoCommand => Some("no launch command recorded"),
+            _ => None,
+        }
+    }
+
+    pub fn launched(self) -> bool {
+        self.skip_reason().is_none()
+    }
+
+    /// A few plain words for the UI.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Method::Disabled => "not launched: disabled",
+            Method::BrowserSession => "not launched: the browser's session restore reopens it",
+            Method::SharedProcess => {
+                "not launched: shares a process with an earlier window, and the app has no new-window command"
+            }
+            Method::NoCommand => "not launched: no launch command recorded",
+            Method::Override => "runs your command override",
+            Method::DesktopEntry => "relaunched through its desktop entry",
+            Method::NewWindow => "asks the app for a new window once its first window is up",
+            Method::Terminal { foreground: false } => {
+                "terminal, reopened in its shell's directory"
+            }
+            Method::Terminal { foreground: true } => {
+                "terminal, reopened in its shell's directory with its program rerun"
+            }
+            Method::Browser => "browser; its session restore reopens the tabs",
+            Method::WebApp => "web app window",
+            Method::Replay => "replays the recorded command line",
+        }
+    }
+}
+
+/// How restore brings `w` back. Restore skips a window by
+/// [`Method::skip_reason`]; for the others, the method follows the same
+/// order as [`crate::model::Launch::shell_command_with_env`], which builds
+/// the command that runs.
+pub fn method(w: &WindowEntry) -> Method {
     if w.disabled {
-        Some("disabled")
-    } else if !crate::new_window::relaunched(w) {
-        Some("shares a process with an earlier window")
-    } else if w.shell_command().is_none() {
-        Some("no launch command recorded")
+        return Method::Disabled;
+    }
+    if !crate::new_window::relaunched(w) {
+        return match w.launch.browser {
+            Some(BrowserWindow::Normal) => Method::BrowserSession,
+            _ => Method::SharedProcess,
+        };
+    }
+    if w.shell_command().is_none() {
+        return Method::NoCommand;
+    }
+    let l = &w.launch;
+    if l.command.is_some() {
+        Method::Override
+    } else if l
+        .desktop
+        .as_ref()
+        .is_some_and(|d| d.relaunch && d.shell_command().is_some())
+    {
+        Method::DesktopEntry
+    } else if l.new_window.is_some() {
+        Method::NewWindow
+    } else if let Some(t) = &l.terminal {
+        Method::Terminal {
+            foreground: t.relaunch_foreground && t.foreground.is_some(),
+        }
     } else {
-        None
+        match l.browser {
+            Some(BrowserWindow::Normal) => Method::Browser,
+            Some(_) => Method::WebApp,
+            None => Method::Replay,
+        }
     }
 }
 
@@ -1643,6 +1752,204 @@ mod tests {
         // Restore and the watcher agree on what comes back.
         for w in [&first, &known, &unknown, &custom, &off] {
             assert_eq!(skip_reason(w).is_none(), crate::watch::launchable(w));
+        }
+    }
+
+    /// One window of every kind, with the method it should get.
+    fn method_cases() -> Vec<(&'static str, WindowEntry, Method)> {
+        use crate::desktop::{DesktopKind, DesktopLaunch};
+        use crate::model::{ForegroundProcess, TerminalHint};
+        use crate::terminal::TerminalKind;
+        let steam = DesktopLaunch {
+            kind: DesktopKind::SteamGame,
+            id: None,
+            file: None,
+            argv: vec!["steam".into(), "steam://rungameid/570".into()],
+            cwd: None,
+            terminal: false,
+            relaunch: true,
+        };
+        let term = |relaunch_foreground: bool, foreground: bool| {
+            let mut w = entry("Alacritty", "", 1, "1");
+            w.launch.argv = vec!["alacritty".into()];
+            w.launch.terminal = Some(TerminalHint {
+                kind: TerminalKind::Alacritty,
+                shell_cwd: Some("/home/u".into()),
+                shell: Some("bash".into()),
+                foreground: foreground.then(|| ForegroundProcess {
+                    name: "nvim".into(),
+                    argv: vec!["nvim".into()],
+                    cwd: None,
+                }),
+                relaunch_foreground,
+            });
+            w
+        };
+        let with = |mut w: WindowEntry, f: &dyn Fn(&mut WindowEntry)| {
+            f(&mut w);
+            w
+        };
+        let normal = browser_entry("chromium", 7, None);
+        let unknown = nautilus(5, 3, true, false);
+        vec![
+            ("plain", entry("kitty", "", 1, "1"), Method::Replay),
+            (
+                "no argv",
+                with(entry("foo", "", 1, "1"), &|w| w.launch.argv.clear()),
+                Method::NoCommand,
+            ),
+            (
+                "disabled wins over everything",
+                with(normal.clone(), &|w| {
+                    w.disabled = true;
+                    w.launch.command = Some("x".into());
+                }),
+                Method::Disabled,
+            ),
+            (
+                "override",
+                with(entry("kitty", "", 1, "1"), &|w| {
+                    w.launch.command = Some("foot".into())
+                }),
+                Method::Override,
+            ),
+            (
+                "override on a window with no argv",
+                with(entry("foo", "", 1, "1"), &|w| {
+                    w.launch.argv.clear();
+                    w.launch.command = Some("foo".into());
+                }),
+                Method::Override,
+            ),
+            (
+                "override wins over the desktop entry",
+                with(entry("steam_app_570", "", 1, "1"), &|w| {
+                    w.launch.desktop = Some(steam.clone());
+                    w.launch.command = Some("gamescope -- steam".into());
+                }),
+                Method::Override,
+            ),
+            (
+                "desktop entry",
+                with(entry("steam_app_570", "", 1, "1"), &|w| {
+                    w.launch.desktop = Some(steam.clone())
+                }),
+                Method::DesktopEntry,
+            ),
+            (
+                "desktop entry recorded for the UI only",
+                with(entry("steam_app_570", "", 1, "1"), &|w| {
+                    let mut d = steam.clone();
+                    d.relaunch = false;
+                    w.launch.desktop = Some(d);
+                }),
+                Method::Replay,
+            ),
+            (
+                "desktop entry with no command",
+                with(entry("steam_app_570", "", 1, "1"), &|w| {
+                    let mut d = steam.clone();
+                    d.argv.clear();
+                    w.launch.desktop = Some(d);
+                }),
+                Method::Replay,
+            ),
+            (
+                "first window of an app",
+                nautilus(5, 1, false, false),
+                Method::Replay,
+            ),
+            (
+                "new-window command",
+                nautilus(5, 2, true, true),
+                Method::NewWindow,
+            ),
+            (
+                "later window, no command",
+                unknown.clone(),
+                Method::SharedProcess,
+            ),
+            (
+                "later window with an override",
+                with(unknown, &|w| {
+                    w.launch.command = Some("nautilus -w /tmp".into())
+                }),
+                Method::Override,
+            ),
+            ("browser", normal.clone(), Method::Browser),
+            (
+                "second browser window",
+                with(normal, &|w| w.secondary = true),
+                Method::BrowserSession,
+            ),
+            (
+                "web app",
+                browser_entry("chrome-x.com__-Default", 7, Some("https://x.com/")),
+                Method::WebApp,
+            ),
+            (
+                "terminal",
+                term(false, true),
+                Method::Terminal { foreground: false },
+            ),
+            (
+                "terminal rerunning its program",
+                term(true, true),
+                Method::Terminal { foreground: true },
+            ),
+            (
+                "terminal allowed to rerun, nothing was running",
+                term(true, false),
+                Method::Terminal { foreground: false },
+            ),
+        ]
+    }
+
+    #[test]
+    fn method_names_how_each_window_comes_back() {
+        for (what, w, want) in method_cases() {
+            assert_eq!(method(&w), want, "{what}");
+        }
+    }
+
+    #[test]
+    fn method_agrees_with_what_restore_and_the_watcher_do() {
+        for (what, w, m) in method_cases() {
+            // The rule restore skipped by before `method` existed.
+            let skip = if w.disabled {
+                Some("disabled")
+            } else if !crate::new_window::relaunched(&w) {
+                Some("shares a process with an earlier window")
+            } else if w.shell_command().is_none() {
+                Some("no launch command recorded")
+            } else {
+                None
+            };
+            assert_eq!(skip_reason(&w), skip, "{what}");
+            assert_eq!(m.launched(), skip.is_none(), "{what}");
+            assert_eq!(m.launched(), crate::watch::launchable(&w), "{what}");
+            if m.launched() {
+                assert!(w.shell_command().is_some(), "{what}");
+            }
+            assert!(!m.describe().is_empty());
+        }
+    }
+
+    #[test]
+    fn method_matches_the_command_that_runs() {
+        for (what, w, m) in method_cases() {
+            let cmd = w.shell_command().unwrap_or_default();
+            match m {
+                Method::Override => assert_eq!(Some(&cmd), w.launch.command.as_ref(), "{what}"),
+                Method::DesktopEntry => assert_eq!(cmd, "steam steam://rungameid/570", "{what}"),
+                Method::NewWindow => assert!(cmd.ends_with("nautilus --new-window"), "{what}"),
+                Method::Terminal { foreground } => {
+                    assert_eq!(cmd.contains("nvim"), foreground, "{what}")
+                }
+                Method::WebApp => assert!(cmd.contains("--app="), "{what}"),
+                Method::Browser => assert!(!cmd.contains("--app"), "{what}"),
+                _ => {}
+            }
         }
     }
 

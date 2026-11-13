@@ -148,6 +148,12 @@ close. `last` and its backups are not edited in place: the watcher rewrites
 backups are replaced by copies of it. **Keep a copy** saves one under a new
 name that can be edited.
 
+Each window's row says how restore brings it back (its recorded command
+line, the override, the desktop entry, the app's new-window command, the
+browser's own session restore, or not at all: disabled, a later window of a
+shared process, no command) and the command that runs. The wording comes
+from `restore::method`, which restore's own skip decision is built on.
+
 ## CLI
 
 ```
@@ -175,6 +181,8 @@ encore watch [--debounce s]     keep `last` current; exits when Hyprland does
 - [x] edit launch command / disable a window from the UI (not for `last`
       and its backups, which the watcher rewrites; not yet exercised on a
       live session)
+- [x] the UI shows how each window comes back and the command it runs
+      (not yet exercised on a live session)
 - [ ] theme hot-reload on `theme-set` (currently read at start and on Refresh)
 - [ ] Omarchy menu entry and bar widget
 - [x] PKGBUILD + desktop file
