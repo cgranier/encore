@@ -168,7 +168,7 @@ encore watch [--debounce s]     keep `last` current; exits when Hyprland does
       cleanly from the power menu so they save their own state first
 - [x] mark Chromium-family profiles as cleanly exited before relaunch, so
       the browser restores its tabs without the "restore pages?" prompt
-      (not yet exercised across a real reboot)
+      (verified across a real reboot)
 - [x] relaunch through the desktop entry when the command line cannot be
       replayed (Steam, AppImages, Flatpaks; not yet exercised on a live
       session)
