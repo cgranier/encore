@@ -189,7 +189,9 @@ encore watch [--debounce s]     keep `last` current; exits when Hyprland does
 - [x] the UI shows the report of the last restore it started (launched,
       not launched and why, moved, failed, tiling, notes; not yet exercised
       on a live session)
-- [ ] theme hot-reload on `theme-set` (currently read at start and on Refresh)
+- [x] theme hot-reload on `theme-set`: the window checks the theme's
+      `colors.toml` every 2 s and repaints when it changed (not yet
+      exercised with a real theme switch)
 - [ ] Omarchy menu entry and bar widget
 - [x] PKGBUILD + desktop file
 - [ ] graceful quit before logout, reboot and shutdown: ask apps to close

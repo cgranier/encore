@@ -8,91 +8,21 @@ mod describe;
 mod edit;
 mod report;
 mod text_input;
+mod theme;
 
 use edit::Draft;
 use encore::model::{Layout, WindowEntry};
 use encore::{capture, restore, store};
 use gpui::{
-    div, prelude::*, px, rgb, size, AnyElement, App, Application, Bounds, ClickEvent, Context,
-    ElementId, Entity, FocusHandle, Focusable, FontWeight, Rgba, SharedString, Subscription,
+    div, prelude::*, px, size, AnyElement, App, Application, Bounds, ClickEvent, Context,
+    ElementId, Entity, FocusHandle, Focusable, FontWeight, SharedString, Subscription,
     TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
-use text_input::{InputColors, InputEvent, TextInput};
+use text_input::{InputEvent, TextInput};
+use theme::{Theme, ThemeWatch};
 
-#[derive(Clone, Copy)]
-struct Theme {
-    bg: Rgba,
-    bg_dark: Rgba,
-    bg_light: Rgba,
-    fg: Rgba,
-    fg_dim: Rgba,
-    fg_bright: Rgba,
-    accent: Rgba,
-    muted: Rgba,
-    selection: Rgba,
-    green: Rgba,
-    red: Rgba,
-    yellow: Rgba,
-}
-
-fn hex(v: &str) -> Option<Rgba> {
-    let h = v.trim_start_matches('#');
-    if h.len() != 6 {
-        return None;
-    }
-    u32::from_str_radix(h, 16).ok().map(rgb)
-}
-
-fn omarchy_theme_dir() -> PathBuf {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default();
-    home.join(".local/state/omarchy/current/theme")
-}
-
-impl Theme {
-    /// Read the active Omarchy theme's colors.toml; fall back to Tokyo Night.
-    fn load() -> Self {
-        let table: toml::Table = std::fs::read_to_string(omarchy_theme_dir().join("colors.toml"))
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or_default();
-        let get = |key: &str, fallback: u32| {
-            table
-                .get(key)
-                .and_then(|v| v.as_str())
-                .and_then(hex)
-                .unwrap_or(rgb(fallback))
-        };
-        Self {
-            bg: get("background", 0x1a1b26),
-            bg_dark: get("dark_background", 0x13141c),
-            bg_light: get("lighter_background", 0x24283b),
-            fg: get("foreground", 0xa9b1d6),
-            fg_dim: get("dark_foreground", 0x565f89),
-            fg_bright: get("bright_foreground", 0xc0caf5),
-            accent: get("accent", 0x7aa2f7),
-            muted: get("muted", 0x414868),
-            selection: get("selection", 0x292e42),
-            green: get("green", 0x9ece6a),
-            red: get("red", 0xf7768e),
-            yellow: get("yellow", 0xe0af68),
-        }
-    }
-
-    fn input_colors(&self) -> InputColors {
-        InputColors {
-            text: self.fg_bright,
-            placeholder: self.fg_dim,
-            cursor: self.accent,
-            selection: self.selection,
-        }
-    }
-}
-
-/// The window whose launch command is being edited.
+/// What the last restore from this window did.
 struct LastRestore {
     layout: String,
     /// Local time it ended, `HH:MM`.
@@ -112,6 +42,7 @@ enum Editing {
 
 struct Manager {
     theme: Theme,
+    theme_watch: ThemeWatch,
     layouts: Vec<Layout>,
     selected: usize,
     status: SharedString,
@@ -139,7 +70,11 @@ struct Manager {
 
 impl Manager {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let theme = Theme::load();
+        let mut theme_watch = ThemeWatch::default();
+        let theme = theme_watch
+            .check(theme::read_source())
+            .unwrap_or_else(Theme::fallback);
+        Self::follow_theme(cx);
         let input = cx.new(|cx| TextInput::new(theme.input_colors(), cx));
         let sub = cx.subscribe_in(
             &input,
@@ -151,6 +86,7 @@ impl Manager {
         );
         let mut m = Self {
             theme,
+            theme_watch,
             layouts: Vec::new(),
             selected: 0,
             status: "".into(),
@@ -259,14 +195,35 @@ impl Manager {
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
-        self.theme = Theme::load();
-        let colors = self.theme.input_colors();
+        self.check_theme(cx);
+        self.load_layouts();
+        cx.notify();
+    }
+
+    /// Repaint in the theme's colors if its file changed.
+    fn check_theme(&mut self, cx: &mut Context<Self>) {
+        let Some(theme) = self.theme_watch.check(theme::read_source()) else {
+            return;
+        };
+        self.theme = theme;
+        let colors = theme.input_colors();
         self.input.update(cx, |i, cx| {
             i.colors = colors;
             cx.notify();
         });
-        self.load_layouts();
         cx.notify();
+    }
+
+    /// Check the theme every [`theme::POLL`] for as long as the window is
+    /// open.
+    fn follow_theme(cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(theme::POLL).await;
+            if this.update(cx, |m, cx| m.check_theme(cx)).is_err() {
+                break;
+            }
+        })
+        .detach();
     }
 
     fn select(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
