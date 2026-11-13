@@ -56,6 +56,9 @@ enum Cmd {
     },
     /// List saved layouts
     List,
+    /// Print the name of the layout restored last (nothing if none was, or
+    /// it has been deleted since)
+    Restored,
     /// Delete a saved layout
     Delete { name: String },
     /// Print a layout as JSON (default: a fresh snapshot of the live session)
@@ -150,6 +153,11 @@ fn main() -> Result<()> {
                         .with_timezone(&chrono::Local)
                         .format("%Y-%m-%d %H:%M")
                 );
+            }
+        }
+        Cmd::Restored => {
+            if let Some(name) = store::restored() {
+                println!("{name}");
             }
         }
         Cmd::Delete { name } => {

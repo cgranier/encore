@@ -25,7 +25,7 @@ license=('MIT')
 depends=('glibc' 'libgcc' 'hyprland' 'libxcb' 'libxkbcommon' 'libxkbcommon-x11'
          'wayland' 'vulkan-icd-loader')
 conflicts=('encore')
-optdepends=('libnotify: notification when login restore is skipped')
+optdepends=('libnotify: notification when login restore is skipped, and encore-menu results')
 makedepends=('cargo')
 # The release profile already strips and runs thin LTO on the Rust code, so
 # there is nothing for a -debug package, and makepkg's C LTO flags only get in
@@ -74,6 +74,14 @@ package() {
 
   # Installed by the user with `omarchy hook install`, never by the package.
   install -Dm755 omarchy/post-boot-restore.sh "$pkgdir/usr/share/encore/omarchy/post-boot-restore.sh"
+  # The layout picker the Omarchy menu row and the bar widget run. On PATH,
+  # because the menu row and the widget call it by name.
+  install -Dm755 omarchy/encore-menu "$pkgdir/usr/bin/encore-menu"
+  # Copied into ~/.config/omarchy by the user (see omarchy/README.md): the
+  # menu row to merge into the menu extensions, and the bar widget plugin.
+  install -Dm644 omarchy/omarchy-menu.jsonc "$pkgdir/usr/share/encore/omarchy/omarchy-menu.jsonc"
+  install -Dm644 -t "$pkgdir/usr/share/encore/omarchy/cgranier.encore" \
+    omarchy/cgranier.encore/manifest.json omarchy/cgranier.encore/EncoreWidget.qml
   # Shipped, not enabled: `systemctl --user enable --now encore-watch.service`.
   install -Dm644 omarchy/encore-watch.service "$pkgdir/usr/lib/systemd/user/encore-watch.service"
 

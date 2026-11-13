@@ -11,7 +11,8 @@ and how they were launched, then puts them back.
 ```
 crates/encore      daemon + CLI (no GUI deps)
 crates/encore-ui   GPUI layout manager window, follows the Omarchy theme
-omarchy/           integration pieces: post-boot hook, watcher unit
+omarchy/           integration pieces: post-boot hook, watcher unit, menu
+                   row and picker (encore-menu), bar widget plugin
 pkgbuild/          Arch package: PKGBUILD, desktop file, icon
 ```
 
@@ -147,8 +148,11 @@ encore restore [name] [--dry-run] [--all] [--stagger ms] [--fixup s | --no-fixup
                                 after launching, windows that landed on the wrong
                                 workspace are moved for up to --fixup seconds, then
                                 the tiling of those workspaces is rebuilt (not with
-                                --no-arrange or --no-fixup)
+                                --no-arrange or --no-fixup); unless --dry-run, the
+                                name is recorded for `encore restored`
 encore list
+encore restored                 name of the layout restored last; prints nothing if
+                                none was, or it has been deleted since
 encore show [name]              JSON; with no name, a fresh live snapshot
 encore delete <name>
 encore watch [--debounce s]     keep `last` current; exits when Hyprland does
@@ -162,7 +166,9 @@ encore watch [--debounce s]     keep `last` current; exits when Hyprland does
 - [x] GPUI window: layout list, per-workspace window view, save/restore
 - [ ] edit launch command / disable a window from the UI
 - [ ] theme hot-reload on `theme-set` (currently read at start and on Refresh)
-- [ ] Omarchy menu entry and bar widget
+- [x] Omarchy menu entry and bar widget (`encore-menu`, the `cgranier.encore`
+      plugin; see [omarchy/README.md](omarchy/README.md); not yet exercised
+      on a live session)
 - [x] PKGBUILD + desktop file
 - [ ] graceful quit before logout, reboot and shutdown: ask apps to close
       cleanly from the power menu so they save their own state first
@@ -230,10 +236,13 @@ The package installs:
 ```
 /usr/bin/encore
 /usr/bin/encore-ui
+/usr/bin/encore-menu                             layout picker in the Omarchy menu
 /usr/share/applications/encore-ui.desktop        "Encore" in the app launcher
 /usr/share/icons/hicolor/scalable/apps/encore.svg
 /usr/lib/systemd/user/encore-watch.service       ExecStart=/usr/bin/encore watch
 /usr/share/encore/omarchy/post-boot-restore.sh   the login hook, to install yourself
+/usr/share/encore/omarchy/omarchy-menu.jsonc     Omarchy menu row, to merge yourself
+/usr/share/encore/omarchy/cgranier.encore/       bar widget plugin, to copy yourself
 /usr/share/doc/encore/                           this README and omarchy/README.md
 /usr/share/licenses/encore/LICENSE
 ```
@@ -249,7 +258,8 @@ systemctl --user enable --now encore-watch.service
 ```
 
 `omarchy hook install` copies the script, so run it again after an upgrade
-that changes it. Details in [omarchy/README.md](omarchy/README.md).
+that changes it. Details in [omarchy/README.md](omarchy/README.md), which
+also has the steps for the Omarchy menu row and the bar widget.
 
 ### Moving from a manual install to the package
 

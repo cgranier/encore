@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 1,
+  "id": "cgranier.encore",
+  "name": "Encore",
+  "version": "0.1.0",
+  "author": "Carlos Granier",
+  "license": "MIT",
+  "description": "Shows the Encore layout restored last; click to restore another layout or save the current one.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "EncoreWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Encore",
+    "description": "Name of the Encore layout restored last. Click: pick a layout to restore, or save the current one. Right-click: the Encore window.",
+    "category": "Compositor",
+    "aliases": ["encore", "layouts", "session"],
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "encoreCommand": "encore",
+      "menuCommand": "encore-menu",
+      "refreshIntervalSec": 5
+    },
+    "schema": [
+      { "key": "encoreCommand", "type": "string", "label": "Encore command", "defaultValue": "encore", "description": "Run as `<command> restored` to read the layout restored last." },
+      { "key": "menuCommand", "type": "string", "label": "Click runs", "defaultValue": "encore-menu", "description": "Shell command for a left click." },
+      { "key": "refreshIntervalSec", "type": "integer", "label": "Re-read every (seconds)", "defaultValue": 5, "min": 1, "max": 120, "step": 1 }
+    ]
+  }
+}

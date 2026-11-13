@@ -58,6 +58,38 @@ pub fn layouts_dir() -> PathBuf {
     state_dir().join("layouts")
 }
 
+/// File in the state dir that names the layout restored last, written by
+/// every restore that is not a dry run. `encore restored` prints it for the
+/// bar widget.
+pub const RESTORED: &str = "restored";
+
+/// Record `name` as the layout restored last.
+pub fn record_restored(name: &str) -> Result<()> {
+    record_restored_in(&state_dir(), name)
+}
+
+/// `record_restored` with the state dir passed in.
+pub fn record_restored_in(state: &Path, name: &str) -> Result<()> {
+    validate(name)?;
+    ensure_dir(state)?;
+    write_atomic(&state.join(RESTORED), format!("{name}\n").as_bytes())
+}
+
+/// The layout restored last, if one was recorded and it is still saved.
+pub fn restored() -> Option<String> {
+    restored_in(&state_dir())
+}
+
+/// `restored` with the state dir passed in (layouts live in its `layouts`).
+pub fn restored_in(state: &Path) -> Option<String> {
+    let text = fs::read_to_string(state.join(RESTORED)).ok()?;
+    let name = text.trim();
+    // A hand-edited or foreign file must not name a path outside the store,
+    // and a layout deleted since is no longer one to show.
+    let path = path_in(&state.join("layouts"), name).ok()?;
+    path.is_file().then(|| name.to_string())
+}
+
 /// Create `dir` (and parents) private to the user if it does not exist.
 pub fn ensure_dir(dir: &Path) -> Result<()> {
     DirBuilder::new()
@@ -375,6 +407,41 @@ mod tests {
         let back = load_in(&dir, "work").unwrap();
         assert_eq!(back.name, "work");
         assert_eq!(back.windows.len(), 2);
+    }
+
+    #[test]
+    fn restored_names_the_last_recorded_layout_while_it_is_saved() {
+        let tmp = TempDir::new();
+        let state = tmp.path();
+        let layouts = state.join("layouts");
+        // Nothing recorded yet, and no state dir at all.
+        assert_eq!(restored_in(state), None);
+        save_in(&layouts, &layout("work", &["kitty"])).unwrap();
+        save_in(&layouts, &layout("play", &["kitty"])).unwrap();
+        record_restored_in(state, "work").unwrap();
+        assert_eq!(restored_in(state).as_deref(), Some("work"));
+        assert_eq!(mode(&state.join(RESTORED)), 0o600);
+        assert!(tmp_files(state).is_empty());
+        // The newest record wins.
+        record_restored_in(state, "play").unwrap();
+        assert_eq!(restored_in(state).as_deref(), Some("play"));
+        // A layout deleted since is not shown.
+        delete_in(&layouts, "play").unwrap();
+        assert_eq!(restored_in(state), None);
+    }
+
+    #[test]
+    fn restored_refuses_bad_names() {
+        let tmp = TempDir::new();
+        let state = tmp.path();
+        assert!(record_restored_in(state, "../x").is_err());
+        assert!(!state.join(RESTORED).exists());
+        // A foreign file naming a path outside the store is ignored.
+        save_in(&state.join("layouts"), &layout("work", &["kitty"])).unwrap();
+        fs::write(state.join(RESTORED), "../layouts/work\n").unwrap();
+        assert_eq!(restored_in(state), None);
+        fs::write(state.join(RESTORED), "").unwrap();
+        assert_eq!(restored_in(state), None);
     }
 
     #[test]
