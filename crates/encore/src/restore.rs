@@ -111,7 +111,18 @@ pub struct Report {
     pub profiles_marked: Vec<(String, String)>,
 }
 
-/// How often the placement fallback polls the client list.
+/// Progress events emitted by [`restore_with_progress`] so callers (like
+/// `encore-ui`) can show live progress instead of blocking silently.
+#[derive(Debug, Clone)]
+pub enum RestoreEvent {
+    Launching { index: usize, total: usize, label: String },
+    WaitingHandoff { label: String },
+    Fixup { pending: usize },
+    Arranging { workspaces: usize },
+}
+
+/// How often the placement fallback polls the client list if the event socket
+/// is unavailable.
 const FIXUP_POLL: Duration = Duration::from_millis(300);
 /// Pause before rebuilding the tiling, for windows that just mapped.
 const ARRANGE_SETTLE: Duration = Duration::from_millis(500);
@@ -548,39 +559,39 @@ pub fn correspond(pending: &[Pending], before: &[Client], now: &[Client]) -> Vec
     let mut handled = vec![false; fresh.len()];
     let mut out = Vec::new();
 
-    let pick = |used: &[bool], c: &Client, in_place: bool| -> Option<usize> {
-        let ok = |p: &Pending| {
-            same_class(&p.class, &p.initial_class, c)
-                && (!in_place || on_workspace(p.workspace_id, &p.workspace_name, c))
-        };
-        let free = |i: &usize| !used[*i] && ok(&pending[*i]);
-        (0..pending.len())
-            .filter(free)
-            .find(|i| !pending[*i].title.is_empty() && pending[*i].title == c.title)
-            .or_else(|| (0..pending.len()).find(free))
+    // Two-pass matching per placement tier: match exact class+title across all
+    // fresh windows before falling back to class-only, so a window with an
+    // unrelated title never steals an entry whose exact-title match comes later.
+    let pick_pass = |used: &[bool], c: &Client, in_place: bool, exact_title: bool| -> Option<usize> {
+        (0..pending.len()).find(|&i| {
+            !used[i]
+                && same_class(&pending[i].class, &pending[i].initial_class, c)
+                && (!in_place || on_workspace(pending[i].workspace_id, &pending[i].workspace_name, c))
+                && (!exact_title || (!pending[i].title.is_empty() && pending[i].title == c.title))
+        })
     };
 
-    for (k, c) in fresh.iter().enumerate() {
-        if let Some(i) = pick(&used, c, true) {
-            used[i] = true;
-            handled[k] = true;
-            out.push(Placement::InPlace {
-                pending: i,
-                address: c.address.clone(),
-            });
-        }
-    }
-    for (k, c) in fresh.iter().enumerate() {
-        if handled[k] {
-            continue;
-        }
-        if let Some(i) = pick(&used, c, false) {
-            used[i] = true;
-            out.push(Placement::Move {
-                pending: i,
-                address: c.address.clone(),
-                workspace: pending[i].selector.clone(),
-            });
+    for (in_place, exact_title) in [(true, true), (true, false), (false, true), (false, false)] {
+        for (k, c) in fresh.iter().enumerate() {
+            if handled[k] {
+                continue;
+            }
+            if let Some(i) = pick_pass(&used, c, in_place, exact_title) {
+                used[i] = true;
+                handled[k] = true;
+                if in_place {
+                    out.push(Placement::InPlace {
+                        pending: i,
+                        address: c.address.clone(),
+                    });
+                } else {
+                    out.push(Placement::Move {
+                        pending: i,
+                        address: c.address.clone(),
+                        workspace: pending[i].selector.clone(),
+                    });
+                }
+            }
         }
     }
     out
@@ -702,12 +713,61 @@ fn read_exe(pid: i32) -> Option<String> {
         .map(|p| p.to_string_lossy().into_owned())
 }
 
-/// Poll for up to `timeout` for a new window like `want`. A window found is
-/// added to `known`, so that it is not taken for another entry's.
+/// Event-driven waiter on Hyprland's `.socket2.sock` that wakes immediately
+/// when windows open, move, or retitle, falling back to `thread::sleep` when
+/// the event socket is unavailable.
+struct WindowWaiter {
+    events: Option<hypr::Events>,
+    poll: Duration,
+}
+
+impl WindowWaiter {
+    fn new(poll: Duration) -> Self {
+        Self {
+            events: hypr::Events::connect(poll).ok(),
+            poll,
+        }
+    }
+
+    /// Block until a relevant window event arrives or `max_wait` elapses.
+    fn wait_until(&mut self, deadline: Instant) {
+        let now = Instant::now();
+        if now >= deadline {
+            return;
+        }
+        let step = self.poll.min(deadline - now);
+        if let Some(ev) = self.events.as_mut() {
+            let _ = ev.set_timeout(step);
+            while Instant::now() < deadline {
+                match ev.next() {
+                    Some(Ok(e)) => {
+                        if matches!(
+                            e.name.as_str(),
+                            "openwindow" | "movewindow" | "movewindowv2" | "windowtitle" | "windowtitlev2" | hypr::TICK
+                        ) {
+                            return;
+                        }
+                    }
+                    _ => {
+                        self.events = None;
+                        break;
+                    }
+                }
+            }
+        } else {
+            thread::sleep(step);
+        }
+    }
+}
+
+/// Wait for up to `timeout` for a new window like `want` using Hyprland's
+/// event socket. A window found is added to `known`, so that it is not taken
+/// for another entry's.
 fn wait_for_window(
     want: &Expect,
     known: &mut HashSet<String>,
     timeout: Duration,
+    waiter: &mut WindowWaiter,
 ) -> Option<String> {
     let deadline = Instant::now() + timeout;
     loop {
@@ -720,7 +780,7 @@ fn wait_for_window(
         if Instant::now() >= deadline {
             return None;
         }
-        thread::sleep(HANDOFF_POLL);
+        waiter.wait_until(deadline);
     }
 }
 
@@ -869,6 +929,14 @@ pub fn method(w: &WindowEntry) -> Method {
 }
 
 pub fn restore(layout: &Layout, opts: &Options) -> Result<Report> {
+    restore_with_progress(layout, opts, |_| {})
+}
+
+pub fn restore_with_progress(
+    layout: &Layout,
+    opts: &Options,
+    mut on_progress: impl FnMut(RestoreEvent),
+) -> Result<Report> {
     // Keep `encore watch` from autosaving while windows are still mapping.
     let _guard = if opts.dry_run {
         None
@@ -889,9 +957,12 @@ pub fn restore(layout: &Layout, opts: &Options) -> Result<Report> {
     } else {
         None
     };
-    let connected: Option<Vec<String>> = hypr::monitors()
-        .ok()
-        .map(|ms| ms.into_iter().map(|m| m.name).collect());
+    let live_monitors: Vec<hypr::Monitor> = hypr::monitors().unwrap_or_default();
+    let connected: Option<Vec<String>> = (!live_monitors.is_empty())
+        .then(|| live_monitors.iter().map(|m| m.name.clone()).collect());
+    let fresh_session = baseline
+        .as_ref()
+        .is_some_and(|cs| cs.iter().all(|c| !c.mapped));
 
     // The session is now on its way to this layout: tell `encore restored`
     // (the bar widget) right away rather than after the fix-up wait. Best
@@ -937,8 +1008,32 @@ pub fn restore(layout: &Layout, opts: &Options) -> Result<Report> {
         candidates = keep;
     }
 
-    candidates.sort_by_key(|w| launches_late(w));
+    // Snapshot live executables once when non-terminal candidates might hand
+    // off to an already-running process (e.g. Omarchy's prewarmed Chrome).
+    let initial_exes: Vec<String> = if !opts.dry_run
+        && candidates
+            .iter()
+            .any(|w| !w.secondary && w.launch.terminal.is_none() && w.launch.command.is_none())
+    {
+        live_exes()
+    } else {
+        Vec::new()
+    };
+    // Launch independent non-running apps first, then already-running apps
+    // (which wait on a hand-off), then late apps (web apps, secondary windows).
+    candidates.sort_by_key(|w| {
+        let late = launches_late(w);
+        let running = !late
+            && !opts.dry_run
+            && program_running(w, initial_exes.iter().map(String::as_str));
+        (late, running)
+    });
     let mut clean_exit = CleanExit::new(&candidates, &mut report);
+    let mut waiter = if opts.dry_run {
+        None
+    } else {
+        Some(WindowWaiter::new(HANDOFF_POLL))
+    };
 
     // Windows that are not the window of a launch: those open before it,
     // and those already found for one. `None` (dry run, or the client list
@@ -956,21 +1051,30 @@ pub fn restore(layout: &Layout, opts: &Options) -> Result<Report> {
             })
     };
     let mut launched: Vec<&WindowEntry> = Vec::new();
+    // Entries whose window was already discovered or already timed out during
+    // a hand-off wait, so `fix_placement` does not wait for them a second time.
+    let mut skip_fixup: HashSet<usize> = HashSet::new();
     // Per candidate: launched, and its process known to be up.
     let mut started = vec![false; candidates.len()];
     let mut up = vec![false; candidates.len()];
+    let total = candidates.len();
     for k in 0..candidates.len() {
         let w = candidates[k];
-        let Some(cmd) = w.shell_command() else {
+        let Some(cmd) = (if opts.dry_run {
+            w.shell_command()
+        } else {
+            w.restore_command()
+        }) else {
             continue;
         };
-        let effects = match effects_for(w, &layout.monitors, connected.as_deref()) {
+        let mut effects = match effects_for(w, &layout.monitors, connected.as_deref()) {
             Ok(e) => e,
             Err(why) => {
                 report.failed.push((label(w), why));
                 continue;
             }
         };
+        clamp_floating_effects(&mut effects, w, &live_monitors);
         let rules = exec_rules(&effects);
         clean_exit.before_launch(w, opts.dry_run, &mut report);
         let leader = handoff_leader(&candidates, &started, k);
@@ -978,15 +1082,25 @@ pub fn restore(layout: &Layout, opts: &Options) -> Result<Report> {
         if let Some(j) = leader {
             if opts.dry_run {
                 println!("# after a window of {} has appeared", label(candidates[j]));
-            } else if let (false, Some(known)) = (up[j], known.as_mut()) {
+            } else if let (false, Some(known), Some(waiter)) =
+                (up[j], known.as_mut(), waiter.as_mut())
+            {
+                on_progress(RestoreEvent::WaitingHandoff {
+                    label: label(candidates[j]),
+                });
                 leader_just_up = true;
-                if wait_for_window(
+                if let Some(addr) = wait_for_window(
                     &Expect::of(candidates[j], true),
                     known,
                     HANDOFF_READY_TIMEOUT,
-                )
-                .is_none()
-                {
+                    waiter,
+                ) {
+                    let entry_idx = index_of(layout, candidates[j]);
+                    if !assigned.iter().any(|(e, _)| *e == entry_idx) {
+                        assigned.push((entry_idx, addr));
+                        skip_fixup.insert(entry_idx);
+                    }
+                } else {
                     report.notes.push((
                         label(w),
                         format!(
@@ -1035,10 +1149,15 @@ pub fn restore(layout: &Layout, opts: &Options) -> Result<Report> {
         // So is a launch whose program is already running without a window
         // for this entry: placed by exec rules alone, its window would show
         // on the current workspace until the placement fallback moved it.
-        let already_running = leader.is_none()
+        let needs_running_check = leader.is_none()
             && !w.secondary
             && !opts.dry_run
-            && program_running(w, live_exes().iter().map(String::as_str));
+            && w.launch.terminal.is_none()
+            && w.launch.command.is_none()
+            && w.launch.argv.first().is_some_and(|a| !a.is_empty());
+        let already_running = needs_running_check
+            && (program_running(w, initial_exes.iter().map(String::as_str))
+                || program_running(w, live_exes().iter().map(String::as_str)));
         let handed_off = leader.is_some() || w.secondary || already_running;
         let mut handoff_rule = None;
         if handed_off {
@@ -1056,6 +1175,11 @@ pub fn restore(layout: &Layout, opts: &Options) -> Result<Report> {
                 }
             }
         }
+        on_progress(RestoreEvent::Launching {
+            index: k + 1,
+            total,
+            label: label(w),
+        });
         if opts.dry_run {
             println!("exec [{rules}] {cmd}");
         } else {
@@ -1063,7 +1187,10 @@ pub fn restore(layout: &Layout, opts: &Options) -> Result<Report> {
                 report.failed.push((label(w), format!("{e:#}")));
                 continue;
             }
-            if let (true, Some(known)) = (handed_off, known.as_mut()) {
+            let mut waited_for_handoff = false;
+            if let (true, Some(known), Some(waiter)) = (handed_off, known.as_mut(), waiter.as_mut())
+            {
+                waited_for_handoff = true;
                 // Handed off: check that the window came, and try once more
                 // if it did not. Not for a secondary window: it asked a
                 // running app for a window, which only takes long when the
@@ -1075,23 +1202,26 @@ pub fn restore(layout: &Layout, opts: &Options) -> Result<Report> {
                 // that race.
                 let want = Expect::of(w, false);
                 let secs = HANDOFF_WINDOW_TIMEOUT.as_secs();
-                let found = wait_for_window(&want, known, HANDOFF_WINDOW_TIMEOUT).is_some();
+                let mut found_addr =
+                    wait_for_window(&want, known, HANDOFF_WINDOW_TIMEOUT, waiter);
                 let no_retry = w.secondary || (already_running && w.launch.browser.is_none());
-                if !found && no_retry {
+                if found_addr.is_none() && no_retry {
                     report.notes.push((
                         label(w),
                         format!("no window within {secs} s; not launched again, so that it cannot open twice"),
                     ));
-                } else if !found {
-                    let again = hypr::exec_with_rules(&rules, &cmd)
-                        .map(|()| wait_for_window(&want, known, HANDOFF_WINDOW_TIMEOUT).is_some());
+                } else if found_addr.is_none() {
+                    let again = hypr::exec_with_rules(&rules, &cmd).map(|()| {
+                        wait_for_window(&want, known, HANDOFF_WINDOW_TIMEOUT, waiter)
+                    });
                     report.notes.push((
                         label(w),
                         match again {
-                            Ok(true) => {
+                            Ok(Some(addr)) => {
+                                found_addr = Some(addr);
                                 format!("no window within {secs} s; launched again, which worked")
                             }
-                            Ok(false) => format!(
+                            Ok(None) => format!(
                                 "no window within {secs} s; launched again, still no window after {secs} s"
                             ),
                             Err(e) => format!(
@@ -1099,6 +1229,20 @@ pub fn restore(layout: &Layout, opts: &Options) -> Result<Report> {
                             ),
                         },
                     ));
+                }
+                let entry_idx = index_of(layout, w);
+                if let Some(addr) = found_addr {
+                    // Only skip fixup when the temporary rule placed it (or if
+                    // it landed on its target workspace); otherwise let fixup
+                    // move it without re-waiting for already-timed-out entries.
+                    if handoff_rule.is_some() {
+                        assigned.push((entry_idx, addr));
+                        skip_fixup.insert(entry_idx);
+                    }
+                } else {
+                    // Already waited 10-20s with no window; don't burn another
+                    // 20s in fix_placement waiting for the same missing window.
+                    skip_fixup.insert(entry_idx);
                 }
                 up[k] = true;
             }
@@ -1113,7 +1257,9 @@ pub fn restore(layout: &Layout, opts: &Options) -> Result<Report> {
                     ));
                 }
             }
-            thread::sleep(opts.stagger);
+            if !waited_for_handoff && k + 1 < candidates.len() && !opts.stagger.is_zero() {
+                thread::sleep(opts.stagger);
+            }
         }
         started[k] = true;
         report.launched.push(label(w));
@@ -1121,7 +1267,17 @@ pub fn restore(layout: &Layout, opts: &Options) -> Result<Report> {
     }
 
     if let (true, Some(before)) = (fixup_wanted, baseline) {
-        let resolved = fix_placement(layout, &launched, before, opts.fixup, &mut report);
+        let resolved = fix_placement(
+            layout,
+            &launched,
+            &skip_fixup,
+            before,
+            &live_monitors,
+            opts.fixup,
+            waiter.as_mut(),
+            &mut on_progress,
+            &mut report,
+        );
         if opts.arrange && !launched.is_empty() {
             assigned.extend(resolved);
             arrange(
@@ -1129,11 +1285,85 @@ pub fn restore(layout: &Layout, opts: &Options) -> Result<Report> {
                 &launched,
                 &assigned,
                 opts.arrange_on_screen,
+                &mut on_progress,
                 &mut report,
             );
         }
     }
+    if fresh_session && !opts.dry_run && !launched.is_empty() {
+        restore_active_workspaces(layout, &live_monitors);
+    }
     Ok(report)
+}
+
+/// Clamp floating window `Move` coordinates so a window saved on a larger or
+/// differently scaled monitor is not placed off-screen on the live monitor.
+fn clamp_floating_effects(
+    effects: &mut [Effect],
+    w: &WindowEntry,
+    live_monitors: &[hypr::Monitor],
+) {
+    if !w.floating {
+        return;
+    }
+    let Some(m) = live_monitors.iter().find(|m| m.name == w.monitor) else {
+        return;
+    };
+    let box_m = monitor_box(m);
+    let max_w = (box_m.w as i32).max(1);
+    let max_h = (box_m.h as i32).max(1);
+    let win_w = w.size[0].clamp(1, max_w);
+    let win_h = w.size[1].clamp(1, max_h);
+    for e in effects.iter_mut() {
+        match e {
+            Effect::Size(sw, sh) => {
+                *sw = (*sw).clamp(1, max_w);
+                *sh = (*sh).clamp(1, max_h);
+            }
+            Effect::Move(x, y) => {
+                *x = (*x).clamp(0, (max_w - win_w).max(0));
+                *y = (*y).clamp(0, (max_h - win_h).max(0));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Restore the active workspace per connected monitor (and focus the saved
+/// focused monitor) after a fresh-session restore.
+fn restore_active_workspaces(layout: &Layout, live_monitors: &[hypr::Monitor]) {
+    let mut focused_mon: Option<&str> = None;
+    for saved in &layout.monitors {
+        if !live_monitors.iter().any(|m| m.name == saved.name) {
+            continue;
+        }
+        let sel = match (saved.active_workspace_id, saved.active_workspace_name.as_deref()) {
+            (Some(id), _) if id >= 0 => Some(id.to_string()),
+            (Some(id), Some(name)) if (-99..=-2).contains(&id) => {
+                if name.starts_with("special:") {
+                    Some(name.to_string())
+                } else {
+                    Some(format!("special:{name}"))
+                }
+            }
+            (Some(_), Some(name)) if !name.is_empty() => Some(format!("name:{name}")),
+            _ => None,
+        };
+        if let Some(ws) = sel {
+            if live_monitors.len() > 1 {
+                let _ = hypr::focus_monitor(&saved.name);
+            }
+            let _ = hypr::focus_workspace(&ws);
+            if saved.focused {
+                focused_mon = Some(&saved.name);
+            }
+        }
+    }
+    if live_monitors.len() > 1 {
+        if let Some(m) = focused_mon {
+            let _ = hypr::focus_monitor(m);
+        }
+    }
 }
 
 /// Marks the profiles of each browser user-data directory as cleanly exited
@@ -1144,6 +1374,9 @@ struct CleanExit {
     /// `None` when turned off in the config, or nothing to do.
     config_home: Option<PathBuf>,
     done: HashSet<PathBuf>,
+    /// Cached snapshot of running Chromium-family browser processes so we
+    /// scan `/proc` once instead of twice per user-data directory.
+    procs: Option<Vec<(i32, Vec<String>, Option<String>)>>,
 }
 
 impl CleanExit {
@@ -1164,6 +1397,7 @@ impl CleanExit {
         Self {
             config_home,
             done: HashSet::new(),
+            procs: None,
         }
     }
 
@@ -1181,13 +1415,16 @@ impl CleanExit {
         if !self.done.insert(dir.clone()) {
             return;
         }
+        let procs = self
+            .procs
+            .get_or_insert_with(crate::profile::live_browser_processes);
         // The browser is already up (`--missing`, or a web app of a running
         // browser): nothing to do, and nothing to report.
-        if crate::profile::browser_running(&dir, home) {
+        if crate::profile::process_using(&dir, procs, home).is_some() {
             return;
         }
         let program = argv.first().map(String::as_str).unwrap_or("");
-        match crate::profile::mark_clean_exit(&dir, program, home, dry_run) {
+        match crate::profile::mark_clean_exit_with_procs(&dir, program, home, procs, dry_run) {
             Err(why) => report.notes.push((label(w), why)),
             Ok(outcomes) => {
                 for o in outcomes {
@@ -1226,11 +1463,16 @@ fn index_of(layout: &Layout, w: &WindowEntry) -> usize {
 /// other windows that its own session restore reopens, or an app's that it
 /// reopened by itself). Returns the window found for each entry, as (entry
 /// index, address).
+#[allow(clippy::too_many_arguments)]
 fn fix_placement(
     layout: &Layout,
     launched: &[&WindowEntry],
+    skip_fixup: &HashSet<usize>,
     before: Vec<Client>,
+    live_monitors: &[hypr::Monitor],
     timeout: Duration,
+    waiter: Option<&mut WindowWaiter>,
+    on_progress: &mut impl FnMut(RestoreEvent),
     report: &mut Report,
 ) -> Vec<(usize, String)> {
     let launched_pids: HashSet<i32> = launched.iter().map(|w| w.pid).filter(|p| *p > 0).collect();
@@ -1245,10 +1487,14 @@ fn fix_placement(
                 && !launched.iter().any(|l| std::ptr::eq(*l, *w))
         }));
     for w in expected {
+        let entry = index_of(layout, w);
+        if skip_fixup.contains(&entry) {
+            continue;
+        }
         // Entries whose selector fails were reported when launching.
         if let Ok(selector) = workspace_selector(w) {
             pending.push(Pending {
-                entry: index_of(layout, w),
+                entry,
                 label: label(w),
                 class: w.class.clone(),
                 initial_class: w.initial_class.clone(),
@@ -1259,6 +1505,14 @@ fn fix_placement(
             });
         }
     }
+    if pending.is_empty() {
+        return Vec::new();
+    }
+    on_progress(RestoreEvent::Fixup {
+        pending: pending.len(),
+    });
+    let connected: Option<Vec<String>> = (!live_monitors.is_empty())
+        .then(|| live_monitors.iter().map(|m| m.name.clone()).collect());
 
     // Last move error per pending entry. A failed move leaves the entry
     // pending: the window may have been a splash screen that closed before
@@ -1266,9 +1520,23 @@ fn fix_placement(
     let mut errors: Vec<Option<String>> = vec![None; pending.len()];
     let mut resolved = Vec::new();
     let mut seen = before;
+    let mut fallback_waiter = if waiter.is_none() {
+        Some(WindowWaiter::new(FIXUP_POLL))
+    } else {
+        None
+    };
+    let mut waiter = waiter.or(fallback_waiter.as_mut());
     let deadline = Instant::now() + timeout;
+    let mut first_pass = true;
     while !pending.is_empty() && Instant::now() < deadline {
-        thread::sleep(FIXUP_POLL);
+        if !first_pass {
+            if let Some(w) = waiter.as_deref_mut() {
+                w.wait_until(deadline);
+            } else {
+                thread::sleep(FIXUP_POLL);
+            }
+        }
+        first_pass = false;
         let Ok(now) = hypr::clients() else { continue };
         let placements = correspond(&pending, &seen, &now);
         let mut done = vec![false; pending.len()];
@@ -1290,7 +1558,29 @@ fn fix_placement(
                     address,
                     workspace,
                 } => {
-                    match hypr::move_to_workspace_silent(&address, &workspace) {
+                    let w = &layout.windows[pending[i].entry];
+                    let mut effects =
+                        effects_for(w, &layout.monitors, connected.as_deref()).unwrap_or_default();
+                    clamp_floating_effects(&mut effects, w, live_monitors);
+                    let size = effects.iter().find_map(|e| match e {
+                        Effect::Size(sw, sh) => Some((*sw, *sh)),
+                        _ => None,
+                    });
+                    let pos = effects.iter().find_map(|e| match e {
+                        Effect::Move(x, y) => Some((*x, *y)),
+                        _ => None,
+                    });
+                    let center = effects.contains(&Effect::Center);
+                    match hypr::apply_window_state(
+                        &address,
+                        &workspace,
+                        w.floating,
+                        size,
+                        pos,
+                        center,
+                        w.pinned,
+                        w.fullscreen,
+                    ) {
                         Ok(()) => {
                             done[i] = true;
                             resolved.push((pending[i].entry, address.clone()));
@@ -1339,6 +1629,7 @@ fn arrange(
     launched: &[&WindowEntry],
     assigned: &[(usize, String)],
     on_screen: bool,
+    on_progress: &mut impl FnMut(RestoreEvent),
     report: &mut Report,
 ) {
     let mut targets: Vec<(i32, String)> = Vec::new();
@@ -1351,7 +1642,22 @@ fn arrange(
     if targets.is_empty() {
         return;
     }
-    thread::sleep(ARRANGE_SETTLE);
+    on_progress(RestoreEvent::Arranging {
+        workspaces: targets.len(),
+    });
+    // Only settle before reading geometry if at least one target workspace has
+    // 2+ saved tiled windows to rebuild.
+    let needs_settle = targets.iter().any(|(id, name)| {
+        layout
+            .windows
+            .iter()
+            .filter(|w| same_workspace(w, *id, name) && !w.floating && !w.disabled)
+            .count()
+            >= 2
+    });
+    if needs_settle {
+        thread::sleep(ARRANGE_SETTLE);
+    }
     let cfg = match hypr::dwindle_config() {
         Ok(c) => c,
         Err(e) => {
@@ -1662,7 +1968,53 @@ mod tests {
             y,
             scale: 1.0,
             transform: 0,
+            active_workspace_id: None,
+            active_workspace_name: None,
+            focused: false,
         }
+    }
+
+    #[test]
+    fn correspond_does_not_steal_exact_title() {
+        let pending = vec![
+            Pending {
+                entry: 0,
+                label: "Docs".into(),
+                class: "firefox".into(),
+                initial_class: "firefox".into(),
+                title: "Docs".into(),
+                workspace_id: 2,
+                workspace_name: "2".into(),
+                selector: "2".into(),
+            },
+            Pending {
+                entry: 1,
+                label: "Mail".into(),
+                class: "firefox".into(),
+                initial_class: "firefox".into(),
+                title: "Mail".into(),
+                workspace_id: 3,
+                workspace_name: "3".into(),
+                selector: "3".into(),
+            },
+        ];
+        // Fresh window 0 has a changed title ("NewTab"); fresh window 1 matches
+        // "Docs" exactly. "NewTab" must not steal pending[0] ("Docs").
+        let now = vec![
+            client("0x1", "firefox", "NewTab", 1, "1"),
+            client("0x2", "firefox", "Docs", 1, "1"),
+        ];
+        let got = correspond(&pending, &[], &now);
+        assert!(got.contains(&Placement::Move {
+            pending: 0,
+            address: "0x2".into(),
+            workspace: "2".into(),
+        }));
+        assert!(got.contains(&Placement::Move {
+            pending: 1,
+            address: "0x1".into(),
+            workspace: "3".into(),
+        }));
     }
 
     fn rules(w: &WindowEntry) -> String {

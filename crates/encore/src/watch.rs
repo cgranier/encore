@@ -139,6 +139,44 @@ impl Watcher {
         }
     }
 
+    /// Like [`Self::new`], holding off the first snapshot for `delay`. Used at
+    /// login when `last.json` already exists so `encore-watch.service` starting
+    /// at `graphical-session.target` cannot overwrite `last` before the
+    /// `post-boot` restore hook runs and acquires `restore.lock`.
+    pub fn with_initial_delay(timing: Timing, now: Instant, delay: Duration) -> Self {
+        let mut w = Self::new(timing, now);
+        if !delay.is_zero() {
+            w.blocked_until = Some(now + delay);
+        }
+        w
+    }
+
+    /// How long until the next timer fires, for dynamic socket read timeouts
+    /// so an idle watcher sleeps instead of waking every 500 ms.
+    pub fn next_deadline(&self, now: Instant) -> Duration {
+        let mut target = self.next_periodic;
+        if let Some(s) = self.shrink {
+            target = target.min(s.deadline);
+        }
+        if let (Some(first), Some(latest)) = (self.dirty_since, self.last_event) {
+            let dirty_due = (latest + self.timing.debounce).min(first + self.timing.max_wait);
+            target = target.min(dirty_due);
+        }
+        if let Some(b) = self.blocked_until {
+            if b > target {
+                target = b;
+            }
+        }
+        // When `ending` is true or a restore is active, poll gently every 5s
+        // to notice when the hold lifts without spinning.
+        let wait = target.saturating_duration_since(now);
+        if wait.is_zero() {
+            Duration::from_secs(5)
+        } else {
+            wait
+        }
+    }
+
     pub fn timing(&self) -> &Timing {
         &self.timing
     }

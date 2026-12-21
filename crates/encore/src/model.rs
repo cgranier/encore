@@ -29,6 +29,14 @@ pub struct MonitorInfo {
     pub y: i32,
     pub scale: f32,
     pub transform: i32,
+    /// Active workspace on this monitor at capture. Absent in layouts saved
+    /// before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_workspace_id: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_workspace_name: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub focused: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -84,6 +92,28 @@ impl WindowEntry {
     /// Restore and the UI both use this.
     pub fn shell_command(&self) -> Option<String> {
         self.launch.shell_command_with_env(&self.effective_env())
+    }
+
+    /// Shell command for live restore: if the recorded working directory no
+    /// longer exists on disk, falls back to launching without `cd` so a
+    /// deleted project folder never aborts the launch.
+    pub fn restore_command(&self) -> Option<String> {
+        let env = self.effective_env();
+        if self.launch.command.is_none()
+            && !self.launch.desktop.as_ref().is_some_and(|d| d.relaunch)
+        {
+            if let Some(cwd) = self.launch.effective_cwd() {
+                if !std::path::Path::new(cwd).is_dir() {
+                    let mut fallback = self.launch.clone();
+                    fallback.cwd = None;
+                    if let Some(t) = &mut fallback.terminal {
+                        t.shell_cwd = None;
+                    }
+                    return fallback.shell_command_with_env(&env);
+                }
+            }
+        }
+        self.launch.shell_command_with_env(&env)
     }
 }
 

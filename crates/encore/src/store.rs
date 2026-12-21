@@ -148,14 +148,23 @@ pub fn save_at(dir: &Path, layout: &Layout, now: SystemTime) -> Result<PathBuf> 
 /// Write `bytes` to `path` through a private temp file and a rename, so a
 /// reader (or a crash) sees either the old file or the new one, never a mix.
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    write_via_temp(path, bytes, true)
+    write_via_temp(path, bytes, true, None)
+}
+
+fn write_atomic_at(path: &Path, bytes: &[u8], mtime: SystemTime) -> Result<()> {
+    write_via_temp(path, bytes, true, Some(mtime))
 }
 
 /// Write `bytes` to `path` with a private temp file. With `replace`, the
 /// temp file is renamed over `path`; without, it is hard-linked to `path`,
 /// which fails if `path` exists (also when it appears concurrently), and
 /// the temp file is removed either way.
-fn write_via_temp(path: &Path, bytes: &[u8], replace: bool) -> Result<()> {
+fn write_via_temp(
+    path: &Path,
+    bytes: &[u8],
+    replace: bool,
+    mtime: Option<SystemTime>,
+) -> Result<()> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let dir = path.parent().unwrap_or(Path::new("."));
     let file_name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -176,6 +185,9 @@ fn write_via_temp(path: &Path, bytes: &[u8], replace: bool) -> Result<()> {
             .open(&tmp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
+        if let Some(t) = mtime {
+            file.set_modified(t)?;
+        }
         if replace {
             fs::rename(&tmp, path)
         } else {
@@ -216,19 +228,23 @@ pub fn rotate_backups(dir: &Path, now: SystemTime) -> Result<()> {
             continue;
         }
         // Copy, not rename: the source keeps its own promotion time, and if
-        // the write that follows fails, `last` is still there.
+        // the write that follows fails, `last` is still there. Validate the
+        // layout first so a corrupt or truncated file never overwrites a good
+        // backup generation.
         let bytes = fs::read(&src).with_context(|| format!("reading {}", src.display()))?;
-        write_atomic(&dst, &bytes)?;
-        let f = OpenOptions::new().write(true).open(&dst)?;
-        f.set_modified(now)?;
+        if decode(&bytes).is_err() {
+            continue;
+        }
+        write_atomic_at(&dst, &bytes, now)?;
     }
     Ok(())
 }
 
-/// True when `path` is missing or its mtime is at least `age` before `now`.
+/// True when `path` is missing or its mtime is at least `age` before `now`
+/// (or in the future after a backwards clock step, so rotation never stalls).
 fn older_than(path: &Path, now: SystemTime, age: Duration) -> bool {
     match fs::metadata(path).and_then(|m| m.modified()) {
-        Ok(t) => now.duration_since(t).map(|d| d >= age).unwrap_or(false),
+        Ok(t) => now.duration_since(t).map(|d| d >= age).unwrap_or(true),
         Err(_) => true,
     }
 }
@@ -285,7 +301,7 @@ pub fn rename_in(dir: &Path, from: &str, to: &str) -> Result<PathBuf> {
     }
     // Written as a new file (refused if `to` appeared in the meantime),
     // then the old one removed: a failure leaves at least one of them.
-    write_via_temp(&dst, &bytes, false).map_err(|e| {
+    write_via_temp(&dst, &bytes, false, None).map_err(|e| {
         if dst.exists() {
             anyhow!("a layout named `{to}` already exists")
         } else {
@@ -588,7 +604,7 @@ mod tests {
         assert!(tmp_files(dir).is_empty());
         // The no-replace write itself refuses an existing file, so a layout
         // that appears after the check is not replaced either.
-        assert!(write_via_temp(&dir.join("b.json"), b"{}", false).is_err());
+        assert!(write_via_temp(&dir.join("b.json"), b"{}", false, None).is_err());
         assert_eq!(load_in(dir, "b").unwrap().windows.len(), 2);
         assert!(tmp_files(dir).is_empty());
     }
@@ -623,6 +639,12 @@ mod tests {
         assert_eq!(names, ["last", "last-1", "work"]);
         assert_eq!(load_in(dir, "last-1").unwrap().windows[0].class, "a");
         assert_eq!(mode(&dir.join("last-1.json")), 0o600);
+
+        // A corrupt `last.json` must not overwrite a valid `last-1.json`.
+        fs::write(dir.join("last.json"), b"{truncated").unwrap();
+        let later = SystemTime::now() + Duration::from_secs(3600);
+        rotate_backups(dir, later).unwrap();
+        assert_eq!(load_in(dir, "last-1").unwrap().windows[0].class, "a");
     }
 
     #[test]

@@ -126,11 +126,104 @@ fn move_silent_lua(address: &str, workspace: &str) -> String {
 
 /// Move a window to a workspace silently (no focus or workspace change).
 pub fn move_to_workspace_silent(address: &str, workspace: &str) -> Result<()> {
-    if !address.starts_with("0x") || !address[2..].chars().all(|c| c.is_ascii_hexdigit()) {
+    if !is_address(address) {
         return Err(anyhow!("not a window address: {address}"));
     }
     eval(&move_silent_lua(address, workspace))?;
     Ok(())
+}
+
+/// Lua that moves a window to `workspace` and restores its non-workspace state
+/// (floating, size, position/center, pin, maximize/fullscreen) in one eval.
+/// Used by `fix_placement` so fallback-placed windows keep their full geometry
+/// and flags, not just their workspace.
+fn apply_window_state_lua(
+    address: &str,
+    workspace: &str,
+    floating: bool,
+    size: Option<(i32, i32)>,
+    pos: Option<(i32, i32)>,
+    center: bool,
+    pinned: bool,
+    fullscreen: i32,
+) -> String {
+    let sel = lua_string(&format!("address:{address}"));
+    let missing = lua_string(&format!("window {address} is gone"));
+    let mut lua = format!(
+        "local w = hl.get_window({sel}) if w == nil then error({missing}, 0) end {}",
+        dispatch_lua(&format!(
+            "hl.dsp.window.move({{ workspace = {}, follow = false, window = w }})",
+            lua_string(workspace)
+        ))
+    );
+    if floating {
+        lua.push_str(" pcall(function() hl.dispatch(hl.dsp.window.float({ action = \"enable\", window = w })) end)");
+        if let Some((w, h)) = size {
+            if w > 0 && h > 0 {
+                lua.push_str(&format!(
+                    " pcall(function() hl.dispatch(hl.dsp.window.resize({{ x = {w}, y = {h}, relative = false, window = w }})) end)"
+                ));
+            }
+        }
+        if let Some((x, y)) = pos {
+            lua.push_str(&format!(
+                " pcall(function() hl.dispatch(hl.dsp.window.move({{ x = {x}, y = {y}, relative = false, window = w }})) end)"
+            ));
+        } else if center {
+            lua.push_str(" pcall(function() hl.dispatch(hl.dsp.window.center({ window = w })) end)");
+        }
+    }
+    if pinned {
+        lua.push_str(" pcall(function() hl.dispatch(hl.dsp.window.pin({ action = \"enable\", window = w })) end)");
+    }
+    match fullscreen {
+        1 => lua.push_str(
+            " pcall(function() hl.dispatch(hl.dsp.window.fullscreen({ mode = \"maximized\", action = \"set\", window = w })) end)",
+        ),
+        2 | 3 => lua.push_str(
+            " pcall(function() hl.dispatch(hl.dsp.window.fullscreen({ mode = \"fullscreen\", action = \"set\", window = w })) end)",
+        ),
+        _ => {}
+    }
+    lua
+}
+
+/// Move a window to `workspace` and apply its saved floating/geometry/pin/
+/// fullscreen state in a single Lua eval.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_window_state(
+    address: &str,
+    workspace: &str,
+    floating: bool,
+    size: Option<(i32, i32)>,
+    pos: Option<(i32, i32)>,
+    center: bool,
+    pinned: bool,
+    fullscreen: i32,
+) -> Result<()> {
+    if !is_address(address) {
+        return Err(anyhow!("not a window address: {address}"));
+    }
+    eval(&apply_window_state_lua(
+        address, workspace, floating, size, pos, center, pinned, fullscreen,
+    ))?;
+    Ok(())
+}
+
+/// Switch focus to a workspace selector (e.g. `"3"`, `"name:chat"`).
+pub fn focus_workspace(workspace: &str) -> Result<()> {
+    dispatch(&format!(
+        "hl.dsp.focus({{ workspace = {} }})",
+        lua_string(workspace)
+    ))
+}
+
+/// Switch focus to a monitor by name (e.g. `"eDP-1"`).
+pub fn focus_monitor(monitor: &str) -> Result<()> {
+    dispatch(&format!(
+        "hl.dsp.focus({{ monitor = {} }})",
+        lua_string(monitor)
+    ))
 }
 
 /// Quote `s` for a regular expression (Hyprland matches rules with RE2) so
@@ -394,6 +487,7 @@ fn option_value_num(v: &serde_json::Value) -> Option<f64> {
 
 /// The dwindle settings the tiling planner needs, read from the live config.
 pub fn dwindle_config() -> Result<crate::tiling::DwindleConfig> {
+    let border = option_num("general:border_size")?;
     Ok(crate::tiling::DwindleConfig {
         force_split: option_num("dwindle:force_split")? as i64,
         preserve_split: option_num("dwindle:preserve_split")? != 0.0,
@@ -401,10 +495,10 @@ pub fn dwindle_config() -> Result<crate::tiling::DwindleConfig> {
         use_active_for_splits: option_num("dwindle:use_active_for_splits")? != 0.0,
         split_width_multiplier: option_num("dwindle:split_width_multiplier")?,
         default_split_ratio: option_num("dwindle:default_split_ratio")?,
-        border: option_num("general:border_size")?,
+        border,
         gaps_in: option_num("general:gaps_in")?,
         grab: if option_num("general:resize_on_border")? != 0.0 {
-            option_num("general:border_size")? + option_num("general:extend_border_grab_area")?
+            border + option_num("general:extend_border_grab_area")?
         } else {
             0.0
         },
@@ -578,11 +672,20 @@ impl Events {
         let path = socket_dir()?.join(".socket2.sock");
         let stream = UnixStream::connect(&path)
             .with_context(|| format!("connecting to {}", path.display()))?;
-        stream.set_read_timeout(Some(tick))?;
+        stream.set_read_timeout(Some(tick.max(std::time::Duration::from_millis(1))))?;
         Ok(Self {
             reader: BufReader::new(stream),
             pending: String::new(),
         })
+    }
+
+    /// Update the read timeout before the next `next()` call, so callers can
+    /// sleep until their next deadline without periodic polling wakeups.
+    pub fn set_timeout(&mut self, timeout: std::time::Duration) -> Result<()> {
+        self.reader
+            .get_ref()
+            .set_read_timeout(Some(timeout.max(std::time::Duration::from_millis(1))))?;
+        Ok(())
     }
 }
 
@@ -590,29 +693,32 @@ impl Iterator for Events {
     type Item = Result<Event>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        match self.reader.read_line(&mut self.pending) {
-            Ok(0) => None,
-            Ok(_) => {
-                let line = std::mem::take(&mut self.pending);
-                let line = line.trim_end();
-                let (name, data) = line.split_once(">>").unwrap_or((line, ""));
-                Some(Ok(Event {
-                    name: name.to_string(),
-                    data: data.to_string(),
-                }))
+        loop {
+            match self.reader.read_line(&mut self.pending) {
+                Ok(0) => return None,
+                Ok(_) => {
+                    let line = std::mem::take(&mut self.pending);
+                    let line = line.trim_end();
+                    let (name, data) = line.split_once(">>").unwrap_or((line, ""));
+                    return Some(Ok(Event {
+                        name: name.to_string(),
+                        data: data.to_string(),
+                    }));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return Some(Ok(Event {
+                        name: TICK.to_string(),
+                        data: String::new(),
+                    }));
+                }
+                Err(e) => return Some(Err(e.into())),
             }
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                Some(Ok(Event {
-                    name: TICK.to_string(),
-                    data: String::new(),
-                }))
-            }
-            Err(e) => Some(Err(e.into())),
         }
     }
 }

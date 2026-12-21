@@ -212,10 +212,17 @@ fn prepare_exit(dry_run: bool, timeout: Duration) -> Result<bool> {
         guard::ending_status(instance.as_deref()),
         guard::Ending::Active(_)
     );
+    let restore_settle = watch::Timing::default().restore_settle;
     let keep_last = if already {
         Some("prepare-exit already ran in this session; keeping the snapshot it saved")
-    } else if guard::restore_status() == guard::RestoreStatus::Active {
-        Some("a restore is running, so the session is incomplete")
+    } else if matches!(
+        guard::restore_status(),
+        guard::RestoreStatus::Active
+    ) || matches!(
+        guard::restore_status(),
+        guard::RestoreStatus::Ended(ago) if ago < restore_settle
+    ) {
+        Some("a restore is running or just finished, so the session is incomplete")
     } else if watch::launchable_count(&snap) == 0 {
         Some("no window to restore is open")
     } else {
@@ -348,10 +355,18 @@ fn watch(debounce: Duration) -> Result<()> {
         debounce,
         ..Default::default()
     };
-    let mut w = watch::Watcher::new(timing, Instant::now());
-    let events = hypr::Events::connect(Duration::from_millis(500))
+    let now = Instant::now();
+    // If `last.json` already exists, hold off the first snapshot briefly so
+    // `encore-watch.service` starting at login cannot race `post-boot-restore.sh`
+    // before it acquires `restore.lock`.
+    let mut w = if store::load(store::AUTO).is_ok() {
+        watch::Watcher::with_initial_delay(timing, now, Duration::from_secs(10))
+    } else {
+        watch::Watcher::new(timing, now)
+    };
+    let mut events = hypr::Events::connect(w.next_deadline(now))
         .context("subscribing to Hyprland events")?;
-    for ev in events {
+    while let Some(ev) = events.next() {
         let ev = ev?;
         let now = Instant::now();
         w.event(now, &ev.name);
@@ -365,8 +380,9 @@ fn watch(debounce: Duration) -> Result<()> {
             }
         }
         if due {
-            autosave(&mut w);
+            autosave(&mut w, &ending);
         }
+        let _ = events.set_timeout(w.next_deadline(Instant::now()));
     }
     // The socket closed: Hyprland is exiting (logout, crash). Windows may be
     // half closed by now, so deliberately do not write.
@@ -374,7 +390,7 @@ fn watch(debounce: Duration) -> Result<()> {
 }
 
 /// Take a snapshot and write it to `last` if the watch rules allow.
-fn autosave(w: &mut watch::Watcher) {
+fn autosave(w: &mut watch::Watcher, ending: &impl Fn() -> bool) {
     let snap = match capture::snapshot(store::AUTO) {
         Ok(l) => l,
         Err(e) => {
@@ -382,6 +398,11 @@ fn autosave(w: &mut watch::Watcher) {
             return w.failed(Instant::now());
         }
     };
+    // Re-check `session-ending` after snapshot so a concurrent `prepare-exit`
+    // is never clobbered by a snapshot taken just before it.
+    if ending() {
+        return;
+    }
     // Re-read every time: `encore save`, the UI or a restore may have changed it.
     let last = store::load(store::AUTO).ok();
     let now = Instant::now();

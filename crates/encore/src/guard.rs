@@ -130,19 +130,28 @@ pub enum Ending {
     Stale,
 }
 
-/// Mark the session of `instance` as ending, as of now.
+/// Mark the session of `instance` as ending, as of now. Written atomically
+/// through a temp file so a concurrent watcher never reads a truncated file.
 pub fn mark_ending_in(dir: &Path, instance: &str) -> Result<()> {
     store::ensure_dir(dir)?;
     let path = dir.join(ENDING_MARKER);
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&path)
-        .with_context(|| format!("opening {}", path.display()))?;
-    writeln!(file, "{instance}").with_context(|| format!("writing {}", path.display()))?;
-    let _ = file.set_modified(SystemTime::now());
+    let tmp = dir.join(format!(".{ENDING_MARKER}.{}.tmp", std::process::id()));
+    let result = (|| -> std::io::Result<()> {
+        let _ = fs::remove_file(&tmp);
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        writeln!(file, "{instance}")?;
+        file.sync_all()?;
+        let _ = file.set_modified(SystemTime::now());
+        fs::rename(&tmp, &path)
+    })();
+    if let Err(e) = result {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("writing {}", path.display()));
+    }
     Ok(())
 }
 

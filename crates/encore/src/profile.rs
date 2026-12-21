@@ -31,8 +31,10 @@
 use crate::browser;
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 /// The value Chromium writes on a clean shutdown.
@@ -148,13 +150,15 @@ pub fn process_using(
     config_home: &Path,
 ) -> Option<i32> {
     let want = canonical(dir);
+    let mut cache: HashMap<PathBuf, PathBuf> = HashMap::new();
     procs.iter().find_map(|(pid, argv, cwd)| {
         let program = argv.first()?;
         if !browser::is_chromium_browser(&[program.as_str()]) {
             return None;
         }
         let theirs = user_data_dir(argv, cwd.as_deref(), config_home)?;
-        (canonical(&theirs) == want).then_some(*pid)
+        let resolved = cache.entry(theirs).or_insert_with_key(|p| canonical(p));
+        (*resolved == want).then_some(*pid)
     })
 }
 
@@ -162,10 +166,48 @@ fn canonical(p: &Path) -> PathBuf {
     fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
+/// Snapshot of live Chromium-family browser processes `(pid, argv, cwd)`.
+/// Filters by `/proc/<pid>/exe` before reading `cmdline` and `cwd` so
+/// unrelated processes do not incur extra syscalls.
+pub fn live_browser_processes() -> Vec<(i32, Vec<String>, Option<String>)> {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok())
+        .filter_map(|pid| {
+            let exe = fs::read_link(format!("/proc/{pid}/exe"))
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned())?;
+            let exe_clean = exe.trim_end_matches(" (deleted)");
+            if !browser::is_chromium_browser(&[exe_clean]) {
+                return None;
+            }
+            let raw = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+            let argv = crate::capture::split_cmdline(&raw, Some(exe_clean));
+            let cwd = fs::read_link(format!("/proc/{pid}/cwd"))
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned());
+            (!argv.is_empty()).then_some((pid, argv, cwd))
+        })
+        .collect()
+}
+
 /// Whether a browser is using `dir`, checked two ways: its `SingletonLock`
 /// (see [`lock_in_use`]) and the live processes (see [`process_using`]).
 /// `Some(why)` when it is, or when that cannot be ruled out.
 pub fn in_use(dir: &Path, program: &str, config_home: &Path) -> Option<String> {
+    in_use_with_procs(dir, program, config_home, &live_browser_processes())
+}
+
+/// Like [`in_use`], reusing a pre-fetched [`live_browser_processes`] snapshot.
+pub fn in_use_with_procs(
+    dir: &Path,
+    program: &str,
+    config_home: &Path,
+    procs: &[(i32, Vec<String>, Option<String>)],
+) -> Option<String> {
     let lock = dir.join("SingletonLock");
     match fs::read_link(&lock) {
         Ok(target) => {
@@ -186,14 +228,14 @@ pub fn in_use(dir: &Path, program: &str, config_home: &Path) -> Option<String> {
         // Not a symlink, or unreadable: not Chromium's lock as we know it.
         Err(e) => return Some(format!("cannot read {}: {e}", lock.display())),
     }
-    process_using(dir, &live_processes(), config_home)
+    process_using(dir, procs, config_home)
         .map(|pid| format!("a browser using it is running (pid {pid})"))
 }
 
 /// Whether a browser process using `dir` is running: the ordinary reason a
 /// directory is left alone, not worth a note in the restore report.
 pub fn browser_running(dir: &Path, config_home: &Path) -> bool {
-    process_using(dir, &live_processes(), config_home).is_some()
+    process_using(dir, &live_browser_processes(), config_home).is_some()
 }
 
 fn pid_state(pid: i32) -> Pid {
@@ -207,33 +249,12 @@ fn pid_state(pid: i32) -> Pid {
     }
 }
 
-/// Every process's pid, argv and working directory, from `/proc`.
-fn live_processes() -> Vec<(i32, Vec<String>, Option<String>)> {
-    let Ok(entries) = fs::read_dir("/proc") else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok())
-        .filter_map(|pid| {
-            let raw = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-            let exe = fs::read_link(format!("/proc/{pid}/exe"))
-                .ok()
-                .map(|p| p.to_string_lossy().into_owned());
-            let argv = crate::capture::split_cmdline(&raw, exe.as_deref());
-            let cwd = fs::read_link(format!("/proc/{pid}/cwd"))
-                .ok()
-                .map(|p| p.to_string_lossy().into_owned());
-            (!argv.is_empty()).then_some((pid, argv, cwd))
-        })
-        .collect()
-}
-
 /// `Preferences` files of the profiles in a user-data directory: those of
 /// its subdirectories that have one (`Default`, `Profile 1`, ...). That
 /// covers every profile `Local State` lists, plus any it has lost track of.
-/// Sorted, so reports come out in a stable order. A missing directory (the
-/// browser never ran) has none.
+/// Internal Chromium directories (`System Profile`, `Guest Profile`) are
+/// skipped. Sorted, so reports come out in a stable order. A missing
+/// directory (the browser never ran) has none.
 pub fn profile_preferences(dir: &Path) -> Result<Vec<PathBuf>> {
     let entries = match fs::read_dir(dir) {
         Ok(e) => e,
@@ -243,6 +264,12 @@ pub fn profile_preferences(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut out: Vec<PathBuf> = entries
         .flatten()
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter(|e| {
+            !matches!(
+                e.file_name().to_str(),
+                Some("System Profile" | "Guest Profile")
+            )
+        })
         .map(|e| e.path().join("Preferences"))
         .filter(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_file()))
         .collect();
@@ -350,6 +377,7 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
         let mut f = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
+            .mode(0o600)
             .open(&tmp)
             .with_context(|| format!("creating {}", tmp.display()))?;
         f.set_permissions(meta.permissions())
@@ -389,7 +417,19 @@ pub fn mark_clean_exit(
     config_home: &Path,
     dry_run: bool,
 ) -> std::result::Result<Vec<Outcome>, String> {
-    if let Some(why) = in_use(dir, program, config_home) {
+    mark_clean_exit_with_procs(dir, program, config_home, &live_browser_processes(), dry_run)
+}
+
+/// Like [`mark_clean_exit`], reusing a pre-fetched [`live_browser_processes`]
+/// snapshot so multiple user-data directories do not re-scan `/proc`.
+pub fn mark_clean_exit_with_procs(
+    dir: &Path,
+    program: &str,
+    config_home: &Path,
+    procs: &[(i32, Vec<String>, Option<String>)],
+    dry_run: bool,
+) -> std::result::Result<Vec<Outcome>, String> {
+    if let Some(why) = in_use_with_procs(dir, program, config_home, procs) {
         return Err(format!(
             "browser profiles in {} left alone: {why}",
             dir.display()

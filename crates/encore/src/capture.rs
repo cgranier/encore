@@ -17,6 +17,30 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 
+/// Split a space-joined Chromium/Electron argument tail into tokens while
+/// keeping spaces inside `--flag=value with spaces` (e.g.
+/// `--profile-directory=Profile 1`, `--user-data-dir=/my dir/chrome`) intact
+/// when followed by another flag or end of string.
+fn split_space_args(rest: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for tok in rest.split_whitespace() {
+        if let Some(prev) = out.last_mut() {
+            // Re-attach words that belong to a preceding `--flag=val` value
+            // unless this token starts a new flag or looks like a URL/path
+            // argument of its own (e.g. `https://...`, `/usr/...`).
+            let is_flag_val = prev.starts_with("--") && prev.contains('=');
+            let starts_new = tok.starts_with('-') || tok.contains("://");
+            if is_flag_val && !starts_new {
+                prev.push(' ');
+                prev.push_str(tok);
+                continue;
+            }
+        }
+        out.push(tok.to_string());
+    }
+    out
+}
+
 /// Split raw `/proc/<pid>/cmdline` bytes into argv.
 ///
 /// Chromium and Electron rewrite their cmdline with spaces instead of NUL
@@ -34,11 +58,19 @@ pub fn split_cmdline(raw: &[u8], exe: Option<&str>) -> Vec<String> {
             // A binary replaced while running reads as "<path> (deleted)".
             let exe = exe.map(|p| p.trim_end_matches(" (deleted)"));
             argv = match exe {
-                Some(exe) if !exe.is_empty() && single.starts_with(exe) => {
-                    let rest = single[exe.len()..].split_whitespace().map(str::to_string);
-                    std::iter::once(exe.to_string()).chain(rest).collect()
+                Some(exe)
+                    if !exe.is_empty()
+                        && single.starts_with(exe)
+                        && single[exe.len()..]
+                            .chars()
+                            .next()
+                            .is_none_or(char::is_whitespace) =>
+                {
+                    let mut out = vec![exe.to_string()];
+                    out.extend(split_space_args(&single[exe.len()..]));
+                    out
                 }
-                _ => single.split_whitespace().map(str::to_string).collect(),
+                _ => split_space_args(single),
             };
         }
     }
@@ -51,9 +83,13 @@ fn read_exe(pid: i32) -> Option<String> {
         .map(|p| p.to_string_lossy().into_owned())
 }
 
-fn read_argv(pid: i32) -> Vec<String> {
+fn read_argv_with_exe(pid: i32, exe: Option<&str>) -> Vec<String> {
     let raw = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-    split_cmdline(&raw, read_exe(pid).as_deref())
+    split_cmdline(&raw, exe)
+}
+
+fn read_argv(pid: i32) -> Vec<String> {
+    read_argv_with_exe(pid, read_exe(pid).as_deref())
 }
 
 fn read_cwd(pid: i32) -> Option<String> {
@@ -71,9 +107,8 @@ fn read_proc(pid: i32) -> Option<Proc> {
     })
 }
 
-/// Direct children of `pid`, across all of its threads (a terminal may spawn
-/// its shells from a thread other than the main one).
-fn read_children(pid: i32) -> Vec<Proc> {
+/// Direct child PIDs of `pid`, across all of its threads.
+fn read_child_pids(pid: i32) -> Vec<i32> {
     let mut pids: Vec<i32> = Vec::new();
     if let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) {
         for task in tasks.flatten() {
@@ -86,7 +121,13 @@ fn read_children(pid: i32) -> Vec<Proc> {
     }
     pids.sort_unstable();
     pids.dedup();
-    pids.into_iter().filter_map(read_proc).collect()
+    pids
+}
+
+/// Direct children of `pid`, across all of its threads (a terminal may spawn
+/// its shells from a thread other than the main one).
+fn read_children(pid: i32) -> Vec<Proc> {
+    read_child_pids(pid).into_iter().filter_map(read_proc).collect()
 }
 
 /// Processes that may be in the foreground group `tpgid`: its leader, or,
@@ -109,9 +150,12 @@ fn read_foreground_candidates(shell: &terminal::ProcStat) -> Vec<Proc> {
         .filter_map(|pid| {
             let stat =
                 terminal::parse_stat(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)?;
-            (stat.pgrp == shell.tpgid).then_some(pid)
+            (stat.pgrp == shell.tpgid).then(|| Proc {
+                stat,
+                argv: read_argv(pid),
+                cwd: read_cwd(pid),
+            })
         })
-        .filter_map(read_proc)
         .collect()
 }
 
@@ -219,16 +263,25 @@ pub fn crashpad_handler_pid<'a>(children: impl IntoIterator<Item = &'a [String]>
 }
 
 /// Raw `/proc/<pid>/environ` of process `pid`; for a process whose
-/// environment is blank, that of its crash handler.
+/// environment is blank, that of its crash handler (found by scanning child
+/// cmdlines only, stopping at the first match).
 fn read_environ(pid: i32) -> Vec<u8> {
     let raw = fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
     if !environ_blank(&raw) {
         return raw;
     }
-    let children = read_children(pid);
-    crashpad_handler_pid(children.iter().map(|c| c.argv.as_slice()))
-        .and_then(|h| fs::read(format!("/proc/{h}/environ")).ok())
-        .unwrap_or_default()
+    for child in read_child_pids(pid) {
+        let Ok(raw_cmd) = fs::read(format!("/proc/{child}/cmdline")) else {
+            continue;
+        };
+        let argv = split_cmdline(&raw_cmd, None);
+        if let Some(h) = crashpad_handler_pid([argv.as_slice()]) {
+            if let Ok(env) = fs::read(format!("/proc/{h}/environ")) {
+                return env;
+            }
+        }
+    }
+    Vec::new()
 }
 
 /// The Flatpak app a process runs in, from its sandbox's `/.flatpak-info`.
@@ -343,16 +396,24 @@ pub fn snapshot_with(name: &str, cfg: &Config) -> Result<Layout> {
     let mut desktop_urls: Option<Vec<String>> = None;
     let mut desktop_entries: Option<Vec<DesktopEntry>> = None;
     let mut envs: HashMap<i32, Vec<u8>> = HashMap::new();
+    let mut exes: HashMap<i32, Option<String>> = HashMap::new();
+    let mut argvs: HashMap<i32, Vec<String>> = HashMap::new();
+    let mut cwds: HashMap<i32, Option<String>> = HashMap::new();
     let mut windows = Vec::new();
     for c in clients {
         if !should_capture(&c, cfg) {
             continue;
         }
-        let exe = read_exe(c.pid);
+        let exe = exes.entry(c.pid).or_insert_with(|| read_exe(c.pid)).clone();
+        let argv = argvs
+            .entry(c.pid)
+            .or_insert_with(|| read_argv_with_exe(c.pid, exe.as_deref()))
+            .clone();
+        let cwd = cwds.entry(c.pid).or_insert_with(|| read_cwd(c.pid)).clone();
         let environ = envs.entry(c.pid).or_insert_with(|| read_environ(c.pid));
         let mut launch = Launch {
-            argv: read_argv(c.pid),
-            cwd: read_cwd(c.pid),
+            argv,
+            cwd,
             env: pick_env(environ),
             ..Default::default()
         };
@@ -429,6 +490,10 @@ pub fn snapshot_with(name: &str, cfg: &Config) -> Result<Layout> {
                 y: m.y,
                 scale: m.scale,
                 transform: m.transform,
+                active_workspace_id: Some(m.active_workspace.id),
+                active_workspace_name: (!m.active_workspace.name.is_empty())
+                    .then_some(m.active_workspace.name),
+                focused: m.focused,
             })
             .collect(),
         windows,
@@ -438,6 +503,27 @@ pub fn snapshot_with(name: &str, cfg: &Config) -> Result<Layout> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_cmdline_preserves_flag_spaces_and_exe_boundary() {
+        assert_eq!(
+            split_cmdline(
+                b"/opt/google/chrome/chrome --profile-directory=Profile 1 --user-data-dir=/home/u/My Chrome --no-first-run\0",
+                Some("/opt/google/chrome/chrome"),
+            ),
+            vec![
+                "/opt/google/chrome/chrome",
+                "--profile-directory=Profile 1",
+                "--user-data-dir=/home/u/My Chrome",
+                "--no-first-run",
+            ]
+        );
+        // `/opt/app` must not match `/opt/app-v2`.
+        assert_eq!(
+            split_cmdline(b"/opt/app-v2 --flag\0", Some("/opt/app")),
+            vec!["/opt/app-v2", "--flag"]
+        );
+    }
     use crate::browser::UrlSource;
     use crate::terminal::ProcStat;
 

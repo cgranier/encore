@@ -204,7 +204,7 @@ impl Context {
         else {
             bail!("cannot read this process's uid from /proc/self/status");
         };
-        let ancestors = ancestors(self_pid, read_proc).into_iter().collect();
+        let ancestors = ancestors_live(self_pid).into_iter().collect();
         Ok(Self {
             self_pid,
             uid,
@@ -387,10 +387,32 @@ pub fn plan_live(windows: &[WindowEntry], cfg: &Config) -> Result<Plan> {
     ))
 }
 
+/// `start` and the chain of its parents up to (not including) pid 1, reading
+/// only `/proc/<pid>/stat`.
+pub fn ancestors_live(start: i32) -> Vec<i32> {
+    let mut out = Vec::new();
+    let mut pid = start;
+    while pid > 1 && !out.contains(&pid) && out.len() < 256 {
+        out.push(pid);
+        let Some(stat) = fs::read_to_string(format!("/proc/{pid}/stat")).ok() else {
+            break;
+        };
+        match parse_stat(&stat) {
+            Some((_, _, _, ppid, _)) => pid = ppid,
+            None => break,
+        }
+    }
+    out
+}
+
 /// Whether `t` is still running: the same process (pid and start time), not
-/// a zombie.
+/// a zombie. Reads only `/proc/<pid>/stat` rather than status/exe/cmdline.
 pub fn alive(t: &Target) -> bool {
-    read_proc(t.pid).is_some_and(|p| p.starttime == t.starttime && !p.exited())
+    let Ok(stat) = fs::read_to_string(format!("/proc/{}/stat", t.pid)) else {
+        return false;
+    };
+    parse_stat(&stat)
+        .is_some_and(|(_, _, state, _, starttime)| starttime == t.starttime && !matches!(state, 'Z' | 'X'))
 }
 
 extern "C" {

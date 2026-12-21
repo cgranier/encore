@@ -14,6 +14,7 @@ LOG="$STATE/watch.log"
 RESTORE_LOG="$STATE/restore.log"
 # Restores started whose Hyprland session did not survive STABLE_AFTER s.
 ATTEMPTS="$STATE/restore-attempts"
+ENDING="$STATE/session-ending"
 STABLE_AFTER=60
 MAX_UNSTABLE=2
 
@@ -22,8 +23,14 @@ mkdir -p -m 700 "$STATE"
 # Keep a log from growing without bound: past 1 MiB, keep its last 256 KiB.
 trim_log() {
   if [[ -f $1 ]] && (( $(stat -c %s "$1") > 1048576 )); then
-    tail -c 262144 "$1" >"$1.tmp" && mv -f "$1.tmp" "$1"
+    local tmp
+    tmp=$(mktemp "$1.XXXXXX") && tail -c 262144 "$1" >"$tmp" && mv -f "$tmp" "$1"
   fi
+}
+
+write_atomic() {
+  local target=$1 value=$2 tmp
+  tmp=$(mktemp "${target}.XXXXXX") && printf '%s\n' "$value" >"$tmp" && mv -f "$tmp" "$target"
 }
 
 notify() {
@@ -35,6 +42,13 @@ notify() {
 keep_skipped() {
   install -m 600 "$LAYOUTS/last.json" "$LAYOUTS/last-skipped.json"
 }
+
+# If the previous session ended cleanly through `encore prepare-exit`, clear
+# any leftover instability counter so quick intentional reboots do not trip
+# the crash-loop guard.
+if [[ -f "$ENDING" ]] && [[ "$(cat "$ENDING" 2>/dev/null)" != "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
+  rm -f "$ATTEMPTS"
+fi
 
 if [[ -e "$STATE/skip-restore" ]]; then
   rm -f "$STATE/skip-restore" "$ATTEMPTS"
@@ -50,17 +64,31 @@ elif [[ -f "$LAYOUTS/last.json" ]]; then
     notify -u critical "Session not restored" \
       "The last $unstable restores ended within a minute. The layout is kept as last-skipped; run 'encore restore last-skipped' to try again."
   else
-    echo $((unstable + 1)) >"$ATTEMPTS"
+    write_atomic "$ATTEMPTS" "$((unstable + 1))"
+    # Clear the counter once this session has survived from boot (start the
+    # timer immediately so a long restore does not double the window).
+    setsid -f bash -c 'sleep "$1"; hyprctl -j version >/dev/null 2>&1 && rm -f "$2"' \
+      _ "$STABLE_AFTER" "$ATTEMPTS" </dev/null >/dev/null 2>&1
+
+    # Omarchy's browser prewarm service starts at the same time as post-boot
+    # hooks (`sleep 2` in autostart.lua). If `last` contains a Chromium-family
+    # browser, stop prewarm first so Encore can mark profiles cleanly exited
+    # and start the browser without racing on SingletonLock.
+    if grep -q '"browser":' "$LAYOUTS/last.json" 2>/dev/null; then
+      systemctl --user stop omarchy-browser-prewarm.service 2>/dev/null || true
+    fi
+
     trim_log "$RESTORE_LOG"
     {
       echo "=== $(date '+%F %T %z') encore restore last"
       encore restore last
-      echo "=== exit status $?"
+      rc=$?
+      echo "=== exit status $rc"
     } >>"$RESTORE_LOG" 2>&1
-    # Clear the counter once this session has survived. If Hyprland dies
-    # first, hyprctl fails (or this is killed with it) and the count stays.
-    setsid -f bash -c 'sleep "$1"; hyprctl -j version >/dev/null 2>&1 && rm -f "$2"' \
-      _ "$STABLE_AFTER" "$ATTEMPTS" </dev/null >/dev/null 2>&1
+    if (( rc != 0 )); then
+      notify -u critical "Session restore had problems" \
+        "Check ~/.local/state/encore/restore.log for details."
+    fi
   fi
 fi
 
