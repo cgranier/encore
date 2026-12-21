@@ -1067,13 +1067,17 @@ pub fn restore(layout: &Layout, opts: &Options) -> Result<Report> {
                 // Handed off: check that the window came, and try once more
                 // if it did not. Not for a secondary window: it asked a
                 // running app for a window, which only takes long when the
-                // app is busy, and asking twice could open two. Nor when
-                // the hand-off is only likely (`already_running`): a new
-                // process may just be slow to show its window.
+                // app is busy, and asking twice could open two. Nor for a
+                // non-browser `already_running` app, which might just be a
+                // slow new process. A running Chromium browser (e.g.
+                // Omarchy's prewarm service at login) drops hand-offs while
+                // it is still starting up, so retrying once recovers from
+                // that race.
                 let want = Expect::of(w, false);
                 let secs = HANDOFF_WINDOW_TIMEOUT.as_secs();
                 let found = wait_for_window(&want, known, HANDOFF_WINDOW_TIMEOUT).is_some();
-                if !found && (w.secondary || already_running) {
+                let no_retry = w.secondary || (already_running && w.launch.browser.is_none());
+                if !found && no_retry {
                     report.notes.push((
                         label(w),
                         format!("no window within {secs} s; not launched again, so that it cannot open twice"),

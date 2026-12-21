@@ -302,9 +302,21 @@ pub fn desktop_env(class: &str, window: &BrowserWindow) -> Option<(&'static str,
         .then(|| ("CHROME_DESKTOP", format!("{class}.desktop")))
 }
 
+/// Flags that suppress opening a window or keep a hidden prewarmed browser
+/// alive (e.g. Omarchy's `omarchy-browser-prewarm.service`, which starts
+/// Chrome with `--no-startup-window --keep-alive-for-test`). Replaying them
+/// on restore causes both normal browser launches and `--app=` hand-offs to
+/// open no window at all.
+const STRIPPED_FLAGS: &[&str] = &[
+    "--no-startup-window",
+    "--keep-alive-for-test",
+    "--silent-launch",
+    "--refresh-platform-policy",
+];
+
 /// The argv that reopens one window: the browser's argv without any
-/// `--app=`/`--app-id=` or URL arguments it was started with, plus this
-/// window's own.
+/// `--app=`/`--app-id=`, URL arguments, or hidden-prewarm flags it was
+/// started with, plus this window's own.
 pub fn relaunch_argv(argv: &[String], window: &BrowserWindow) -> Vec<String> {
     let Some((program, args)) = argv.split_first() else {
         return Vec::new();
@@ -313,7 +325,8 @@ pub fn relaunch_argv(argv: &[String], window: &BrowserWindow) -> Vec<String> {
     out.extend(
         args.iter()
             .filter(|a| {
-                !a.starts_with("--app=")
+                !STRIPPED_FLAGS.contains(&a.as_str())
+                    && !a.starts_with("--app=")
                     && !a.starts_with("--app-id=")
                     && !(!a.starts_with('-') && a.contains("://"))
             })
@@ -578,6 +591,33 @@ mod tests {
             ])
         );
         assert!(relaunch_argv(&[], &BrowserWindow::Normal).is_empty());
+
+        let prewarmed = v(&[
+            "/opt/google/chrome/chrome",
+            "--ozone-platform=wayland",
+            "--no-first-run",
+            "--no-startup-window",
+            "--keep-alive-for-test",
+            "--silent-launch",
+            "--refresh-platform-policy",
+        ]);
+        assert_eq!(
+            relaunch_argv(&prewarmed, &BrowserWindow::Normal),
+            v(&[
+                "/opt/google/chrome/chrome",
+                "--ozone-platform=wayland",
+                "--no-first-run",
+            ])
+        );
+        assert_eq!(
+            relaunch_argv(&prewarmed, &maps),
+            v(&[
+                "/opt/google/chrome/chrome",
+                "--ozone-platform=wayland",
+                "--no-first-run",
+                "--app=https://maps.google.com/",
+            ])
+        );
     }
 
     #[test]

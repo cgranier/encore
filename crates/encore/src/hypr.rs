@@ -260,7 +260,10 @@ pub fn disable_rule(name: &str) -> Result<()> {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceRef {
+    /// Absent in Hyprland 0.57+ when `specialWorkspace` is empty.
+    #[serde(default)]
     pub id: i32,
+    #[serde(default)]
     pub name: String,
 }
 
@@ -322,7 +325,9 @@ pub struct Monitor {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Workspace {
+    #[serde(default)]
     pub id: i32,
+    #[serde(default)]
     pub name: String,
     #[serde(default)]
     pub monitor: String,
@@ -878,5 +883,27 @@ mod tests {
     fn move_rejects_bad_address() {
         assert!(move_to_workspace_silent("main", "1").is_err());
         assert!(move_to_workspace_silent("0xzz", "1").is_err());
+    }
+
+    #[test]
+    fn monitor_special_workspace_without_id() {
+        // Hyprland 0.57+ omits `id` from `specialWorkspace` when none is shown.
+        let json = r#"{
+            "id": 0,
+            "name": "eDP-1",
+            "width": 2400,
+            "height": 1600,
+            "x": 0,
+            "y": 0,
+            "scale": 1.6,
+            "transform": 0,
+            "activeWorkspace": { "address": "2", "id": 2, "type": "normal", "name": "2" },
+            "specialWorkspace": { "address": "", "type": "", "name": "" },
+            "focused": true
+        }"#;
+        let m: Monitor = serde_json::from_str(json).unwrap();
+        assert_eq!(m.active_workspace.id, 2);
+        assert_eq!(m.special_workspace.id, 0);
+        assert_eq!(m.special_workspace.name, "");
     }
 }
