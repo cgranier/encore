@@ -14,7 +14,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 clap = { version = "4", features = ["derive"] }
 chrono = { version = "0.4", features = ["serde"] }
-toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
+toml = { version = "1", default-features = false, features = ["parse", "display", "serde", "std"] }
 
 # gpui 0.2.2 -> zed-async-tar -> xattr 0.2.3 breaks on libc >= 0.2.189
 # (ENOATTR was removed). Cargo.lock pins libc 0.2.188; re-pin after

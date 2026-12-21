@@ -15,7 +15,6 @@ use crate::terminal::{self, Proc, TerminalKind};
 use anyhow::Result;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
 
 /// Split a space-joined Chromium/Electron argument tail into tokens while
 /// keeping spaces inside `--flag=value with spaces` (e.g.
@@ -225,11 +224,32 @@ pub const CAPTURED_ENV: &[&str] = &["CHROME_DESKTOP", "CHROME_WRAPPER", "CHROME_
 
 /// Environment variables read only to find a window's desktop entry (see
 /// [`crate::desktop::resolve`]); never set on relaunch.
-pub const DESKTOP_ENV: &[&str] = &["APPIMAGE", "FLATPAK_ID", "SteamAppId"];
+pub const DESKTOP_ENV: &[&str] = &[
+    "APPIMAGE",
+    "FLATPAK_ID",
+    "SNAP_INSTANCE_NAME",
+    "SNAP_NAME",
+    "SteamAppId",
+    "SteamGameId",
+];
 
 /// The [`CAPTURED_ENV`] variables in raw `/proc/<pid>/environ` bytes.
 pub fn pick_env(raw: &[u8]) -> BTreeMap<String, String> {
     pick_vars(raw, CAPTURED_ENV)
+}
+
+/// [`CAPTURED_ENV`] plus any user-configured `extra` variable names.
+pub fn pick_env_with_extra(raw: &[u8], extra: &[String]) -> BTreeMap<String, String> {
+    if extra.is_empty() {
+        return pick_env(raw);
+    }
+    let mut names: Vec<&str> = CAPTURED_ENV.to_vec();
+    for k in extra {
+        if !k.is_empty() && !names.contains(&k.as_str()) {
+            names.push(k.as_str());
+        }
+    }
+    pick_vars(raw, &names)
 }
 
 /// The variables named in `names` in raw `/proc/<pid>/environ` bytes.
@@ -284,45 +304,17 @@ fn read_environ(pid: i32) -> Vec<u8> {
     Vec::new()
 }
 
-/// The Flatpak app a process runs in, from its sandbox's `/.flatpak-info`.
+/// The Flatpak app a process runs in, from its sandbox's `/.flatpak-info` or
+/// (when `/proc/<pid>/root` is unreadable) `/proc/<pid>/cgroup`.
 fn read_flatpak_app(pid: i32) -> Option<String> {
-    let text = fs::read_to_string(format!("/proc/{pid}/root/.flatpak-info")).ok()?;
-    desktop::flatpak_info_app(&text)
-}
-
-/// Web app URLs from the desktop files in the XDG data directories.
-fn read_desktop_webapp_urls() -> Vec<String> {
-    let data_home = std::env::var_os("XDG_DATA_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")));
-    let data_dirs = std::env::var("XDG_DATA_DIRS")
-        .ok()
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
-    let dirs = data_home
-        .into_iter()
-        .chain(data_dirs.split(':').map(PathBuf::from));
-    let mut urls = Vec::new();
-    for dir in dirs {
-        let Ok(entries) = fs::read_dir(dir.join("applications")) else {
-            continue;
-        };
-        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-        paths.sort();
-        for path in paths {
-            if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
-                continue;
-            }
-            if let Some(url) = fs::read_to_string(&path)
-                .ok()
-                .and_then(|t| browser::desktop_webapp_url(&t))
-            {
-                urls.push(url);
-            }
+    if let Ok(text) = fs::read_to_string(format!("/proc/{pid}/root/.flatpak-info")) {
+        if let Some(id) = desktop::flatpak_info_app(&text) {
+            return Some(id);
         }
     }
-    urls
+    fs::read_to_string(format!("/proc/{pid}/cgroup"))
+        .ok()
+        .and_then(|c| desktop::flatpak_id_from_cgroup(&c))
 }
 
 /// Whether a workspace is a special (scratchpad) one: `special` or
@@ -337,6 +329,7 @@ pub fn should_capture(c: &hypr::Client, cfg: &Config) -> bool {
     c.mapped
         && !c.hidden
         && !cfg.is_ignored(&c.class)
+        && !cfg.is_title_ignored(&c.title)
         && (cfg.capture_special_workspaces || !is_special_workspace(&c.workspace.name))
 }
 
@@ -414,7 +407,7 @@ pub fn snapshot_with(name: &str, cfg: &Config) -> Result<Layout> {
         let mut launch = Launch {
             argv,
             cwd,
-            env: pick_env(environ),
+            env: pick_env_with_extra(environ, &cfg.capture_env),
             ..Default::default()
         };
         let program_names: Vec<&str> = launch
@@ -424,25 +417,40 @@ pub fn snapshot_with(name: &str, cfg: &Config) -> Result<Layout> {
             .into_iter()
             .chain(exe.as_deref())
             .collect();
-        if cfg.is_terminal(&c.class) || cfg.is_terminal(&c.initial_class) {
+        let vars = pick_vars(environ, DESKTOP_ENV);
+        let flatpak_id = vars
+            .get("FLATPAK_ID")
+            .cloned()
+            .or_else(|| read_flatpak_app(c.pid));
+        let snap_name = vars
+            .get("SNAP_INSTANCE_NAME")
+            .or_else(|| vars.get("SNAP_NAME"))
+            .map(String::as_str);
+        let is_packaged = flatpak_id.is_some()
+            || snap_name.is_some()
+            || program_names.iter().any(|p| desktop::in_appimage_mount(p));
+
+        if !is_packaged && (cfg.is_terminal(&c.class) || cfg.is_terminal(&c.initial_class)) {
             let kind = TerminalKind::from_program(&program_names);
             launch.terminal = Some(terminal_hint(c.pid, kind, &c.title, cfg));
-        } else if browser::is_chromium_browser(&program_names) {
-            let urls = desktop_urls.get_or_insert_with(read_desktop_webapp_urls);
+        } else if !is_packaged && browser::is_chromium_browser(&program_names) {
+            let entries = desktop_entries.get_or_insert_with(desktop::load_entries);
+            let urls = desktop_urls.get_or_insert_with(|| desktop::webapp_urls(entries));
             launch.browser = Some(browser::classify(&c.class, &launch.argv, urls));
         } else {
-            let vars = pick_vars(environ, DESKTOP_ENV);
-            let flatpak_id = vars
-                .get("FLATPAK_ID")
-                .cloned()
-                .or_else(|| read_flatpak_app(c.pid));
+            let steam_app_id = vars
+                .get("SteamAppId")
+                .filter(|v| !v.is_empty() && v.as_str() != "0")
+                .or_else(|| vars.get("SteamGameId"))
+                .map(String::as_str);
             let facts = WindowFacts {
                 class: &c.class,
                 initial_class: &c.initial_class,
                 programs: &program_names,
                 appimage: vars.get("APPIMAGE").map(String::as_str),
                 flatpak_id: flatpak_id.as_deref(),
-                steam_app_id: vars.get("SteamAppId").map(String::as_str),
+                snap_name,
+                steam_app_id,
                 dbus_service: launch.argv.iter().any(|a| a == "--gapplication-service"),
             };
             let entries = desktop_entries.get_or_insert_with(desktop::load_entries);

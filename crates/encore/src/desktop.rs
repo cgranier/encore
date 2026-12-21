@@ -229,6 +229,8 @@ pub enum DesktopKind {
     AppImage,
     /// A Flatpak: relaunched through its exported entry, or `flatpak run`.
     Flatpak,
+    /// A Snap package: relaunched through its desktop entry, or `snap run`.
+    Snap,
     /// The Steam client.
     Steam,
     /// A Steam game, relaunched as `steam steam://rungameid/<id>`.
@@ -320,6 +322,8 @@ pub struct WindowFacts<'a> {
     /// The process's `FLATPAK_ID`, or the app name from its
     /// `/.flatpak-info`.
     pub flatpak_id: Option<&'a str>,
+    /// The process's `SNAP_INSTANCE_NAME` (or `SNAP_NAME`).
+    pub snap_name: Option<&'a str>,
     /// The process's `SteamAppId`.
     pub steam_app_id: Option<&'a str>,
     /// The process was started by D-Bus activation
@@ -477,6 +481,26 @@ pub fn resolve(w: &WindowFacts, entries: &[DesktopEntry]) -> Option<DesktopLaunc
             });
     }
 
+    if let Some(snap) = w.snap_name.filter(|s| !s.is_empty()) {
+        let prefix = format!("{snap}_");
+        let own: Vec<&DesktopEntry> = all
+            .iter()
+            .copied()
+            .filter(|e| e.id == snap || e.id.starts_with(&prefix))
+            .collect();
+        let found = by_class(&own, w.class, w.initial_class)
+            .or_else(|| pick(own.iter().copied(), |_| true))
+            .or_else(|| by_class(&all, w.class, w.initial_class));
+        return found
+            .and_then(|e| DesktopLaunch::from_entry(DesktopKind::Snap, e, true))
+            .or_else(|| {
+                Some(DesktopLaunch::made_up(
+                    DesktopKind::Snap,
+                    vec!["snap".into(), "run".into(), snap.into()],
+                ))
+            });
+    }
+
     // `APPIMAGE` is inherited by whatever an AppImage starts, so it only
     // counts for a process that itself runs from the image.
     if w.programs.iter().any(|p| in_appimage_mount(p)) {
@@ -542,10 +566,39 @@ pub fn flatpak_info_app(text: &str) -> Option<String> {
     None
 }
 
+/// Extract a Flatpak app id from `/proc/<pid>/cgroup` when `/.flatpak-info`
+/// cannot be read (e.g. `0::/.../app-flatpak-org.mozilla.firefox-1234.scope`).
+pub fn flatpak_id_from_cgroup(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let Some(pos) = line.find("app-flatpak-") else {
+            continue;
+        };
+        let rest = &line[pos + "app-flatpak-".len()..];
+        let unit = rest.split('/').next().unwrap_or(rest);
+        let unit = unit.strip_suffix(".scope").unwrap_or(unit);
+        // Strip the trailing `-<instance>` (usually PID or random digits).
+        if let Some((app, suffix)) = unit.rsplit_once('-') {
+            if !app.is_empty() && !suffix.is_empty() {
+                return Some(app.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Extract web app URLs from already-loaded desktop entries so capture does
+/// not scan all `applications/` directories twice.
+pub fn webapp_urls(entries: &[DesktopEntry]) -> Vec<String> {
+    entries
+        .iter()
+        .filter(|e| launchable(e))
+        .filter_map(|e| e.exec.as_deref().and_then(crate::browser::desktop_exec_webapp_url))
+        .collect()
+}
+
 /// Directories holding `applications/`, most important first: the XDG data
-/// home, the XDG data dirs, then Flatpak's export directories (user, then
-/// system) when they are not among those already (a session started
-/// without Flatpak's profile script does not have them).
+/// home, the XDG data dirs, then Flatpak, Snap, and Nix export directories
+/// when they are not among those already.
 fn data_dirs() -> Vec<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let data_home = std::env::var_os("XDG_DATA_HOME")
@@ -566,11 +619,17 @@ fn data_dirs() -> Vec<PathBuf> {
                 .map(PathBuf::from),
         )
         .collect();
-    let flatpak = data_home
-        .map(|d| d.join("flatpak/exports/share"))
-        .into_iter()
-        .chain([PathBuf::from("/var/lib/flatpak/exports/share")]);
-    for d in flatpak {
+    let mut extra: Vec<PathBuf> = Vec::new();
+    if let Some(d) = data_home {
+        extra.push(d.join("flatpak/exports/share"));
+    }
+    extra.push(PathBuf::from("/var/lib/flatpak/exports/share"));
+    extra.push(PathBuf::from("/var/lib/snapd/desktop"));
+    if let Some(h) = home {
+        extra.push(h.join(".nix-profile/share"));
+    }
+    extra.push(PathBuf::from("/run/current-system/sw/share"));
+    for d in extra {
         if !dirs.contains(&d) {
             dirs.push(d);
         }

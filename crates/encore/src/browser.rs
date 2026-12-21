@@ -22,13 +22,17 @@ use serde::{Deserialize, Serialize};
 const BROWSERS: &[&str] = &[
     "chromium",
     "chromium-browser",
+    "ungoogled-chromium",
     "chrome",
     "google-chrome",
     "google-chrome-stable",
     "google-chrome-beta",
     "google-chrome-unstable",
+    "google-chrome-canary",
     "brave",
     "brave-browser",
+    "brave-browser-beta",
+    "brave-browser-nightly",
     "brave-origin",
     "msedge",
     "microsoft-edge",
@@ -38,7 +42,12 @@ const BROWSERS: &[&str] = &[
     "vivaldi",
     "vivaldi-bin",
     "vivaldi-stable",
+    "vivaldi-snapshot",
+    "opera",
+    "opera-beta",
+    "opera-developer",
     "helium",
+    "helium-browser",
     "thorium",
     "thorium-browser",
 ];
@@ -46,7 +55,7 @@ const BROWSERS: &[&str] = &[
 pub fn is_chromium_browser(program_names: &[&str]) -> bool {
     program_names
         .iter()
-        .any(|n| BROWSERS.contains(&crate::terminal::basename(n)))
+        .any(|n| BROWSERS.contains(&crate::terminal::unwrap_program_name(n)))
 }
 
 /// Default user-data directory of the browser at `program` (an executable
@@ -57,20 +66,23 @@ pub fn is_chromium_browser(program_names: &[&str]) -> bool {
 /// so the parent directory decides the channel where there is one.
 pub fn default_user_data_dir(program: &str) -> Option<&'static str> {
     let path = program.trim_end_matches(" (deleted)");
-    let name = crate::terminal::basename(path);
+    let name = crate::terminal::unwrap_program_name(path);
     let parent = path
         .rsplit_once('/')
         .map(|(dir, _)| crate::terminal::basename(dir))
         .unwrap_or("");
     let dir = match name {
-        "chromium" | "chromium-browser" => "chromium",
+        "chromium" | "chromium-browser" | "ungoogled-chromium" => "chromium",
         "google-chrome-beta" => "google-chrome-beta",
-        "google-chrome-unstable" => "google-chrome-unstable",
+        "google-chrome-unstable" | "google-chrome-canary" => "google-chrome-unstable",
         "chrome" | "google-chrome" | "google-chrome-stable" => match parent {
             "chrome-beta" => "google-chrome-beta",
             "chrome-unstable" => "google-chrome-unstable",
+            p if p.starts_with("helium") => "net.imput.helium",
             _ => "google-chrome",
         },
+        "brave-browser-beta" => "BraveSoftware/Brave-Browser-Beta",
+        "brave-browser-nightly" => "BraveSoftware/Brave-Browser-Nightly",
         "brave" | "brave-browser" => match parent {
             "brave-beta" => "BraveSoftware/Brave-Browser-Beta",
             "brave-nightly" => "BraveSoftware/Brave-Browser-Nightly",
@@ -88,11 +100,15 @@ pub fn default_user_data_dir(program: &str) -> Option<&'static str> {
             "msedge-dev" => "microsoft-edge-dev",
             _ => "microsoft-edge",
         },
+        "vivaldi-snapshot" => "vivaldi-snapshot",
         "vivaldi" | "vivaldi-bin" | "vivaldi-stable" => match parent {
             "vivaldi-snapshot" => "vivaldi-snapshot",
             _ => "vivaldi",
         },
-        "helium" => "net.imput.helium",
+        "opera" => "opera",
+        "opera-beta" => "opera-beta",
+        "opera-developer" => "opera-developer",
+        "helium" | "helium-browser" => "net.imput.helium",
         "thorium" | "thorium-browser" => "thorium",
         _ => return None,
     };
@@ -147,6 +163,17 @@ pub struct AppClass<'a> {
 /// Ordinary browser classes (`chromium`, `brave-browser`, `google-chrome`)
 /// have no app name and give `None`.
 pub fn parse_app_class(class: &str) -> Option<AppClass<'_>> {
+    // Installed Chromium PWAs sometimes report `crx_<32-char-id>` without a
+    // browser prefix or profile suffix.
+    if let Some(id) = class.strip_prefix("crx_") {
+        if is_app_id(id) {
+            return Some(AppClass {
+                prefix: "crx",
+                app_name: id,
+                profile: "Default",
+            });
+        }
+    }
     let (prefix, rest) = class.split_once('-')?;
     if prefix.is_empty() || !prefix.chars().all(|c| c.is_ascii_alphabetic()) {
         return None;
@@ -217,7 +244,33 @@ pub fn app_name_for_url(url: &str) -> Option<String> {
 /// Best-effort URL from a class app name (lossy, see the module docs).
 pub fn url_from_app_name(app_name: &str) -> Option<String> {
     let (host, path) = app_name.split_once('_')?;
-    Some(format!("https://{host}{}", path.replace('_', "/")))
+    let scheme = if host == "localhost" || host == "127.0.0.1" || host == "::1" {
+        "http"
+    } else {
+        "https"
+    };
+    Some(format!("{scheme}://{host}{}", path.replace('_', "/")))
+}
+
+/// Extract a web app URL from an already-unescaped desktop `Exec=` string.
+pub fn desktop_exec_webapp_url(exec: &str) -> Option<String> {
+    let args = split_exec(exec);
+    if let Some(url) = args.iter().find_map(|a| a.strip_prefix("--app=")) {
+        return Some(url.to_string());
+    }
+    if let Some(pos) = args
+        .iter()
+        .position(|a| crate::terminal::basename(a) == "omarchy-launch-webapp")
+    {
+        return args.get(pos + 1).filter(|u| u.contains("://")).cloned();
+    }
+    if let Some(pos) = args
+        .iter()
+        .position(|a| crate::terminal::basename(a) == "omarchy-launch-or-focus-webapp")
+    {
+        return args.get(pos + 2).filter(|u| u.contains("://")).cloned();
+    }
+    None
 }
 
 /// The URL from a desktop file's `Exec=` line, if it launches a web app.
@@ -227,16 +280,7 @@ pub fn desktop_webapp_url(desktop: &str) -> Option<String> {
         .skip_while(|l| l.trim() != "[Desktop Entry]")
         .take_while(|l| l.trim() == "[Desktop Entry]" || !l.trim_start().starts_with('['))
         .find_map(|l| l.strip_prefix("Exec="))?;
-    let args = split_exec(exec);
-    if let Some(url) = args.iter().find_map(|a| a.strip_prefix("--app=")) {
-        return Some(url.to_string());
-    }
-    let launcher = args
-        .iter()
-        .position(|a| crate::terminal::basename(a) == "omarchy-launch-webapp")?;
-    args.get(launcher + 1)
-        .filter(|u| u.contains("://"))
-        .cloned()
+    desktop_exec_webapp_url(exec)
 }
 
 /// Split a desktop-entry `Exec` value: double quotes group, backslash escapes
@@ -321,32 +365,48 @@ pub fn relaunch_argv(argv: &[String], window: &BrowserWindow) -> Vec<String> {
     let Some((program, args)) = argv.split_first() else {
         return Vec::new();
     };
-    let mut out = vec![program.clone()];
-    out.extend(
-        args.iter()
-            .filter(|a| {
-                !STRIPPED_FLAGS.contains(&a.as_str())
-                    && !a.starts_with("--app=")
-                    && !a.starts_with("--app-id=")
-                    && !(!a.starts_with('-') && a.contains("://"))
-            })
-            .cloned(),
-    );
-    let profile = match window {
+    let target_profile = match window {
         BrowserWindow::Normal => None,
-        BrowserWindow::WebApp { url, profile, .. } => {
-            out.push(format!("--app={url}"));
-            profile.as_ref()
-        }
-        BrowserWindow::InstalledApp { app_id, profile } => {
-            out.push(format!("--app-id={app_id}"));
-            profile.as_ref()
+        BrowserWindow::WebApp { profile, .. } | BrowserWindow::InstalledApp { profile, .. } => {
+            profile.as_deref()
         }
     };
-    if let Some(p) = profile {
-        if !out.iter().any(|a| a.starts_with("--profile-directory=")) {
-            out.push(format!("--profile-directory={p}"));
+    let mut out = vec![program.clone()];
+    let mut skip_next = false;
+    for a in args {
+        if skip_next {
+            skip_next = false;
+            continue;
         }
+        if matches!(a.as_str(), "--app" | "--app-id") {
+            skip_next = true;
+            continue;
+        }
+        if target_profile.is_some() && a == "--profile-directory" {
+            skip_next = true;
+            continue;
+        }
+        if STRIPPED_FLAGS.contains(&a.as_str())
+            || a.starts_with("--app=")
+            || a.starts_with("--app-id=")
+            || (target_profile.is_some() && a.starts_with("--profile-directory="))
+            || (!a.starts_with('-') && a.contains("://"))
+        {
+            continue;
+        }
+        out.push(a.clone());
+    }
+    match window {
+        BrowserWindow::Normal => {}
+        BrowserWindow::WebApp { url, .. } => {
+            out.push(format!("--app={url}"));
+        }
+        BrowserWindow::InstalledApp { app_id, .. } => {
+            out.push(format!("--app-id={app_id}"));
+        }
+    }
+    if let Some(p) = target_profile {
+        out.push(format!("--profile-directory={p}"));
     }
     out
 }
@@ -618,6 +678,42 @@ mod tests {
                 "--app=https://maps.google.com/",
             ])
         );
+
+        // Multi-profile WebApp replaces an existing --profile-directory=.
+        let with_default_profile = v(&[
+            "/opt/google/chrome/chrome",
+            "--profile-directory=Default",
+            "--no-first-run",
+        ]);
+        let work_app = BrowserWindow::WebApp {
+            url: "https://mail.example.com/".into(),
+            url_source: UrlSource::Desktop,
+            profile: Some("Profile 2".into()),
+        };
+        assert_eq!(
+            relaunch_argv(&with_default_profile, &work_app),
+            v(&[
+                "/opt/google/chrome/chrome",
+                "--no-first-run",
+                "--app=https://mail.example.com/",
+                "--profile-directory=Profile 2",
+            ])
+        );
+
+        // Omarchy launch-or-focus-webapp and localhost http:// decoding.
+        assert_eq!(
+            desktop_exec_webapp_url("omarchy-launch-or-focus-webapp Hub https://hub.local/").as_deref(),
+            Some("https://hub.local/")
+        );
+        assert_eq!(
+            url_from_app_name("localhost__app").as_deref(),
+            Some("http://localhost/app")
+        );
+        assert_eq!(
+            default_user_data_dir("/opt/helium-browser/chrome"),
+            Some("net.imput.helium")
+        );
+        assert_eq!(default_user_data_dir("/usr/bin/opera"), Some("opera"));
     }
 
     #[test]

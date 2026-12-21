@@ -907,14 +907,14 @@ pub fn method(w: &WindowEntry) -> Method {
     let l = &w.launch;
     if l.command.is_some() {
         Method::Override
+    } else if l.new_window.is_some() {
+        Method::NewWindow
     } else if l
         .desktop
         .as_ref()
         .is_some_and(|d| d.relaunch && d.shell_command().is_some())
     {
         Method::DesktopEntry
-    } else if l.new_window.is_some() {
-        Method::NewWindow
     } else if let Some(t) = &l.terminal {
         Method::Terminal {
             foreground: t.relaunch_foreground && t.foreground.is_some(),
@@ -1705,16 +1705,9 @@ fn arrange_workspace(
             same_workspace(w, id, name) && !w.floating && !w.disabled
         })
         .collect();
-    if let Some(l) = saved.iter().find_map(|&i| {
-        layout.windows[i]
-            .tiled_layout
-            .as_deref()
-            .filter(|l| *l != "dwindle")
-    }) {
-        return Err(format!(
-            "it was saved with the {l} layout; only dwindle is rebuilt"
-        ));
-    }
+    let saved_layout = saved
+        .iter()
+        .find_map(|&i| layout.windows[i].tiled_layout.as_deref());
     let err = |e: anyhow::Error| format!("{e:#}");
     for attempt in 1..=ARRANGE_ATTEMPTS {
         let clients = hypr::clients().map_err(err)?;
@@ -1726,10 +1719,75 @@ fn arrange_workspace(
         else {
             return Err("the workspace is gone".into());
         };
-        if !ws.tiled_layout.is_empty() && ws.tiled_layout != "dwindle" {
+        // Restore the workspace's saved layout mode (e.g. `scrolling`,
+        // `master`, `dwindle`) when the live workspace uses a different one.
+        let mut active_layout = ws.tiled_layout.as_str();
+        if let Some(want_layout) = saved_layout {
+            if !want_layout.is_empty() && !active_layout.is_empty() && active_layout != want_layout {
+                let ws_sel = if id >= 0 {
+                    id.to_string()
+                } else {
+                    name.to_string()
+                };
+                if hypr::set_workspace_layout(&ws_sel, want_layout).is_ok() {
+                    active_layout = want_layout;
+                }
+            }
+        }
+        // Handle `scrolling` and `master` layouts cleanly instead of failing.
+        if active_layout == "scrolling" {
+            let live_count = clients
+                .iter()
+                .filter(|c| c.mapped && !c.floating && c.workspace.id == ws.id)
+                .count();
+            return Ok((
+                format!("scrolling layout ({live_count} window(s))"),
+                Vec::new(),
+            ));
+        }
+        if active_layout == "master" {
+            let live: Vec<&Client> = clients
+                .iter()
+                .filter(|c| c.mapped && !c.floating && c.workspace.id == ws.id)
+                .collect();
+            let pairs: Vec<(usize, &Client)> = saved
+                .iter()
+                .filter_map(|&i| {
+                    let (_, addr) = assigned.iter().find(|(e, _)| *e == i)?;
+                    live.iter().find(|c| &c.address == addr).map(|c| (i, *c))
+                })
+                .collect();
+            if pairs.len() >= 2 {
+                // Saved master is the leftmost (largest area on ties) window.
+                let saved_master = pairs
+                    .iter()
+                    .min_by_key(|(i, _)| {
+                        let w = &layout.windows[*i];
+                        (w.at[0], -(w.size[0] as i64 * w.size[1] as i64))
+                    })
+                    .map(|(_, c)| c.address.as_str());
+                let live_master = live
+                    .iter()
+                    .min_by_key(|c| (c.at[0], -(c.size[0] as i64 * c.size[1] as i64)))
+                    .map(|c| c.address.as_str());
+                if let (Some(want_m), Some(cur_m)) = (saved_master, live_master) {
+                    if want_m != cur_m {
+                        let _ = hypr::swap_with_master(want_m);
+                        return Ok((
+                            format!("master layout ({} windows, master restored)", pairs.len()),
+                            Vec::new(),
+                        ));
+                    }
+                }
+            }
+            return Ok((
+                format!("master layout ({} window(s) in place)", pairs.len()),
+                Vec::new(),
+            ));
+        }
+        if !active_layout.is_empty() && active_layout != "dwindle" {
             return Err(format!(
-                "it uses the {} layout; only dwindle is rebuilt",
-                ws.tiled_layout
+                "it uses the {active_layout} layout; only dwindle, master, and scrolling are handled"
             ));
         }
         if ws.hasfullscreen {

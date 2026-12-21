@@ -46,9 +46,11 @@
 //! ```
 
 use anyhow::{Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 /// Transient windows Omarchy opens for itself, plus Encore's own window.
@@ -67,8 +69,13 @@ pub const DEFAULT_IGNORE_CLASSES: &[&str] = &[
     "chrome-ping.omacom.io__*",
     // File pickers, screen-share and permission dialogs.
     "xdg-desktop-portal-gtk",
-    // Nautilus quick-look preview.
+    "xdg-desktop-portal-hyprland",
+    "hyprpolkitagent",
+    "polkit-gnome-authentication-agent-1",
+    // File-manager quick-look previews and choosers.
     "org.gnome.NautilusPreviewer",
+    "folio-chooser",
+    "folio-preview",
 ];
 
 /// Apps `encore prepare-exit` never sends SIGTERM to: on SIGTERM they quit
@@ -79,7 +86,19 @@ pub const DEFAULT_IGNORE_CLASSES: &[&str] = &[
 /// LibreOffice runs as `soffice.bin` with classes `libreoffice-writer`,
 /// `soffice`, ...; GIMP as `gimp`, `gimp-2.10` or `gimp-3.0` with class
 /// `gimp` or `Gimp-2.10`.
-pub const DEFAULT_NEVER_SIGNAL: &[&str] = &["soffice*", "libreoffice*", "gimp*", "Gimp*"];
+pub const DEFAULT_NEVER_SIGNAL: &[&str] = &[
+    "soffice*",
+    "libreoffice*",
+    "gimp*",
+    "Gimp*",
+    "inkscape*",
+    "krita*",
+    "blender*",
+    "kdenlive*",
+    "audacity*",
+    "obs",
+    "com.obsproject.Studio",
+];
 
 /// Terminal emulators. Mirrors the `terminal` tag of Omarchy's window rules
 /// (default/hypr/apps/terminals.lua), which also covers the TUIs Omarchy
@@ -91,15 +110,28 @@ pub const DEFAULT_TERMINAL_CLASSES: &[&str] = &[
     "foot",
     "footclient",
     "org.codeberg.dnkl.foot",
+    "wezterm",
+    "org.wezfurlong.wezterm",
+    "Rio",
+    "com.raphamorim.rio",
+    "contour",
+    "org.contourterminal.Contour",
+    "org.gnome.Ptyxis",
+    "org.gnome.Console",
+    "org.kde.konsole",
+    "dev.warp.Warp",
     "org.omarchy.*",
     "TUI.*",
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     /// Window classes (or `prefix*` patterns) that are never captured.
     pub ignore_classes: Vec<String>,
+    /// Window titles (or `prefix*` patterns) that are never captured (e.g.
+    /// `"Picture-in-Picture"`, `"Open Files"`). Empty by default.
+    pub ignore_titles: Vec<String>,
     /// Capture windows on special (scratchpad) workspaces such as `special:magic`.
     pub capture_special_workspaces: bool,
     /// Window classes (or `prefix*` patterns) treated as terminal emulators.
@@ -107,6 +139,9 @@ pub struct Config {
     /// Foreground programs relaunched inside their terminal on restore.
     /// Empty by default: only the shell's directory is restored.
     pub relaunch_foreground: Vec<String>,
+    /// Extra environment variable names preserved from `/proc/<pid>/environ`
+    /// on capture and set again on restore (in addition to `CAPTURED_ENV`).
+    pub capture_env: Vec<String>,
     /// Set `profile.exit_type` to `Normal` in each profile of a
     /// Chromium-family browser before restore relaunches it (see
     /// [`crate::profile`]).
@@ -128,12 +163,14 @@ impl Default for Config {
                 .iter()
                 .map(|s| s.to_string())
                 .collect(),
+            ignore_titles: Vec::new(),
             capture_special_workspaces: true,
             terminal_classes: DEFAULT_TERMINAL_CLASSES
                 .iter()
                 .map(|s| s.to_string())
                 .collect(),
             relaunch_foreground: Vec::new(),
+            capture_env: Vec::new(),
             mark_browser_clean_exit: true,
             new_window_commands: BTreeMap::new(),
             never_signal: Vec::new(),
@@ -161,8 +198,45 @@ impl Config {
         Self::load_from(&config_path())
     }
 
+    /// Save atomically to `path` (mode 0600, creating parent dirs if needed).
+    pub fn save_to(&self, path: &Path) -> Result<()> {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)
+                .with_context(|| format!("creating {}", dir.display()))?;
+        }
+        let text = toml::to_string_pretty(self).context("serializing config")?;
+        let dir = path.parent().unwrap_or(Path::new("."));
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+        let res = (|| -> std::io::Result<()> {
+            let _ = fs::remove_file(&tmp);
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            f.write_all(text.as_bytes())?;
+            f.sync_all()?;
+            fs::rename(&tmp, path)
+        })();
+        if let Err(e) = res {
+            let _ = fs::remove_file(&tmp);
+            return Err(e).with_context(|| format!("writing {}", path.display()));
+        }
+        Ok(())
+    }
+
+    /// Save to the standard location (`~/.config/encore/config.toml`).
+    pub fn save(&self) -> Result<()> {
+        self.save_to(&config_path())
+    }
+
     pub fn is_ignored(&self, class: &str) -> bool {
         self.ignore_classes.iter().any(|p| class_matches(p, class))
+    }
+
+    pub fn is_title_ignored(&self, title: &str) -> bool {
+        !title.is_empty() && self.ignore_titles.iter().any(|p| class_matches(p, title))
     }
 
     pub fn is_terminal(&self, class: &str) -> bool {
@@ -183,11 +257,11 @@ impl Config {
     }
 
     /// Whether a foreground program may be relaunched. Matches the file name
-    /// of its argv[0] or its kernel `comm` name.
+    /// of its argv[0] or its kernel `comm` name (supporting trailing `*` globs).
     pub fn may_relaunch(&self, names: &[&str]) -> bool {
         self.relaunch_foreground
             .iter()
-            .any(|p| names.iter().any(|n| !n.is_empty() && p == n))
+            .any(|p| names.iter().any(|n| !n.is_empty() && class_matches(p, n)))
     }
 }
 

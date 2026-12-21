@@ -238,15 +238,20 @@ impl Launch {
         if let Some(cmd) = &self.command {
             return Some(cmd.clone());
         }
-        // Through the desktop entry: the entry is the app's launcher and
-        // sets up its own environment, so `env` is not applied.
-        if let Some(cmd) = self
-            .desktop
-            .as_ref()
-            .filter(|d| d.relaunch)
-            .and_then(DesktopLaunch::shell_command)
-        {
-            return Some(cmd);
+        // A secondary window's new-window command takes precedence over a
+        // desktop entry marked `relaunch` (e.g. a D-Bus-activated or Flatpak
+        // secondary window), since `new_window` explicitly opens a new window.
+        if self.new_window.is_none() {
+            // Through the desktop entry: the entry is the app's launcher and
+            // sets up its own environment, so `env` is not applied.
+            if let Some(cmd) = self
+                .desktop
+                .as_ref()
+                .filter(|d| d.relaunch)
+                .and_then(DesktopLaunch::shell_command)
+            {
+                return Some(cmd);
+            }
         }
         let argv = self.effective_argv();
         if argv.is_empty() {

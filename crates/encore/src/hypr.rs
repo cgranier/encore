@@ -226,6 +226,45 @@ pub fn focus_monitor(monitor: &str) -> Result<()> {
     ))
 }
 
+/// Set a workspace's tiled layout (e.g. `"dwindle"`, `"scrolling"`, `"master"`).
+/// Uses Omarchy's `o.workspace_mode` when defined on a numbered workspace,
+/// falling back to Hyprland's native `hl.workspace_rule`.
+pub fn set_workspace_layout(workspace: &str, layout: &str) -> Result<()> {
+    let ws = lua_string(workspace);
+    let lay = lua_string(layout);
+    let lua = format!(
+        "if type(o) == \"table\" and type(o.workspace_mode) == \"function\" \
+         and ({lay} == \"dwindle\" or {lay} == \"scrolling\" or {lay} == \"floating\") then \
+           o.workspace_mode({{ workspace = {ws}, mode = {lay} }}) \
+         elseif type(hl.workspace_rule) == \"function\" then \
+           hl.workspace_rule({{ workspace = {ws}, layout = {lay} }}) \
+         else \
+           error(\"workspace layout switching is not supported\", 0) \
+         end"
+    );
+    eval(&lua)?;
+    Ok(())
+}
+
+/// Promote the window at `address` to master in a `master`-layout workspace
+/// without changing the user's current workspace if possible.
+pub fn swap_with_master(address: &str) -> Result<()> {
+    if !is_address(address) {
+        return Err(anyhow!("not a window address: {address}"));
+    }
+    let sel = lua_string(&format!("address:{address}"));
+    let missing = lua_string(&format!("window {address} is gone"));
+    let lua = format!(
+        "local w = hl.get_window({sel}) if w == nil then error({missing}, 0) end \
+         local prev = hl.get_active_window and hl.get_active_window() or nil \
+         hl.dispatch(hl.dsp.focus({{ window = w }})) \
+         hl.dispatch(hl.dsp.layout(\"swapwithmaster\")) \
+         if prev ~= nil then pcall(function() hl.dispatch(hl.dsp.focus({{ window = prev }})) end) end"
+    );
+    eval(&lua)?;
+    Ok(())
+}
+
 /// Quote `s` for a regular expression (Hyprland matches rules with RE2) so
 /// that it matches exactly itself, as RE2's `QuoteMeta` does: ASCII
 /// characters other than letters, digits and `_` get a backslash, NUL is

@@ -13,20 +13,43 @@ pub enum TerminalKind {
     Kitty,
     Ghostty,
     Foot,
+    WezTerm,
+    Rio,
+    Contour,
+    Ptyxis,
+    Konsole,
+    GnomeConsole,
     /// A window configured as a terminal whose flags are unknown. Only the
     /// working directory of the relaunch (`cd`) is adjusted.
     Other,
+}
+
+/// Strip Nix `.foo-wrapped` wrapper prefix/suffix so program detection works
+/// on NixOS / Nix home-manager installs too.
+pub fn unwrap_program_name(name: &str) -> &str {
+    let base = basename(name);
+    if let Some(inner) = base.strip_prefix('.').and_then(|s| s.strip_suffix("-wrapped")) {
+        inner
+    } else {
+        base
+    }
 }
 
 impl TerminalKind {
     /// Identify the emulator from the file name of its argv[0] or exe.
     pub fn from_program(names: &[&str]) -> Self {
         for name in names {
-            match basename(name) {
+            match unwrap_program_name(name) {
                 "alacritty" => return Self::Alacritty,
                 "kitty" => return Self::Kitty,
                 "ghostty" => return Self::Ghostty,
                 "foot" | "footclient" => return Self::Foot,
+                "wezterm" | "wezterm-gui" => return Self::WezTerm,
+                "rio" => return Self::Rio,
+                "contour" => return Self::Contour,
+                "ptyxis" => return Self::Ptyxis,
+                "konsole" => return Self::Konsole,
+                "kgx" | "gnome-console" => return Self::GnomeConsole,
                 _ => {}
             }
         }
@@ -40,6 +63,12 @@ impl TerminalKind {
             Self::Kitty => &["--directory", "--working-directory", "-d"],
             Self::Ghostty => &["--working-directory"],
             Self::Foot => &["--working-directory", "-D"],
+            Self::WezTerm => &["--cwd"],
+            Self::Rio => &["--working-dir"],
+            Self::Contour => &["--working-directory"],
+            Self::Ptyxis => &["--working-directory", "-d"],
+            Self::Konsole => &["--workdir"],
+            Self::GnomeConsole => &["--working-directory"],
             Self::Other => &[],
         }
     }
@@ -108,7 +137,14 @@ impl TerminalKind {
                 "--socket",
                 "--embed",
             ],
-            Self::Ghostty | Self::Other => &[],
+            Self::Ghostty
+            | Self::WezTerm
+            | Self::Rio
+            | Self::Contour
+            | Self::Ptyxis
+            | Self::Konsole
+            | Self::GnomeConsole
+            | Self::Other => &[],
         }
     }
 
@@ -140,9 +176,14 @@ fn split_args(kind: TerminalKind, args: &[String], strip_dir: bool) -> Split<'_>
         let a = args[i].as_str();
         let is_marker = match kind {
             TerminalKind::Alacritty => a == "-e" || a == "--command",
-            TerminalKind::Ghostty => a == "-e",
+            TerminalKind::Ghostty => a == "-e" || a.starts_with("--command="),
             TerminalKind::Kitty => a == "--",
             TerminalKind::Foot => a == "-e" || a == "--",
+            TerminalKind::WezTerm | TerminalKind::Ptyxis | TerminalKind::GnomeConsole => {
+                a == "--"
+            }
+            TerminalKind::Rio | TerminalKind::Konsole => a == "-e",
+            TerminalKind::Contour => a == "-e" || a == "--",
             TerminalKind::Other => false,
         };
         if is_marker || (kind.positional_command() && !a.starts_with('-')) {
@@ -210,7 +251,15 @@ pub fn relaunch_argv(
         options.clear();
     }
     let mut out = vec![program];
-    out.extend(options);
+    if kind == TerminalKind::WezTerm
+        && !options.iter().any(|o| o == "start")
+        && (dir.is_some() || run.is_some_and(|r| !r.is_empty()))
+    {
+        out.extend(options);
+        out.push("start".into());
+    } else {
+        out.extend(options);
+    }
     if let Some(dir) = dir {
         let flag = kind.dir_flags()[0];
         out.push(format!("{flag}={dir}"));
@@ -219,7 +268,14 @@ pub fn relaunch_argv(
         out.extend(split.command.iter().map(|s| s.to_string()));
     } else if let Some(run) = run.filter(|r| !r.is_empty()) {
         match kind {
-            TerminalKind::Alacritty | TerminalKind::Ghostty => out.push("-e".into()),
+            TerminalKind::Alacritty
+            | TerminalKind::Ghostty
+            | TerminalKind::Rio
+            | TerminalKind::Contour
+            | TerminalKind::Konsole => out.push("-e".into()),
+            TerminalKind::WezTerm | TerminalKind::Ptyxis | TerminalKind::GnomeConsole => {
+                out.push("--".into())
+            }
             // kitty and foot take the command as trailing arguments.
             _ => {}
         }
@@ -341,6 +397,12 @@ pub fn pick_shell<'a>(
         .collect();
     match matches.as_slice() {
         [one] => Some(one),
+        // When multiple shells match the title (e.g. two shells in the same
+        // directory), they agree on `cwd`, so picking the first still restores
+        // the right working directory.
+        [first, rest @ ..] if first.cwd.is_some() && rest.iter().all(|s| s.cwd == first.cwd) => {
+            Some(first)
+        }
         _ => None,
     }
 }
@@ -415,8 +477,29 @@ mod tests {
         );
         assert_eq!(
             TerminalKind::from_program(&["/usr/bin/wezterm-gui"]),
+            TerminalKind::WezTerm
+        );
+        assert_eq!(
+            TerminalKind::from_program(&["/nix/store/abc/.rio-wrapped"]),
+            TerminalKind::Rio
+        );
+        assert_eq!(
+            TerminalKind::from_program(&["/usr/bin/xterm"]),
             TerminalKind::Other
         );
+        assert_eq!(
+            relaunch_argv(
+                TerminalKind::WezTerm,
+                &v(&["wezterm-gui"]),
+                Some("/home/u/proj"),
+                Some(&v(&["nvim"]))
+            ),
+            v(&["wezterm-gui", "start", "--cwd=/home/u/proj", "--", "nvim"])
+        );
+        assert!(runs_command(
+            TerminalKind::Ghostty,
+            &v(&["ghostty", "--command=btop"])
+        ));
     }
 
     #[test]

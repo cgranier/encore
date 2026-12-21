@@ -30,7 +30,16 @@ use crate::model::{NewWindow, WindowEntry};
 ///   (`handleFlagWithParam("new-window")`).
 pub const BUILTIN: &[(&str, &[&str])] = &[
     ("org.gnome.Nautilus", &["nautilus", "--new-window"]),
+    ("folio", &["folio"]),
+    ("org.kde.dolphin", &["dolphin", "--new-window"]),
+    ("thunar", &["thunar"]),
+    ("nemo", &["nemo"]),
+    ("org.gnome.TextEditor", &["gnome-text-editor", "--new-window"]),
+    ("dev.zed.Zed", &["zeditor", "--new"]),
+    ("sublime_text", &["subl", "-n"]),
     ("firefox", &["firefox", "--browser"]),
+    ("zen", &["zen-browser", "--new-window"]),
+    ("librewolf", &["librewolf", "--new-window"]),
 ];
 
 /// How well `pattern` fits `class`: `None` for no match, otherwise higher
