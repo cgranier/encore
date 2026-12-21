@@ -70,6 +70,42 @@ pub struct WindowEntry {
     /// workspaces. Absent in layouts saved before it was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tiled_layout: Option<String>,
+    /// Hyprland tab-group identifier (1-based within the layout) when this
+    /// window belonged to a multi-window group at capture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<u32>,
+    /// 0-based tab order inside [`Self::group`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_index: Option<usize>,
+}
+
+/// Stable, filesystem-safe key identifying a connected monitor topology
+/// (sorted unique monitor names joined with `_`, e.g. `DP-1_eDP-1`).
+pub fn monitor_profile_key_from_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let mut parts: Vec<String> = names
+        .into_iter()
+        .map(|raw| {
+            raw.chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+                .collect::<String>()
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    parts.sort();
+    parts.dedup();
+    let mut joined = parts.join("_");
+    if joined.len() > 52 {
+        joined.truncate(52);
+    }
+    Some(joined)
+}
+
+/// Stable monitor profile key derived from a layout's recorded monitors.
+pub fn monitor_profile_key(monitors: &[MonitorInfo]) -> Option<String> {
+    monitor_profile_key_from_names(monitors.iter().map(|m| m.name.as_str()))
 }
 
 impl WindowEntry {
@@ -181,6 +217,10 @@ pub struct TerminalHint {
     /// config's `relaunch_foreground` allowlist.
     #[serde(default)]
     pub relaunch_foreground: bool,
+    /// Detected terminal multiplexer session (e.g. `tmux:work` or
+    /// `zellij:dev`) when a multiplexer client was in the foreground.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multiplexer: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -362,6 +402,7 @@ mod tests {
                 cwd: None,
             }),
             relaunch_foreground: false,
+            multiplexer: None,
         });
         let mut second = layout.windows[0].clone();
         second.launch.terminal = None;
@@ -603,5 +644,18 @@ mod tests {
             launch.shell_command().as_deref(),
             Some("cd /home/u && exec '/opt/Grok Bot/grok-bot' '--title=it'\\''s'")
         );
+    }
+
+    #[test]
+    fn monitor_profile_keys_are_sorted_and_safe() {
+        assert_eq!(
+            monitor_profile_key_from_names(["eDP-1", "DP-1", "eDP-1"]).as_deref(),
+            Some("DP-1_eDP-1")
+        );
+        assert_eq!(
+            monitor_profile_key_from_names(["HDMI-A-1"]).as_deref(),
+            Some("HDMI-A-1")
+        );
+        assert_eq!(monitor_profile_key_from_names([]), None);
     }
 }

@@ -21,6 +21,10 @@ use std::path::{Path, PathBuf};
 pub fn auto_layout(name: &str) -> Option<&'static str> {
     if name == store::AUTO {
         Some("`encore watch` rewrites this layout from the live session about once a minute, so edits here would be lost. Keep a copy to edit it.")
+    } else if name == store::PREVIOUS {
+        Some("Updated automatically right before each `encore switch` so you can switch back. Keep a copy to edit it.")
+    } else if store::is_profile_layout(name) {
+        Some("Maintained automatically by `encore watch` for this monitor topology. Keep a copy to edit it.")
     } else if (1..=store::BACKUPS).any(|n| name == store::backup_name(n)) {
         Some("This is a backup of `last`; it is replaced by an older copy of `last` from time to time, so edits here would be lost. Keep a copy to edit it.")
     } else {

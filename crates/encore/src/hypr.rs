@@ -265,6 +265,106 @@ pub fn swap_with_master(address: &str) -> Result<()> {
     Ok(())
 }
 
+/// Lua that asks Hyprland to gracefully close the window at `address`.
+fn close_window_lua(address: &str) -> String {
+    let sel = lua_string(&format!("address:{address}"));
+    format!(
+        "local w = hl.get_window({sel}) if w ~= nil then {} end",
+        dispatch_lua("hl.dsp.window.close({ window = w })")
+    )
+}
+
+/// Gracefully close the window at `address` (equivalent to Super+W; apps with
+/// unsaved changes keep their normal save prompt).
+pub fn close_window(address: &str) -> Result<()> {
+    if !is_address(address) {
+        return Err(anyhow!("not a window address: {address}"));
+    }
+    eval(&close_window_lua(address))?;
+    Ok(())
+}
+
+/// Resize a window to an exact pixel size (`width x height`). Used for
+/// restoring column widths in `scrolling` layout workspaces.
+pub fn resize_window(address: &str, width: i32, height: i32) -> Result<()> {
+    if !is_address(address) {
+        return Err(anyhow!("not a window address: {address}"));
+    }
+    if width <= 0 || height <= 0 {
+        return Ok(());
+    }
+    let sel = lua_string(&format!("address:{address}"));
+    let lua = format!(
+        "local w = hl.get_window({sel}) if w ~= nil then \
+         pcall(function() hl.dispatch(hl.dsp.window.resize({{ x = {width}, y = {height}, relative = false, window = w }})) end) end"
+    );
+    eval(&lua)?;
+    Ok(())
+}
+
+/// Lua that stacks `addrs[1..]` into a Hyprland tab group anchored on `addrs[0]`
+/// in order, then activates tab 1 and restores the previously focused window.
+fn group_windows_lua(addrs: &[String]) -> String {
+    let mut lua = String::from(
+        "local prev = hl.get_active_window and hl.get_active_window() or nil \
+         local W = {} ",
+    );
+    for (i, a) in addrs.iter().enumerate() {
+        let sel = lua_string(&format!("address:{a}"));
+        lua.push_str(&format!("W[{}] = hl.get_window({sel}) ", i + 1));
+    }
+    lua.push_str(
+        "if W[1] == nil then error(\"group anchor window is gone\", 0) end \
+         local function in_group(w) \
+           if w == nil then return false end \
+           local g = w.grouped \
+           return type(g) == \"table\" and #g > 0 \
+         end \
+         hl.dispatch(hl.dsp.focus({ window = W[1] })) \
+         if not in_group(W[1]) then hl.dispatch(hl.dsp.group.toggle()) end \
+         for i = 2, #W do \
+           local m = W[i] \
+           if m ~= nil then \
+             hl.dispatch(hl.dsp.focus({ window = m })) \
+             local joined = false \
+             for _, dir in ipairs({\"l\", \"r\", \"u\", \"d\"}) do \
+               local r = hl.dispatch(hl.dsp.window.move({ into_group = dir })) \
+               if type(r) ~= \"table\" or r.ok ~= false then \
+                 local cur = hl.get_window(\"address:\" .. tostring(m.address or \"\")) \
+                 if in_group(cur) then joined = true break end \
+               end \
+             end \
+             if not joined then \
+               pcall(function() \
+                 hl.dispatch(hl.dsp.window.float({ action = \"enable\", window = m })) \
+                 hl.dispatch(hl.dsp.focus({ window = W[1] })) \
+                 hl.dispatch(hl.dsp.window.float({ action = \"disable\", window = m })) \
+                 hl.dispatch(hl.dsp.focus({ window = m })) \
+                 for _, dir in ipairs({\"l\", \"r\", \"u\", \"d\"}) do \
+                   hl.dispatch(hl.dsp.window.move({ into_group = dir })) \
+                 end \
+               end) \
+             end \
+           end \
+         end \
+         pcall(function() hl.dispatch(hl.dsp.focus({ window = W[1] })) hl.dispatch(hl.dsp.group.active({ index = 1 })) end) \
+         if prev ~= nil then pcall(function() hl.dispatch(hl.dsp.focus({ window = prev })) end) end",
+    );
+    lua
+}
+
+/// Group `addrs` into a single Hyprland tab group in the given tab order.
+pub fn group_windows(addrs: &[String]) -> Result<()> {
+    if addrs.len() < 2 {
+        return Ok(());
+    }
+    if let Some(bad) = addrs.iter().find(|a| !is_address(a)) {
+        return Err(anyhow!("not a window address: {bad}"));
+    }
+    eval(&group_windows_lua(addrs))?;
+    Ok(())
+}
+
 /// Quote `s` for a regular expression (Hyprland matches rules with RE2) so
 /// that it matches exactly itself, as RE2's `QuoteMeta` does: ASCII
 /// characters other than letters, digits and `_` get a backslash, NUL is
@@ -1028,6 +1128,20 @@ mod tests {
     fn move_rejects_bad_address() {
         assert!(move_to_workspace_silent("main", "1").is_err());
         assert!(move_to_workspace_silent("0xzz", "1").is_err());
+        assert!(close_window("bad").is_err());
+        assert!(group_windows(&["0x1".into(), "bad".into()]).is_err());
+    }
+
+    #[test]
+    fn close_and_group_lua_builders() {
+        let c = close_window_lua("0x1a2b");
+        assert!(c.contains("hl.get_window(\"address:0x1a2b\")"));
+        assert!(c.contains("hl.dsp.window.close({ window = w })"));
+
+        let g = group_windows_lua(&["0x1".into(), "0x2".into()]);
+        assert!(g.contains("hl.dsp.group.toggle()"));
+        assert!(g.contains("into_group = dir"));
+        assert!(g.contains("hl.dsp.group.active({ index = 1 })"));
     }
 
     #[test]

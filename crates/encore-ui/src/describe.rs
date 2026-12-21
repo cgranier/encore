@@ -57,6 +57,7 @@ mod tests {
                         cwd: None,
                     }),
                     relaunch_foreground: relaunch,
+                    multiplexer: None,
                 }),
                 ..Default::default()
             },

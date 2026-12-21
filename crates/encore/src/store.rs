@@ -18,6 +18,23 @@ use std::time::{Duration, SystemTime};
 /// Name of the layout the watcher keeps current. Login restore uses it.
 pub const AUTO: &str = "last";
 
+/// Rollback snapshot saved automatically right before `encore switch`.
+pub const PREVIOUS: &str = "previous";
+
+/// Prefix for automatic per-monitor-topology layouts (e.g. `profile-DP-1_eDP-1`).
+pub const PROFILE_PREFIX: &str = "profile-";
+
+/// Build the layout name for a monitor profile key (e.g. `eDP-1` -> `profile-eDP-1`).
+pub fn profile_layout_name(key: &str) -> Option<String> {
+    let name = format!("{PROFILE_PREFIX}{key}");
+    validate(&name).ok().map(|()| name)
+}
+
+/// Whether `name` is an automatically maintained monitor-profile layout.
+pub fn is_profile_layout(name: &str) -> bool {
+    name.starts_with(PROFILE_PREFIX) && name.len() > PROFILE_PREFIX.len()
+}
+
 /// Number of rotated generations of `last` kept as `last-1` .. `last-3`.
 pub const BACKUPS: usize = 3;
 
@@ -408,6 +425,8 @@ pub(crate) mod testutil {
             secondary: false,
             disabled: false,
             tiled_layout: None,
+            group: None,
+            group_index: None,
         }
     }
 

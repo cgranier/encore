@@ -3,9 +3,10 @@
 # own menu (omarchy-menu-select / omarchy-menu-input). Run from the Omarchy
 # menu row in omarchy-menu.jsonc, the cgranier.encore bar widget, or a key.
 #
-#   encore-menu           list layouts, plus "Save current layout…"
-#   encore-menu restore   list layouts only
-#   encore-menu save      go straight to the name prompt
+#   encore-menu                list layouts, plus "Save current layout…"
+#   encore-menu restore [name] list layouts, or restore a named layout
+#   encore-menu switch [name]  switch to a layout (close unrelated windows first)
+#   encore-menu save           go straight to the name prompt
 #
 # Everything is done by the `encore` CLI on PATH; ENCORE overrides it.
 set -uo pipefail
@@ -19,6 +20,8 @@ ICON_LAYOUT=$'\U000f056e'
 ICON_AUTO=$'\U000f006f'
 ICON_BACKUP=$'\U000f02da'
 ICON_SKIPPED=$'\U000f0026'
+ICON_PREV=$'\U000f054c'
+ICON_PROFILE=$'\U000f0379'
 ICON_CURRENT="✓"
 ICON_SAVE=$'\U000f0193'
 ICON_UI=$'\U000f05af'
@@ -97,6 +100,27 @@ restore() {
   fi
 }
 
+switch_layout() {
+  local name=$1 output status summary
+  notify -t 4000 "Switching to $name" "Saving previous session, closing unrelated windows, and launching $name."
+  mkdir -p -m 700 "$STATE"
+  output=$(
+    {
+      echo "=== $(date '+%F %T %z') encore switch $name (menu)"
+      "$ENCORE" switch "$name" 2>&1
+      echo "=== exit status $?"
+    } | tee -a "$STATE/restore.log"
+  )
+  status=$(sed -n 's/^=== exit status \([0-9]*\)$/\1/p' <<<"$output" | tail -n1)
+  summary=$(grep -m1 -E '^(closed|launched|would close|would launch) ' <<<"$output")
+  if [[ $status == 0 ]]; then
+    notify "Switched to $name" "${summary:-Done.}"
+  else
+    notify -u critical "Switch to $name had problems" \
+      "$(grep -v '^===' <<<"$output" | grep -E '^ *failed |[Ee]rror' | head -n 5)"
+  fi
+}
+
 save() {
   local name output
   name=$(omarchy-menu-input "Save layout as") || exit 0
@@ -116,12 +140,14 @@ save() {
 }
 
 pick() {
-  local with_save=$1 current rows=() name kind detail selection icon
+  local mode=$1 current rows=() name kind detail selection icon
   current=$("$ENCORE" restored 2>/dev/null)
-  (( with_save )) && rows+=("$ICON_SAVE"$'\t'"$SAVE_ROW")
+  [[ $mode == all ]] && rows+=("$ICON_SAVE"$'\t'"$SAVE_ROW")
   while IFS=$'\t' read -r name kind detail; do
     case "$kind" in
       auto) icon=$ICON_AUTO; detail="Autosave · $detail" ;;
+      previous) icon=$ICON_PREV; detail="Switch back · $detail" ;;
+      profile) icon=$ICON_PROFILE; detail="Monitor profile · $detail" ;;
       backup) icon=$ICON_BACKUP; detail="Backup · $detail" ;;
       skipped) icon=$ICON_SKIPPED; detail="Login skipped · $detail" ;;
       *) icon=$ICON_LAYOUT ;;
@@ -129,7 +155,7 @@ pick() {
     [[ $name == "$current" ]] && icon=$ICON_CURRENT
     rows+=("$icon"$'\t'"$name"$'\t'"$detail")
   done < <(layouts)
-  if (( with_save )) && command -v "$ENCORE_UI" >/dev/null; then
+  if [[ $mode == all ]] && command -v "$ENCORE_UI" >/dev/null; then
     rows+=("$ICON_UI"$'\t'"$OPEN_UI_ROW")
   fi
   if (( ${#rows[@]} == 0 )); then
@@ -137,7 +163,9 @@ pick() {
     exit 0
   fi
 
-  selection=$(omarchy-menu-select "Layouts" "${rows[@]}") || exit 0
+  local heading="Layouts"
+  [[ $mode == switch ]] && heading="Switch to layout"
+  selection=$(omarchy-menu-select "$heading" "${rows[@]}") || exit 0
   # A row with subtext comes back as "<label><TAB><subtext>".
   name=${selection%%$'\t'*}
   if [[ $name == "$SAVE_ROW" ]]; then
@@ -145,18 +173,30 @@ pick() {
   elif [[ $name == "$OPEN_UI_ROW" ]]; then
     setsid -f "$ENCORE_UI" </dev/null >/dev/null 2>&1
   elif valid_name "$name"; then
-    restore "$name"
+    if [[ $mode == switch ]]; then
+      switch_layout "$name"
+    else
+      restore "$name"
+    fi
   fi
 }
 
 case "${1:-}" in
-  "") pick 1 ;;
+  "") pick all ;;
   restore)
     if [[ -n ${2:-} ]]; then
       valid_name "$2" || die "“$2” is not a valid layout name."
       restore "$2"
     else
-      pick 0
+      pick restore
+    fi
+    ;;
+  switch)
+    if [[ -n ${2:-} ]]; then
+      valid_name "$2" || die "“$2” is not a valid layout name."
+      switch_layout "$2"
+    else
+      pick switch
     fi
     ;;
   save) save ;;
@@ -164,7 +204,7 @@ case "${1:-}" in
     sed -n '2,10s/^# \{0,1\}//p' "$0"
     ;;
   *)
-    echo "Usage: encore-menu [restore [name]|save]" >&2
+    echo "Usage: encore-menu [restore [name]|switch [name]|save]" >&2
     exit 2
     ;;
 esac

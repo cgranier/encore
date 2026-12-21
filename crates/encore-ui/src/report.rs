@@ -29,10 +29,11 @@ fn pairs(items: &[(String, String)]) -> Vec<String> {
 pub fn sections(r: &Report) -> Vec<Section> {
     let all = [
         ("Failed", Tone::Bad, pairs(&r.failed)),
+        ("Closed", Tone::Plain, r.closed.clone()),
         ("Launched", Tone::Good, r.launched.clone()),
         ("Moved to their workspace", Tone::Plain, pairs(&r.moved)),
         ("Not launched", Tone::Plain, pairs(&r.skipped)),
-        ("Tiling rebuilt", Tone::Plain, pairs(&r.arranged)),
+        ("Tiling & groups", Tone::Plain, pairs(&r.arranged)),
         ("Tiling not rebuilt", Tone::Warn, pairs(&r.not_arranged)),
         ("Notes", Tone::Warn, pairs(&r.notes)),
         (
@@ -53,11 +54,20 @@ pub fn sections(r: &Report) -> Vec<Section> {
 
 /// One line for the status bar.
 pub fn summary(name: &str, r: &Report) -> String {
-    let mut text = format!(
-        "restored `{name}`: launched {}, not launched {}",
-        r.launched.len(),
-        r.skipped.len()
-    );
+    let mut text = if !r.closed.is_empty() {
+        format!(
+            "switched to `{name}`: closed {}, launched {}, not launched {}",
+            r.closed.len(),
+            r.launched.len(),
+            r.skipped.len()
+        )
+    } else {
+        format!(
+            "restored `{name}`: launched {}, not launched {}",
+            r.launched.len(),
+            r.skipped.len()
+        )
+    };
     for (n, what) in [(r.moved.len(), "moved"), (r.failed.len(), "failed")] {
         if n > 0 {
             text.push_str(&format!(", {what} {n}"));
@@ -91,7 +101,7 @@ mod tests {
                 "Failed (1)",
                 "Launched (2)",
                 "Not launched (1)",
-                "Tiling rebuilt (1)"
+                "Tiling & groups (1)"
             ]
         );
         assert_eq!(s[0].tone, Tone::Bad);

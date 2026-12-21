@@ -535,6 +535,7 @@ mod tests {
             shell: None,
             foreground: None,
             relaunch_foreground: false,
+            multiplexer: None,
         });
         w
     }

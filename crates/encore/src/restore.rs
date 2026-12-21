@@ -89,15 +89,18 @@ impl Default for Options {
 #[derive(Debug, Clone, Default)]
 pub struct Report {
     pub launched: Vec<String>,
+    /// Windows closed gracefully during a context switch (`encore switch`).
+    pub closed: Vec<String>,
     pub skipped: Vec<(String, String)>,
     /// Entries that could not be launched, or were launched but could not be
     /// moved to their workspace afterwards, with the reason.
     pub failed: Vec<(String, String)>,
-    /// Windows that missed their exec rules and were moved afterwards, with
-    /// the workspace they were moved to.
+    /// Windows that missed their exec rules (or were repositioned during a
+    /// switch / monitor-profile reflow) and were moved afterwards, with the
+    /// workspace they were moved to.
     pub moved: Vec<(String, String)>,
-    /// Workspaces whose tiling was rebuilt (or already matched), with what
-    /// was done.
+    /// Workspaces whose tiling or groups were rebuilt (or already matched),
+    /// with what was done.
     pub arranged: Vec<(String, String)>,
     /// Workspaces, or windows in them, whose saved tiled geometry could not
     /// be restored, with the reason.
@@ -111,14 +114,17 @@ pub struct Report {
     pub profiles_marked: Vec<(String, String)>,
 }
 
-/// Progress events emitted by [`restore_with_progress`] so callers (like
-/// `encore-ui`) can show live progress instead of blocking silently.
+/// Progress events emitted by [`restore_with_progress`] and
+/// [`switch_with_progress`] so callers (like `encore-ui`) can show live
+/// progress instead of blocking silently.
 #[derive(Debug, Clone)]
 pub enum RestoreEvent {
+    Closing { count: usize },
     Launching { index: usize, total: usize, label: String },
     WaitingHandoff { label: String },
     Fixup { pending: usize },
     Arranging { workspaces: usize },
+    Grouping { groups: usize },
 }
 
 /// How often the placement fallback polls the client list if the event socket
@@ -944,6 +950,292 @@ pub fn restore_with_progress(
         Some(crate::guard::RestoreGuard::acquire()?)
     };
     let mut report = Report::default();
+    restore_inner(layout, opts, false, &mut on_progress, &mut report)?;
+    Ok(report)
+}
+
+/// Pure diff of a live session against a target layout for context switching:
+/// returns `(close_indices, reposition_pairs)` where `close_indices` are indices
+/// into `live` to close gracefully, and `reposition_pairs` are
+/// `(entry_index, live_index)` pairs of kept windows that should be moved to
+/// their saved workspace/state.
+pub fn plan_switch_actions(
+    layout: &Layout,
+    live: &[Client],
+    cfg: &crate::config::Config,
+) -> (Vec<usize>, Vec<(usize, usize)>) {
+    let entries: Vec<(usize, &WindowEntry)> = layout
+        .windows
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| !w.disabled)
+        .collect();
+    let entry_refs: Vec<&WindowEntry> = entries.iter().map(|(_, w)| *w).collect();
+    let matches = match_present(&entry_refs, live);
+    let mut matched_live: HashSet<usize> = HashSet::new();
+    let mut reposition: Vec<(usize, usize)> = Vec::new();
+    for ((entry_idx, w), m) in entries.into_iter().zip(matches) {
+        if let Some(live_idx) = m {
+            matched_live.insert(live_idx);
+            let c = &live[live_idx];
+            let wrong_ws = !same_workspace(w, c.workspace.id, &c.workspace.name);
+            let wrong_state =
+                c.floating != w.floating || c.pinned != w.pinned || c.fullscreen != w.fullscreen;
+            if wrong_ws || wrong_state {
+                reposition.push((entry_idx, live_idx));
+            }
+        }
+    }
+    let close: Vec<usize> = live
+        .iter()
+        .enumerate()
+        .filter(|(i, c)| {
+            c.mapped
+                && !c.hidden
+                && !matched_live.contains(i)
+                && !cfg.is_ignored(&c.class)
+                && !cfg.is_title_ignored(&c.title)
+        })
+        .map(|(i, _)| i)
+        .collect();
+    (close, reposition)
+}
+
+/// Switch the live Hyprland session to `layout`: optionally snapshots the
+/// current session to `previous`, gracefully closes live windows that do not
+/// belong to `layout`, moves shared kept windows into place, and launches the
+/// missing windows of `layout`.
+pub fn switch(layout: &Layout, opts: &Options, save_previous: bool) -> Result<Report> {
+    switch_with_progress(layout, opts, save_previous, |_| {})
+}
+
+/// [`switch`] with streaming progress events.
+pub fn switch_with_progress(
+    layout: &Layout,
+    opts: &Options,
+    save_previous: bool,
+    mut on_progress: impl FnMut(RestoreEvent),
+) -> Result<Report> {
+    let _guard = if opts.dry_run {
+        None
+    } else {
+        Some(crate::guard::RestoreGuard::acquire()?)
+    };
+    let mut report = Report::default();
+    let cfg = crate::config::Config::load().unwrap_or_default();
+    let live = hypr::clients()?;
+    let live_monitors = hypr::monitors().unwrap_or_default();
+    let connected: Option<Vec<String>> = (!live_monitors.is_empty())
+        .then(|| live_monitors.iter().map(|m| m.name.clone()).collect());
+
+    // Snapshot the outgoing session to `previous` so 1-click switch-back works
+    // (including toggling back and forth via `encore switch previous`).
+    if save_previous {
+        if opts.dry_run {
+            println!("# save current live session to `{}`", crate::store::PREVIOUS);
+        } else if let Ok(prev) = crate::capture::snapshot_with(crate::store::PREVIOUS, &cfg) {
+            if crate::watch::launchable_count(&prev) > 0 {
+                if let Err(e) = crate::store::save(&prev) {
+                    report.notes.push((
+                        crate::store::PREVIOUS.into(),
+                        format!("could not save rollback snapshot: {e:#}"),
+                    ));
+                }
+            }
+        }
+    }
+
+    let (to_close, to_reposition) = plan_switch_actions(layout, &live, &cfg);
+
+    // 1. Gracefully close unrelated windows.
+    if !to_close.is_empty() {
+        on_progress(RestoreEvent::Closing {
+            count: to_close.len(),
+        });
+        let mut closed_addrs: Vec<(String, String)> = Vec::new();
+        for idx in to_close {
+            let c = &live[idx];
+            let lbl = if c.title.is_empty() {
+                c.class.clone()
+            } else {
+                format!("{} ({})", c.class, c.title)
+            };
+            if opts.dry_run {
+                println!("# close {lbl} ({})", c.address);
+                report.closed.push(lbl);
+            } else {
+                match hypr::close_window(&c.address) {
+                    Ok(()) => {
+                        closed_addrs.push((c.address.clone(), lbl.clone()));
+                        report.closed.push(lbl);
+                    }
+                    Err(e) => report
+                        .notes
+                        .push((lbl, format!("could not close window: {e:#}"))),
+                }
+            }
+        }
+        if !opts.dry_run && !closed_addrs.is_empty() {
+            let mut waiter = WindowWaiter::new(Duration::from_millis(150));
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                let Ok(now) = hypr::clients() else { break };
+                let remaining = closed_addrs
+                    .iter()
+                    .filter(|(a, _)| now.iter().any(|c| &c.address == a))
+                    .count();
+                if remaining == 0 {
+                    break;
+                }
+                waiter.wait_until(deadline);
+            }
+            if let Ok(now) = hypr::clients() {
+                for (a, lbl) in &closed_addrs {
+                    if now.iter().any(|c| &c.address == a) {
+                        report.notes.push((
+                            lbl.clone(),
+                            "still open after close request (may have unsaved changes)".into(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Move shared kept windows into their target workspace/state.
+    for (entry_idx, live_idx) in to_reposition {
+        let w = &layout.windows[entry_idx];
+        let c = &live[live_idx];
+        let Ok(ws) = workspace_selector(w) else {
+            continue;
+        };
+        if opts.dry_run {
+            println!("# move {} to workspace {ws}", label(w));
+            continue;
+        }
+        let mut effects =
+            effects_for(w, &layout.monitors, connected.as_deref()).unwrap_or_default();
+        clamp_floating_effects(&mut effects, w, &live_monitors);
+        let size = effects.iter().find_map(|e| match e {
+            Effect::Size(sw, sh) => Some((*sw, *sh)),
+            _ => None,
+        });
+        let pos = effects.iter().find_map(|e| match e {
+            Effect::Move(x, y) => Some((*x, *y)),
+            _ => None,
+        });
+        let center = effects.contains(&Effect::Center);
+        match hypr::apply_window_state(
+            &c.address,
+            &ws,
+            w.floating,
+            size,
+            pos,
+            center,
+            w.pinned,
+            w.fullscreen,
+        ) {
+            Ok(()) => report.moved.push((label(w), ws)),
+            Err(e) => report
+                .notes
+                .push((label(w), format!("could not reposition kept window: {e:#}"))),
+        }
+    }
+
+    // 3. Launch missing windows of the target layout, arrange, group, and focus.
+    let mut switch_opts = opts.clone();
+    switch_opts.missing_only = true;
+    restore_inner(layout, &switch_opts, true, &mut on_progress, &mut report)?;
+    Ok(report)
+}
+
+/// Non-disruptive live reflow for monitor-topology changes: moves currently
+/// open windows that match `layout` back to their saved workspaces, monitors,
+/// floating coordinates, and tiling without launching or closing any apps.
+pub fn reflow_to_layout(layout: &Layout) -> Result<Report> {
+    if crate::guard::restore_status() == crate::guard::RestoreStatus::Active {
+        return Ok(Report::default());
+    }
+    let _guard = crate::guard::RestoreGuard::acquire()?;
+    let mut report = Report::default();
+    let live = hypr::clients()?;
+    let live_monitors = hypr::monitors().unwrap_or_default();
+    let connected: Option<Vec<String>> = (!live_monitors.is_empty())
+        .then(|| live_monitors.iter().map(|m| m.name.clone()).collect());
+
+    let entries: Vec<(usize, &WindowEntry)> = layout
+        .windows
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| !w.disabled)
+        .collect();
+    let entry_refs: Vec<&WindowEntry> = entries.iter().map(|(_, w)| *w).collect();
+    let matches = match_present(&entry_refs, &live);
+    let mut assigned: Vec<(usize, String)> = Vec::new();
+    let mut touched: Vec<&WindowEntry> = Vec::new();
+
+    for ((entry_idx, w), m) in entries.into_iter().zip(matches) {
+        let Some(live_idx) = m else { continue };
+        let c = &live[live_idx];
+        assigned.push((entry_idx, c.address.clone()));
+        let Ok(ws) = workspace_selector(w) else {
+            continue;
+        };
+        let cur_mon = live_monitors
+            .iter()
+            .find(|mon| mon.id == c.monitor)
+            .map(|mon| mon.name.as_str())
+            .unwrap_or("");
+        let wrong_ws = !same_workspace(w, c.workspace.id, &c.workspace.name);
+        let wrong_mon = !w.monitor.is_empty() && cur_mon != w.monitor;
+        let wrong_state =
+            c.floating != w.floating || c.pinned != w.pinned || c.fullscreen != w.fullscreen;
+        if wrong_ws || wrong_mon || wrong_state {
+            let mut effects =
+                effects_for(w, &layout.monitors, connected.as_deref()).unwrap_or_default();
+            clamp_floating_effects(&mut effects, w, &live_monitors);
+            let size = effects.iter().find_map(|e| match e {
+                Effect::Size(sw, sh) => Some((*sw, *sh)),
+                _ => None,
+            });
+            let pos = effects.iter().find_map(|e| match e {
+                Effect::Move(x, y) => Some((*x, *y)),
+                _ => None,
+            });
+            let center = effects.contains(&Effect::Center);
+            if hypr::apply_window_state(
+                &c.address,
+                &ws,
+                w.floating,
+                size,
+                pos,
+                center,
+                w.pinned,
+                w.fullscreen,
+            )
+            .is_ok()
+            {
+                report.moved.push((label(w), ws));
+                touched.push(w);
+            }
+        }
+    }
+    if !touched.is_empty() {
+        let mut noop = |_| {};
+        arrange(layout, &touched, &assigned, true, &mut noop, &mut report);
+        restore_groups(layout, &assigned, &mut noop, &mut report);
+        restore_active_workspaces(layout, &live_monitors);
+    }
+    Ok(report)
+}
+
+fn restore_inner(
+    layout: &Layout,
+    opts: &Options,
+    force_focus_workspaces: bool,
+    on_progress: &mut impl FnMut(RestoreEvent),
+    report: &mut Report,
+) -> Result<()> {
     // Live window of each layout entry that has one: (entry index, address).
     let mut assigned: Vec<(usize, String)> = Vec::new();
 
@@ -1030,7 +1322,7 @@ pub fn restore_with_progress(
             && program_running(w, initial_exes.iter().map(String::as_str));
         (late, running, w.workspace_id, w.at[0], w.at[1])
     });
-    let mut clean_exit = CleanExit::new(&candidates, &mut report);
+    let mut clean_exit = CleanExit::new(&candidates, report);
     let mut waiter = if opts.dry_run {
         None
     } else {
@@ -1078,7 +1370,7 @@ pub fn restore_with_progress(
         };
         clamp_floating_effects(&mut effects, w, &live_monitors);
         let rules = exec_rules(&effects);
-        clean_exit.before_launch(w, opts.dry_run, &mut report);
+        clean_exit.before_launch(w, opts.dry_run, report);
         let leader = handoff_leader(&candidates, &started, k);
         let mut leader_just_up = false;
         if let Some(j) = leader {
@@ -1277,25 +1569,96 @@ pub fn restore_with_progress(
             &live_monitors,
             opts.fixup,
             waiter.as_mut(),
-            &mut on_progress,
-            &mut report,
+            on_progress,
+            report,
         );
-        if opts.arrange && !launched.is_empty() {
-            assigned.extend(resolved);
+        assigned.extend(resolved);
+        if opts.arrange && (!launched.is_empty() || force_focus_workspaces) {
+            let arrange_entries: Vec<&WindowEntry> = if launched.is_empty() {
+                layout.windows.iter().filter(|w| !w.disabled).collect()
+            } else {
+                launched.clone()
+            };
             arrange(
                 layout,
-                &launched,
+                &arrange_entries,
                 &assigned,
                 opts.arrange_on_screen,
-                &mut on_progress,
-                &mut report,
+                on_progress,
+                report,
             );
         }
+        restore_groups(layout, &assigned, on_progress, report);
     }
-    if fresh_session && !opts.dry_run && !launched.is_empty() {
+    if (fresh_session || force_focus_workspaces) && !opts.dry_run {
         restore_active_workspaces(layout, &live_monitors);
     }
-    Ok(report)
+    Ok(())
+}
+
+/// Restore Hyprland tab groups recorded in `layout` (`WindowEntry.group` +
+/// `group_index`) once windows are placed on their workspaces.
+fn restore_groups(
+    layout: &Layout,
+    assigned: &[(usize, String)],
+    on_progress: &mut impl FnMut(RestoreEvent),
+    report: &mut Report,
+) {
+    let mut groups: std::collections::BTreeMap<(i32, u32), Vec<(usize, usize)>> =
+        std::collections::BTreeMap::new();
+    for (idx, w) in layout.windows.iter().enumerate() {
+        if w.disabled {
+            continue;
+        }
+        if let Some(gid) = w.group {
+            groups
+                .entry((w.workspace_id, gid))
+                .or_default()
+                .push((w.group_index.unwrap_or(0), idx));
+        }
+    }
+    if groups.is_empty() {
+        return;
+    }
+    let Ok(live) = hypr::clients() else { return };
+    let mut todo: Vec<(i32, Vec<String>)> = Vec::new();
+    for ((ws_id, _gid), mut members) in groups {
+        members.sort_by_key(|(tab_idx, entry_idx)| (*tab_idx, *entry_idx));
+        let mut addrs: Vec<String> = Vec::new();
+        for (_, entry_idx) in members {
+            if let Some((_, addr)) = assigned.iter().find(|(e, _)| *e == entry_idx) {
+                if live.iter().any(|c| &c.address == addr && c.mapped) && !addrs.contains(addr) {
+                    addrs.push(addr.clone());
+                }
+            }
+        }
+        if addrs.len() < 2 {
+            continue;
+        }
+        // Skip if all members already belong to the same live Hyprland group.
+        let already_grouped = live
+            .iter()
+            .find(|c| c.address == addrs[0])
+            .is_some_and(|c| addrs.iter().all(|a| c.grouped.contains(a)));
+        if !already_grouped {
+            todo.push((ws_id, addrs));
+        }
+    }
+    if todo.is_empty() {
+        return;
+    }
+    on_progress(RestoreEvent::Grouping { groups: todo.len() });
+    for (ws_id, addrs) in todo {
+        let ws = format!("workspace {ws_id}");
+        match hypr::group_windows(&addrs) {
+            Ok(()) => report
+                .arranged
+                .push((ws, format!("grouped {} windows into tabs", addrs.len()))),
+            Err(e) => report
+                .notes
+                .push((ws, format!("grouping {} windows failed: {e:#}", addrs.len()))),
+        }
+    }
 }
 
 /// Clamp floating window `Move` coordinates so a window saved on a larger or
@@ -1738,14 +2101,39 @@ fn arrange_workspace(
         }
         // Handle `scrolling` and `master` layouts cleanly instead of failing.
         if active_layout == "scrolling" {
-            let live_count = clients
+            let live: Vec<&Client> = clients
                 .iter()
                 .filter(|c| c.mapped && !c.floating && c.workspace.id == ws.id)
-                .count();
-            return Ok((
-                format!("scrolling layout ({live_count} window(s))"),
-                Vec::new(),
-            ));
+                .collect();
+            let mon_max_w = monitors
+                .iter()
+                .find(|m| m.name == ws.monitor)
+                .map(|m| monitor_box(m).w as i32)
+                .unwrap_or(i32::MAX);
+            let mut resized = 0usize;
+            for &i in &saved {
+                let Some((_, addr)) = assigned.iter().find(|(e, _)| *e == i) else {
+                    continue;
+                };
+                let Some(c) = live.iter().find(|c| &c.address == addr) else {
+                    continue;
+                };
+                let want_w = layout.windows[i].size[0].min(mon_max_w);
+                if want_w > 0 && c.size[1] > 0 && (c.size[0] - want_w).abs() > 8 {
+                    if hypr::resize_window(&c.address, want_w, c.size[1]).is_ok() {
+                        resized += 1;
+                    }
+                }
+            }
+            let summary = if resized > 0 {
+                format!(
+                    "scrolling layout ({} window(s), {resized} column width(s) restored)",
+                    live.len()
+                )
+            } else {
+                format!("scrolling layout ({} window(s))", live.len())
+            };
+            return Ok((summary, Vec::new()));
         }
         if active_layout == "master" {
             let live: Vec<&Client> = clients
@@ -2000,6 +2388,8 @@ mod tests {
             secondary: false,
             disabled: false,
             tiled_layout: None,
+            group: None,
+            group_index: None,
         }
     }
 
@@ -2210,6 +2600,7 @@ mod tests {
                     cwd: None,
                 }),
                 relaunch_foreground,
+                multiplexer: None,
             });
             w
         };
@@ -2429,6 +2820,7 @@ mod tests {
             shell: None,
             foreground: None,
             relaunch_foreground: false,
+            multiplexer: None,
         });
         assert!(!program_running(&t, ["/usr/bin/alacritty"]));
     }
@@ -3022,5 +3414,45 @@ mod tests {
         let mut c = client("0x1", "kitty", "", 1, "1");
         c.mapped = false;
         assert!(correspond(&p, &[], &[c]).is_empty());
+    }
+
+    #[test]
+    fn switch_plan_keeps_shared_closes_unrelated_and_spares_ignored() {
+        let target = Layout {
+            schema: crate::model::SCHEMA,
+            name: "work".into(),
+            saved_at: chrono::Utc::now(),
+            monitors: Vec::new(),
+            windows: vec![
+                WindowEntry {
+                    class: "foot".into(),
+                    initial_class: "foot".into(),
+                    workspace_id: 2,
+                    workspace_name: "2".into(),
+                    ..Default::default()
+                },
+                WindowEntry {
+                    class: "firefox".into(),
+                    initial_class: "firefox".into(),
+                    workspace_id: 3,
+                    workspace_name: "3".into(),
+                    ..Default::default()
+                },
+            ],
+        };
+        let live = vec![
+            client("0x1", "foot", "", 1, "1"),       // shared, wrong ws -> reposition
+            client("0x2", "spotify", "", 4, "4"),    // unrelated -> close
+            client("0x3", "encore-ui", "", 1, "1"),  // ignored -> spare!
+            client("0x4", "firefox", "", 3, "3"),    // shared, right ws -> keep as-is
+        ];
+        let cfg = crate::config::Config::default();
+        let (close, reposition) = plan_switch_actions(&target, &live, &cfg);
+        assert_eq!(close, vec![1], "only spotify should be closed");
+        assert_eq!(
+            reposition,
+            vec![(0, 0)],
+            "foot on ws 1 should be moved to ws 2; firefox already in place"
+        );
     }
 }

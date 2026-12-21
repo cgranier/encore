@@ -57,8 +57,9 @@ use std::path::{Path, PathBuf};
 /// Only windows that are never worth reopening belong here.
 pub const DEFAULT_IGNORE_CLASSES: &[&str] = &[
     "encore-ui",
-    // Fullscreen screensaver (omarchy-launch-screensaver).
+    // Fullscreen screensaver (omarchy-launch-screensaver / omarchy-arcade-screensavers).
     "org.omarchy.screensaver",
+    "omarchy-screensaver",
     // The fastfetch "About" popup (omarchy-launch-about).
     "org.omarchy.about",
     // Floating terminal for package install/remove and other one-off menu actions.
@@ -154,6 +155,12 @@ pub struct Config {
     pub never_signal: Vec<String>,
     /// Entries of [`DEFAULT_NEVER_SIGNAL`] to drop (exact text).
     pub signal_anyway: Vec<String>,
+    /// Automatically maintain per-monitor-topology layouts (`profile-<monitors>`)
+    /// and reflow open windows when monitors are connected or disconnected.
+    pub auto_monitor_profiles: bool,
+    /// Automatically reattach `tmux` and `zellij` sessions running inside
+    /// terminals on restore (`tmux new-session -A -s ...` / `zellij attach -c ...`).
+    pub reattach_multiplexers: bool,
 }
 
 impl Default for Config {
@@ -175,6 +182,8 @@ impl Default for Config {
             new_window_commands: BTreeMap::new(),
             never_signal: Vec::new(),
             signal_anyway: Vec::new(),
+            auto_monitor_profiles: true,
+            reattach_multiplexers: true,
         }
     }
 }

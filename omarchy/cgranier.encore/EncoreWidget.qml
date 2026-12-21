@@ -30,8 +30,10 @@ BarWidget {
   property int savedCount: 0
   property int backupCount: 0
   property bool hasSkipped: false
+  property bool hasPrevious: false
+  property string monitorProfile: ""
   property bool showBackups: false
-  // Bounded list of `{ name, kind, windows, savedLocal }` for the PopupCard.
+  // Bounded list of `{ name, kind, windows, workspaces, icons, savedLocal }` for the PopupCard.
   property var layoutEntries: []
   property var backupEntries: []
 
@@ -111,6 +113,8 @@ BarWidget {
     root.watcherRunning = Boolean(parsed.watcher_running)
     root.restoreActive = Boolean(parsed.restore_active)
     root.sessionEnding = Boolean(parsed.session_ending)
+    root.hasPrevious = Boolean(parsed.has_previous)
+    root.monitorProfile = safeName(parsed.monitor_profile)
 
     var items = Array.isArray(parsed.layouts) ? parsed.layouts : []
     var activeWin = -1
@@ -133,7 +137,7 @@ BarWidget {
       var wsCount = Math.max(0, Math.min(99, Math.floor(Number(it.workspaces) || 0)))
       var icons = iconStripForClasses(it.classes)
       var kind = String(it.kind || "saved")
-      if (kind !== "saved" && kind !== "auto" && kind !== "backup" && kind !== "skipped")
+      if (kind !== "saved" && kind !== "auto" && kind !== "backup" && kind !== "skipped" && kind !== "previous" && kind !== "profile")
         kind = "saved"
       var when = String(it.saved_local || "").slice(0, 32)
       var row = { name: name, kind: kind, windows: count, workspaces: wsCount, icons: icons, savedLocal: when }
@@ -149,6 +153,9 @@ BarWidget {
         backupRows.push(row)
       } else if (kind === "skipped") {
         skipped = true
+      } else if (kind === "previous" || kind === "profile") {
+        // Shown via dedicated switch-back action or monitor-profile badge;
+        // omit from primary saved list to keep the popup uncluttered.
       } else {
         saved++
         savedRows.push(row)
@@ -216,6 +223,16 @@ BarWidget {
     root.bar.run("if command -v " + shellQuote(root.menuCommand) + " >/dev/null; then "
       + shellQuote(root.menuCommand) + " restore " + valid
       + "; else " + shellQuote(root.encoreCommand) + " restore " + valid + "; fi")
+    refreshTimer.restart()
+  }
+
+  function runSwitch(name) {
+    var valid = safeName(name)
+    if (!valid || !root.bar) return
+    root.popupOpen = false
+    root.bar.run("if command -v " + shellQuote(root.menuCommand) + " >/dev/null; then "
+      + shellQuote(root.menuCommand) + " switch " + valid
+      + "; else " + shellQuote(root.encoreCommand) + " switch " + valid + "; fi")
     refreshTimer.restart()
   }
 
@@ -353,6 +370,65 @@ BarWidget {
           font.family: Style.font.family
           font.pixelSize: Style.font.caption
           elide: Text.ElideRight
+        }
+
+        Text {
+          width: parent.width
+          textFormat: Text.PlainText
+          visible: root.monitorProfile !== ""
+          text: "󰍹 " + root.monitorProfile
+          color: Qt.alpha(Commons.Color.popups.text, 0.56)
+          font.family: Style.font.family
+          font.pixelSize: Style.font.caption
+          elide: Text.ElideRight
+        }
+      }
+
+      // 1-click switch-back pill when `previous` exists
+      Rectangle {
+        visible: root.hasPrevious
+        width: parent.width
+        radius: Style.space(6)
+        color: prevHover.containsMouse
+          ? Qt.alpha(Commons.Color.accent, 0.24)
+          : Qt.alpha(Commons.Color.accent, 0.12)
+        border.width: 1
+        border.color: Qt.alpha(Commons.Color.accent, 0.35)
+        implicitHeight: prevRow.implicitHeight + Style.space(10)
+
+        Behavior on color {
+          ColorAnimation { duration: Style.duration(150); easing.type: Easing.OutCubic }
+        }
+
+        Row {
+          id: prevRow
+          anchors.centerIn: parent
+          spacing: Style.space(6)
+
+          Text {
+            textFormat: Text.PlainText
+            text: "󰕌"
+            color: Commons.Color.accent
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption
+          }
+
+          Text {
+            textFormat: Text.PlainText
+            text: strings.t("action.switchBack")
+            color: Commons.Color.popups.text
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption
+            font.bold: true
+          }
+        }
+
+        MouseArea {
+          id: prevHover
+          anchors.fill: parent
+          hoverEnabled: true
+          cursorShape: Qt.PointingHandCursor
+          onClicked: root.runSwitch("previous")
         }
       }
 
@@ -526,6 +602,45 @@ BarWidget {
               hoverEnabled: true
               cursorShape: Qt.PointingHandCursor
               onClicked: root.runRestore(modelData.name)
+            }
+
+            // Inline 1-click context-switch pill on the right
+            Rectangle {
+              id: switchBtn
+              anchors {
+                right: parent.right
+                bottom: parent.bottom
+                rightMargin: Style.space(6)
+                bottomMargin: Style.space(4)
+              }
+              radius: Style.space(4)
+              color: switchMouse.containsMouse
+                ? Qt.alpha(Commons.Color.accent, 0.35)
+                : Qt.alpha(Commons.Color.popups.text, 0.08)
+              implicitWidth: switchLbl.implicitWidth + Style.space(10)
+              implicitHeight: switchLbl.implicitHeight + Style.space(4)
+
+              Behavior on color {
+                ColorAnimation { duration: Style.duration(150); easing.type: Easing.OutCubic }
+              }
+
+              Text {
+                id: switchLbl
+                anchors.centerIn: parent
+                textFormat: Text.PlainText
+                text: "󰯍 " + strings.t("action.switch")
+                color: switchMouse.containsMouse ? Commons.Color.accent : Qt.alpha(Commons.Color.popups.text, 0.78)
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+              }
+
+              MouseArea {
+                id: switchMouse
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: root.runSwitch(modelData.name)
+              }
             }
           }
         }

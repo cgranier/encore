@@ -23,7 +23,10 @@
   "kind.backup": "Backup",
   "kind.skipped": "Skipped",
   "section.backups": { "one": "Backups (%1)", "other": "Backups (%1)" },
+  "section.profiles": { "one": "Monitor profile (%1)", "other": "Monitor profiles (%1)" },
   "action.save": "Save…",
+  "action.switch": "Switch",
+  "action.switchBack": "Switch back",
   "action.restoreLast": "Restore last",
   "action.openUi": "Open Encore"
 }

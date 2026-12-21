@@ -52,11 +52,71 @@ pub const INTERESTING: &[&str] = &[
     "moveworkspacev2",
     "renameworkspace",
     "monitoradded",
+    "monitoraddedv2",
     "monitorremoved",
+    "monitorremovedv2",
 ];
 
 pub fn is_interesting(event: &str) -> bool {
     INTERESTING.contains(&event)
+}
+
+pub fn is_monitor_event(event: &str) -> bool {
+    matches!(
+        event,
+        "monitoradded" | "monitoraddedv2" | "monitorremoved" | "monitorremovedv2"
+    )
+}
+
+/// Debounced monitor-topology tracker used by `encore watch` so docking or
+/// undocking a multi-monitor setup settles before checking for a saved
+/// `profile-<monitors>` layout to reflow into.
+#[derive(Debug, Clone)]
+pub struct MonitorTracker {
+    settle: Duration,
+    current_key: Option<String>,
+    pending_since: Option<Instant>,
+}
+
+impl MonitorTracker {
+    pub fn new(initial_key: Option<String>, settle: Duration) -> Self {
+        Self {
+            settle,
+            current_key: initial_key,
+            pending_since: None,
+        }
+    }
+
+    pub fn on_event(&mut self, now: Instant, event: &str) {
+        if is_monitor_event(event) {
+            self.pending_since = Some(now);
+        }
+    }
+
+    pub fn next_deadline(&self, now: Instant) -> Option<Duration> {
+        let since = self.pending_since?;
+        Some((since + self.settle).saturating_duration_since(now))
+    }
+
+    pub fn due(&self, now: Instant) -> bool {
+        self.pending_since
+            .is_some_and(|since| now.duration_since(since) >= self.settle)
+    }
+
+    /// Record the freshly observed monitor key once settled. Returns
+    /// `Some(new_key)` only when the topology actually changed from a
+    /// previously known key.
+    pub fn settle_key(&mut self, new_key: Option<String>) -> Option<String> {
+        self.pending_since = None;
+        if new_key.is_some() && new_key != self.current_key {
+            let had_prev = self.current_key.is_some();
+            self.current_key = new_key.clone();
+            if had_prev {
+                return new_key;
+            }
+        }
+        None
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -778,5 +838,26 @@ mod tests {
         }
         // Debounced after the last app maps at 40 s.
         assert_eq!(settled, Some(42));
+    }
+
+    #[test]
+    fn monitor_tracker_debounces_and_detects_topology_changes() {
+        let t0 = Instant::now();
+        let mut mt = MonitorTracker::new(Some("eDP-1".into()), 3 * S);
+        assert!(!mt.due(t0));
+        mt.on_event(t0, "openwindow");
+        assert!(!mt.due(t0 + 5 * S));
+        mt.on_event(t0 + S, "monitoraddedv2");
+        assert!(!mt.due(t0 + 3 * S));
+        assert!(mt.due(t0 + 4 * S));
+        // Same topology -> no reflow.
+        assert_eq!(mt.settle_key(Some("eDP-1".into())), None);
+        // New topology -> returns new key.
+        mt.on_event(t0 + 10 * S, "monitoradded");
+        assert!(mt.due(t0 + 13 * S));
+        assert_eq!(
+            mt.settle_key(Some("DP-1_eDP-1".into())).as_deref(),
+            Some("DP-1_eDP-1")
+        );
     }
 }

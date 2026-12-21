@@ -927,6 +927,14 @@ impl Manager {
     }
 
     fn restore_selected(&mut self, cx: &mut Context<Self>) {
+        self.run_layout_op(false, cx);
+    }
+
+    fn switch_selected(&mut self, cx: &mut Context<Self>) {
+        self.run_layout_op(true, cx);
+    }
+
+    fn run_layout_op(&mut self, is_switch: bool, cx: &mut Context<Self>) {
         if self.restoring {
             return;
         }
@@ -936,8 +944,9 @@ impl Manager {
         if self.dirty(&layout.name) {
             self.set_status(
                 format!(
-                    "`{}` has unsaved edits; save or discard them before restoring",
-                    layout.name
+                    "`{}` has unsaved edits; save or discard them before {}",
+                    layout.name,
+                    if is_switch { "switching" } else { "restoring" }
                 ),
                 false,
             );
@@ -945,13 +954,18 @@ impl Manager {
             return;
         }
         let opts = restore::Options {
-            missing_only: !self.restore_all,
+            missing_only: is_switch || !self.restore_all,
             arrange: self.restore_arrange,
             ..Default::default()
         };
         self.restoring = true;
-        self.restore_progress = Some(format!("Starting restore of `{}`…", layout.name));
-        self.set_status(format!("restoring `{}`…", layout.name), true);
+        let start_msg = if is_switch {
+            format!("Switching to `{}`…", layout.name)
+        } else {
+            format!("Starting restore of `{}`…", layout.name)
+        };
+        self.restore_progress = Some(start_msg.clone());
+        self.set_status(start_msg, true);
         cx.notify();
 
         let (tx, rx) = mpsc::channel::<RestoreEvent>();
@@ -959,11 +973,17 @@ impl Manager {
         let name = layout.name.clone();
         std::thread::spawn(move || {
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                restore::restore_with_progress(&layout, &opts, |ev| {
-                    let _ = tx.send(ev);
-                })
+                if is_switch {
+                    restore::switch_with_progress(&layout, &opts, true, |ev| {
+                        let _ = tx.send(ev);
+                    })
+                } else {
+                    restore::restore_with_progress(&layout, &opts, |ev| {
+                        let _ = tx.send(ev);
+                    })
+                }
             }))
-            .unwrap_or_else(|_| Err(anyhow::anyhow!("restore panicked")));
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("operation panicked")));
             let _ = done_tx.send(res);
         });
 
@@ -974,6 +994,9 @@ impl Manager {
             let mut latest: Option<String> = None;
             while let Ok(ev) = rx.try_recv() {
                 latest = Some(match ev {
+                    RestoreEvent::Closing { count } => {
+                        format!("Closing {count} unrelated window(s)…")
+                    }
                     RestoreEvent::Launching {
                         index,
                         total,
@@ -988,12 +1011,17 @@ impl Manager {
                     RestoreEvent::Arranging { workspaces } => {
                         format!("Arranging {workspaces} workspace(s)…")
                     }
+                    RestoreEvent::Grouping { groups } => {
+                        format!("Restoring {groups} window group(s)…")
+                    }
                 });
             }
             if let Ok(result) = done_rx.try_recv() {
                 let _ = this.update(cx, |this, cx| {
                     this.restoring = false;
                     this.restore_progress = None;
+                    this.load_layouts();
+                    this.select_name(&name);
                     this.refresh_live_state();
                     let at = chrono::Local::now().format("%H:%M").to_string();
                     match result {
@@ -1006,7 +1034,8 @@ impl Manager {
                             });
                         }
                         Err(e) => {
-                            let text = format!("restore failed: {e:#}");
+                            let verb = if is_switch { "switch" } else { "restore" };
+                            let text = format!("{verb} failed: {e:#}");
                             this.set_status(text.clone(), false);
                             this.last_restore = Some(LastRestore {
                                 layout: name,
@@ -1149,12 +1178,17 @@ impl Manager {
         let saved_rows: Vec<(usize, &Layout)> = matching
             .iter()
             .copied()
-            .filter(|(_, l)| !is_auto_kind(&l.name))
+            .filter(|(_, l)| !is_auto_kind(&l.name) && !store::is_profile_layout(&l.name))
+            .collect();
+        let profile_rows: Vec<(usize, &Layout)> = matching
+            .iter()
+            .copied()
+            .filter(|(_, l)| store::is_profile_layout(&l.name))
             .collect();
         let auto_rows: Vec<(usize, &Layout)> = matching
             .iter()
             .copied()
-            .filter(|(_, l)| is_auto_kind(&l.name))
+            .filter(|(_, l)| is_auto_kind(&l.name) && !store::is_profile_layout(&l.name))
             .collect();
 
         let render_row = |(i, l): (usize, &Layout), cx: &mut Context<Self>| {
@@ -1162,6 +1196,18 @@ impl Manager {
             let dirty = self.dirty(&l.name);
             let active = self.active_restored.as_deref() == Some(l.name.as_str());
             let skipped = l.name == "last-skipped";
+            let is_previous = l.name == store::PREVIOUS;
+            let display_name = l
+                .name
+                .strip_prefix(store::PROFILE_PREFIX)
+                .map(|k| format!("󰍹 {k}"))
+                .unwrap_or_else(|| {
+                    if is_previous {
+                        "󰕌 previous".into()
+                    } else {
+                        l.name.clone()
+                    }
+                });
             let when = l
                 .saved_at
                 .with_timezone(&chrono::Local)
@@ -1214,7 +1260,7 @@ impl Manager {
                                     FontWeight::NORMAL
                                 })
                                 .text_color(if selected { t.fg_bright } else { t.fg })
-                                .child(l.name.clone()),
+                                .child(display_name),
                         )
                         .when(active, |d| {
                             d.child(
@@ -1417,6 +1463,19 @@ impl Manager {
                                         .child("SAVED"),
                                 )
                                 .children(saved_rows.into_iter().map(|r| render_row(r, cx)))
+                            })
+                            .when(!profile_rows.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .px_4()
+                                        .pt_3()
+                                        .pb_1()
+                                        .text_xs()
+                                        .text_color(t.fg_dim)
+                                        .font_weight(FontWeight::BOLD)
+                                        .child("MONITOR PROFILES"),
+                                )
+                                .children(profile_rows.into_iter().map(|r| render_row(r, cx)))
                             })
                             .when(!auto_rows.is_empty(), |d| {
                                 d.child(
@@ -1927,7 +1986,6 @@ impl Manager {
                                 div()
                                     .w_full()
                                     .min_w_0()
-                                    .truncate()
                                     .text_xs()
                                     .text_color(t.fg_dim)
                                     .child(format!("Saved {saved} · {monitors}")),
@@ -2484,7 +2542,6 @@ impl Manager {
                                         div()
                                             .w_full()
                                             .min_w_0()
-                                            .truncate()
                                             .font_family("monospace")
                                             .text_xs()
                                             .text_color(t.fg_dim)
@@ -2543,6 +2600,32 @@ impl Manager {
                         Box::new(cx.listener(|this, _, _, cx| {
                             this.config.mark_browser_clean_exit =
                                 !this.config.mark_browser_clean_exit;
+                            this.config_dirty = true;
+                            this.close_warned = false;
+                            cx.notify();
+                        })),
+                    ))
+                    .child(toggle_row(
+                        "toggle-monitor-profiles",
+                        "Auto-save & reflow per monitor profile",
+                        "Maintain profile-<monitors> layouts automatically and reflow open windows when docking or undocking displays.",
+                        cfg.auto_monitor_profiles,
+                        Box::new(cx.listener(|this, _, _, cx| {
+                            this.config.auto_monitor_profiles =
+                                !this.config.auto_monitor_profiles;
+                            this.config_dirty = true;
+                            this.close_warned = false;
+                            cx.notify();
+                        })),
+                    ))
+                    .child(toggle_row(
+                        "toggle-mux-reattach",
+                        "Auto-reattach tmux & zellij sessions",
+                        "Reopen terminals running tmux or zellij directly back into their saved session on restore.",
+                        cfg.reattach_multiplexers,
+                        Box::new(cx.listener(|this, _, _, cx| {
+                            this.config.reattach_multiplexers =
+                                !this.config.reattach_multiplexers;
                             this.config_dirty = true;
                             this.close_warned = false;
                             cx.notify();
@@ -2936,6 +3019,18 @@ impl Manager {
                                     .when(w.fullscreen > 0, |d| {
                                         d.child(tinted_pill(fs_label, t.yellow, t))
                                     })
+                                    .when_some(w.group, |d, gid| {
+                                        d.child(tinted_pill(format!("󰓩 group {gid}"), t.accent, t))
+                                    })
+                                    .when_some(
+                                        w.launch
+                                            .terminal
+                                            .as_ref()
+                                            .and_then(|th| th.multiplexer.clone()),
+                                        |d, mux| {
+                                            d.child(tinted_pill(format!("󰆍 {mux}"), t.green, t))
+                                        },
+                                    )
                                     .when_some(live_client, |d, c| {
                                         d.child(tinted_pill(
                                             format!("● Open · ws {}", c.workspace.name),
@@ -3271,6 +3366,14 @@ impl Manager {
         };
         let restore_disabled =
             self.restoring || dirty || !has_selection || (!self.restore_all && missing_count == 0);
+        let switch_label: SharedString = if self.restoring {
+            "Switching…".into()
+        } else if self.selected_name().as_deref() == Some(store::PREVIOUS) {
+            "󰕌 Switch back".into()
+        } else {
+            "󰯍 Switch".into()
+        };
+        let switch_disabled = self.restoring || dirty || !has_selection;
 
         div()
             .w_full()
@@ -3351,6 +3454,14 @@ impl Manager {
                             this.restore_arrange = !this.restore_arrange;
                             cx.notify();
                         }),
+                    ))
+                    .child(button_str(
+                        "switch",
+                        switch_label,
+                        t,
+                        false,
+                        switch_disabled,
+                        cx.listener(|this, _, _, cx| this.switch_selected(cx)),
                     ))
                     .child(button_str(
                         "restore",

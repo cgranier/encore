@@ -54,6 +54,34 @@ enum Cmd {
         #[arg(long)]
         no_arrange_on_screen: bool,
     },
+    /// Switch the live session to a saved layout: snapshot the current session
+    /// to "previous", gracefully close windows not in the target layout, and
+    /// restore the target
+    Switch {
+        /// Target layout name (use "previous" to switch back)
+        name: String,
+        /// Print what would close, move, and launch without changing anything
+        #[arg(long)]
+        dry_run: bool,
+        /// Milliseconds to wait between launches
+        #[arg(long, default_value_t = 250)]
+        stagger: u64,
+        /// Do not overwrite the "previous" rollback snapshot before switching
+        #[arg(long)]
+        no_save_previous: bool,
+        /// Seconds to watch for windows that ignored their placement rules
+        #[arg(long, default_value_t = 20, value_name = "SECS")]
+        fixup: u64,
+        /// Do not move windows that ignored their placement rules
+        #[arg(long, conflicts_with = "fixup")]
+        no_fixup: bool,
+        /// Do not rebuild tiling on target workspaces
+        #[arg(long)]
+        no_arrange: bool,
+        /// Rebuild tiling only on workspaces that are not on screen
+        #[arg(long)]
+        no_arrange_on_screen: bool,
+    },
     /// List saved layouts
     List {
         /// Output structured JSON instead of a table
@@ -134,34 +162,33 @@ fn main() -> Result<()> {
                 arrange_on_screen: !no_arrange_on_screen,
             };
             let report = restore::restore(&layout, &opts)?;
-            let verb = if dry_run { "would launch" } else { "launched" };
-            println!("{verb} {} window(s) from `{name}`", report.launched.len());
-            for (label, why) in &report.skipped {
-                println!("  skipped {label}: {why}");
-            }
-            for (label, ws) in &report.moved {
-                println!("  moved {label} to workspace {ws}");
-            }
-            for (ws, what) in &report.arranged {
-                println!("  arranged {ws}: {what}");
-            }
-            for (what, why) in &report.not_arranged {
-                println!("  not arranged {what}: {why}");
-            }
-            let mark = if dry_run { "would mark" } else { "marked" };
-            for (prefs, was) in &report.profiles_marked {
-                println!("  {mark} {prefs} as cleanly exited (exit_type was {was})");
-            }
-            for (label, why) in &report.notes {
-                println!("  note {label}: {why}");
-            }
-            for (label, why) in &report.failed {
-                eprintln!("  failed {label}: {why}");
-            }
-            if !report.failed.is_empty() {
-                eprintln!("{} window(s) failed", report.failed.len());
-                std::process::exit(1);
-            }
+            print_restore_report(&name, &report, dry_run);
+        }
+        Cmd::Switch {
+            name,
+            dry_run,
+            stagger,
+            no_save_previous,
+            fixup,
+            no_fixup,
+            no_arrange,
+            no_arrange_on_screen,
+        } => {
+            let layout = store::load(&name)?;
+            let opts = restore::Options {
+                dry_run,
+                stagger: Duration::from_millis(stagger),
+                missing_only: true,
+                fixup: if no_fixup {
+                    Duration::ZERO
+                } else {
+                    Duration::from_secs(fixup)
+                },
+                arrange: !no_arrange,
+                arrange_on_screen: !no_arrange_on_screen,
+            };
+            let report = restore::switch(&layout, &opts, !no_save_previous)?;
+            print_restore_report(&name, &report, dry_run);
         }
         Cmd::List { json } => {
             let layouts = store::list()?;
@@ -197,12 +224,18 @@ fn main() -> Result<()> {
                 guard::ending_status(instance.as_deref()),
                 guard::Ending::Active(_)
             );
+            let monitor_profile = hypr::monitors().ok().and_then(|ms| {
+                encore::model::monitor_profile_key_from_names(ms.iter().map(|m| m.name.as_str()))
+            });
+            let has_previous = layouts.iter().any(|l| l.name == store::PREVIOUS);
             if json {
                 let payload = serde_json::json!({
                     "restored": restored,
                     "watcher_running": watcher_running,
                     "restore_active": restore_active,
                     "session_ending": session_ending,
+                    "monitor_profile": monitor_profile,
+                    "has_previous": has_previous,
                     "layouts": layouts.iter().map(layout_summary_json).collect::<Vec<_>>(),
                 });
                 println!("{}", serde_json::to_string(&payload)?);
@@ -215,6 +248,9 @@ fn main() -> Result<()> {
                     "watcher: {}",
                     if watcher_running { "running" } else { "stopped" }
                 );
+                if let Some(mp) = &monitor_profile {
+                    println!("monitor_profile: {mp}");
+                }
                 if restore_active {
                     println!("restore: active");
                 }
@@ -253,9 +289,57 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+fn print_restore_report(name: &str, report: &restore::Report, dry_run: bool) {
+    let verb = if dry_run { "would launch" } else { "launched" };
+    if !report.closed.is_empty() {
+        let close_verb = if dry_run { "would close" } else { "closed" };
+        println!(
+            "{close_verb} {} window(s), {verb} {} window(s) from `{name}`",
+            report.closed.len(),
+            report.launched.len()
+        );
+    } else {
+        println!("{verb} {} window(s) from `{name}`", report.launched.len());
+    }
+    for label in &report.closed {
+        let cv = if dry_run { "would close" } else { "closed" };
+        println!("  {cv} {label}");
+    }
+    for (label, why) in &report.skipped {
+        println!("  skipped {label}: {why}");
+    }
+    for (label, ws) in &report.moved {
+        println!("  moved {label} to workspace {ws}");
+    }
+    for (ws, what) in &report.arranged {
+        println!("  arranged {ws}: {what}");
+    }
+    for (what, why) in &report.not_arranged {
+        println!("  not arranged {what}: {why}");
+    }
+    let mark = if dry_run { "would mark" } else { "marked" };
+    for (prefs, was) in &report.profiles_marked {
+        println!("  {mark} {prefs} as cleanly exited (exit_type was {was})");
+    }
+    for (label, why) in &report.notes {
+        println!("  note {label}: {why}");
+    }
+    for (label, why) in &report.failed {
+        eprintln!("  failed {label}: {why}");
+    }
+    if !report.failed.is_empty() {
+        eprintln!("{} window(s) failed", report.failed.len());
+        std::process::exit(1);
+    }
+}
+
 fn layout_kind(name: &str) -> &'static str {
     if name == store::AUTO {
         "auto"
+    } else if name == store::PREVIOUS {
+        "previous"
+    } else if store::is_profile_layout(name) {
+        "profile"
     } else if name == "last-skipped" {
         "skipped"
     } else if (1..=store::BACKUPS).any(|n| name == format!("{}-{n}", store::AUTO)) {
@@ -458,12 +542,41 @@ fn watch(debounce: Duration) -> Result<()> {
     } else {
         watch::Watcher::new(timing, now)
     };
+    let initial_mon_key = hypr::monitors().ok().and_then(|ms| {
+        encore::model::monitor_profile_key_from_names(ms.iter().map(|m| m.name.as_str()))
+    });
+    let mut mon_tracker = watch::MonitorTracker::new(initial_mon_key, Duration::from_secs(3));
     let mut events = hypr::Events::connect(w.next_deadline(now))
         .context("subscribing to Hyprland events")?;
     while let Some(ev) = events.next() {
         let ev = ev?;
         let now = Instant::now();
         w.event(now, &ev.name);
+        mon_tracker.on_event(now, &ev.name);
+        if mon_tracker.due(now) && !ending() && guard::restore_status() != guard::RestoreStatus::Active {
+            let new_key = hypr::monitors().ok().and_then(|ms| {
+                encore::model::monitor_profile_key_from_names(ms.iter().map(|m| m.name.as_str()))
+            });
+            if let Some(key) = mon_tracker.settle_key(new_key) {
+                let cfg = config::Config::load().unwrap_or_default();
+                if cfg.auto_monitor_profiles {
+                    if let Some(prof_name) = store::profile_layout_name(&key) {
+                        if let Ok(prof_layout) = store::load(&prof_name) {
+                            match restore::reflow_to_layout(&prof_layout) {
+                                Ok(rep) if !rep.moved.is_empty() => eprintln!(
+                                    "encore: monitor profile `{key}` active; reflowed {} window(s)",
+                                    rep.moved.len()
+                                ),
+                                Ok(_) => {}
+                                Err(e) => eprintln!(
+                                    "encore: monitor profile reflow for `{key}` failed: {e:#}"
+                                ),
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let was_ending = w.ending();
         let due = w.poll_session(now, ending, guard::restore_status);
         if w.ending() != was_ending {
@@ -476,7 +589,12 @@ fn watch(debounce: Duration) -> Result<()> {
         if due {
             autosave(&mut w, &ending);
         }
-        let _ = events.set_timeout(w.next_deadline(Instant::now()));
+        let now2 = Instant::now();
+        let mut next = w.next_deadline(now2);
+        if let Some(md) = mon_tracker.next_deadline(now2) {
+            next = next.min(md.max(Duration::from_millis(100)));
+        }
+        let _ = events.set_timeout(next);
     }
     // The socket closed: Hyprland is exiting (logout, crash). Windows may be
     // half closed by now, so deliberately do not write.
@@ -485,7 +603,8 @@ fn watch(debounce: Duration) -> Result<()> {
 
 /// Take a snapshot and write it to `last` if the watch rules allow.
 fn autosave(w: &mut watch::Watcher, ending: &impl Fn() -> bool) {
-    let snap = match capture::snapshot(store::AUTO) {
+    let cfg = config::Config::load().unwrap_or_default();
+    let snap = match capture::snapshot_with(store::AUTO, &cfg) {
         Ok(l) => l,
         Err(e) => {
             eprintln!("encore: snapshot failed: {e:#}");
@@ -502,11 +621,22 @@ fn autosave(w: &mut watch::Watcher, ending: &impl Fn() -> bool) {
     let now = Instant::now();
     match w.decide(now, &snap, last.as_ref()) {
         watch::Decision::Write => match store::save(&snap) {
-            Ok(path) => eprintln!(
-                "encore: wrote {} window(s) to {}",
-                snap.windows.len(),
-                path.display()
-            ),
+            Ok(path) => {
+                eprintln!(
+                    "encore: wrote {} window(s) to {}",
+                    snap.windows.len(),
+                    path.display()
+                );
+                if cfg.auto_monitor_profiles {
+                    if let Some(key) = encore::model::monitor_profile_key(&snap.monitors) {
+                        if let Some(prof_name) = store::profile_layout_name(&key) {
+                            let mut prof = snap.clone();
+                            prof.name = prof_name;
+                            let _ = store::save(&prof);
+                        }
+                    }
+                }
+            }
             Err(e) => {
                 eprintln!("encore: autosave failed: {e:#}");
                 w.failed(now);

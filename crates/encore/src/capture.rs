@@ -158,8 +158,33 @@ fn read_foreground_candidates(shell: &terminal::ProcStat) -> Vec<Proc> {
         .collect()
 }
 
+/// Query `tmux list-clients` once to map tmux client PIDs to session names.
+fn read_tmux_clients() -> Vec<(i32, String)> {
+    std::process::Command::new("tmux")
+        .args(["list-clients", "-F", "#{client_pid}\t#{session_name}"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| terminal::parse_tmux_clients(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_default()
+}
+
+/// Read `ZELLIJ_SESSION_NAME` from a process's `/proc/<pid>/environ`.
+fn read_zellij_env(pid: i32) -> Option<String> {
+    let raw = fs::read(format!("/proc/{pid}/environ")).ok()?;
+    pick_vars(&raw, &["ZELLIJ_SESSION_NAME"])
+        .remove("ZELLIJ_SESSION_NAME")
+        .filter(|s| !s.is_empty())
+}
+
 /// Build the terminal hint for one window of terminal process `pid`.
-fn terminal_hint(pid: i32, kind: TerminalKind, title: &str, cfg: &Config) -> TerminalHint {
+fn terminal_hint(
+    pid: i32,
+    kind: TerminalKind,
+    title: &str,
+    cfg: &Config,
+    tmux_cache: &mut Option<Vec<(i32, String)>>,
+) -> TerminalHint {
     let children = read_children(pid);
     let shells = terminal::shells(&children);
     let candidates: Vec<Vec<Proc>> = shells
@@ -176,7 +201,23 @@ fn terminal_hint(pid: i32, kind: TerminalKind, title: &str, cfg: &Config) -> Ter
     let foreground = shell
         .and_then(|s| shells.iter().position(|c| c.stat.pid == s.stat.pid))
         .and_then(|i| foregrounds[i]);
-    build_hint(kind, shell, foreground, cfg)
+    let mut tmux_slice: &[(i32, String)] = &[];
+    let mut zellij_env: Option<String> = None;
+    if let Some(fg) = foreground {
+        let names = fg.names();
+        if names
+            .iter()
+            .any(|n| terminal::unwrap_program_name(n) == "tmux" || n.starts_with("tmux:"))
+        {
+            tmux_slice = tmux_cache.get_or_insert_with(read_tmux_clients).as_slice();
+        } else if names
+            .iter()
+            .any(|n| terminal::unwrap_program_name(n) == "zellij")
+        {
+            zellij_env = read_zellij_env(fg.stat.pid);
+        }
+    }
+    build_hint_with_mux(kind, shell, foreground, cfg, tmux_slice, zellij_env.as_deref())
 }
 
 /// Pure part of `terminal_hint`.
@@ -186,15 +227,39 @@ pub fn build_hint(
     foreground: Option<&Proc>,
     cfg: &Config,
 ) -> TerminalHint {
+    build_hint_with_mux(kind, shell, foreground, cfg, &[], None)
+}
+
+/// Pure part of `terminal_hint` with multiplexer metadata injected.
+pub fn build_hint_with_mux(
+    kind: TerminalKind,
+    shell: Option<&Proc>,
+    foreground: Option<&Proc>,
+    cfg: &Config,
+    tmux_clients: &[(i32, String)],
+    zellij_env: Option<&str>,
+) -> TerminalHint {
+    let mut multiplexer: Option<String> = None;
     let foreground = foreground.map(|f| {
         let [argv0, comm] = f.names();
+        let mut argv = f.argv.clone();
+        let mut relaunch = cfg.may_relaunch(&f.names());
+        if let Some((label, mux_argv)) =
+            terminal::multiplexer_reattach(&f.names(), &f.argv, f.stat.pid, tmux_clients, zellij_env)
+        {
+            multiplexer = Some(label);
+            if cfg.reattach_multiplexers || relaunch {
+                argv = mux_argv;
+                relaunch = true;
+            }
+        }
         (
             ForegroundProcess {
                 name: if argv0.is_empty() { comm } else { argv0 }.to_string(),
-                argv: f.argv.clone(),
+                argv,
                 cwd: f.cwd.clone(),
             },
-            cfg.may_relaunch(&f.names()),
+            relaunch,
         )
     });
     TerminalHint {
@@ -210,6 +275,7 @@ pub fn build_hint(
             .as_ref()
             .is_some_and(|(f, ok)| *ok && !f.argv.is_empty()),
         foreground: foreground.map(|(f, _)| f),
+        multiplexer,
     }
 }
 
@@ -324,6 +390,51 @@ pub fn is_special_workspace(name: &str) -> bool {
     name == "special" || name.starts_with("special:")
 }
 
+/// Whether a process command line belongs to a screensaver (such as Omarchy's
+/// arcade QML screensaver launched with `--screensaver`). Screensavers are
+/// transient idle overlays and must never pollute saved layouts.
+pub fn is_screensaver_argv(argv: &[String]) -> bool {
+    argv.iter().any(|a| {
+        a == "--screensaver"
+            || a.contains("omarchy-arcade-screensavers")
+            || a.contains("omarchy-launch-screensaver")
+    })
+}
+
+/// Assign sequential 1-based group IDs and 0-based tab indices from Hyprland's
+/// `Client.grouped` address lists. Only groups with ≥2 captured windows are
+/// recorded.
+pub fn assign_groups(addresses: &[String], grouped: &[Vec<String>], windows: &mut [WindowEntry]) {
+    let mut next_id: u32 = 1;
+    let mut by_key: HashMap<Vec<String>, u32> = HashMap::new();
+    let mut member_counts: HashMap<u32, usize> = HashMap::new();
+    let mut assigned: Vec<Option<(u32, usize)>> = Vec::with_capacity(windows.len());
+    for (addr, grp) in addresses.iter().zip(grouped.iter()) {
+        if grp.len() < 2 {
+            assigned.push(None);
+            continue;
+        }
+        let mut key = grp.clone();
+        key.sort();
+        let gid = *by_key.entry(key).or_insert_with(|| {
+            let id = next_id;
+            next_id += 1;
+            id
+        });
+        let idx = grp.iter().position(|a| a == addr).unwrap_or(0);
+        *member_counts.entry(gid).or_default() += 1;
+        assigned.push(Some((gid, idx)));
+    }
+    for (w, info) in windows.iter_mut().zip(assigned) {
+        if let Some((gid, idx)) = info {
+            if member_counts.get(&gid).copied().unwrap_or(0) >= 2 {
+                w.group = Some(gid);
+                w.group_index = Some(idx);
+            }
+        }
+    }
+}
+
 /// Whether a window is captured at all.
 pub fn should_capture(c: &hypr::Client, cfg: &Config) -> bool {
     c.mapped
@@ -388,11 +499,14 @@ pub fn snapshot_with(name: &str, cfg: &Config) -> Result<Layout> {
 
     let mut desktop_urls: Option<Vec<String>> = None;
     let mut desktop_entries: Option<Vec<DesktopEntry>> = None;
+    let mut tmux_cache: Option<Vec<(i32, String)>> = None;
     let mut envs: HashMap<i32, Vec<u8>> = HashMap::new();
     let mut exes: HashMap<i32, Option<String>> = HashMap::new();
     let mut argvs: HashMap<i32, Vec<String>> = HashMap::new();
     let mut cwds: HashMap<i32, Option<String>> = HashMap::new();
     let mut windows = Vec::new();
+    let mut captured_addrs: Vec<String> = Vec::new();
+    let mut captured_groups: Vec<Vec<String>> = Vec::new();
     for c in clients {
         if !should_capture(&c, cfg) {
             continue;
@@ -402,6 +516,9 @@ pub fn snapshot_with(name: &str, cfg: &Config) -> Result<Layout> {
             .entry(c.pid)
             .or_insert_with(|| read_argv_with_exe(c.pid, exe.as_deref()))
             .clone();
+        if is_screensaver_argv(&argv) {
+            continue;
+        }
         let cwd = cwds.entry(c.pid).or_insert_with(|| read_cwd(c.pid)).clone();
         let environ = envs.entry(c.pid).or_insert_with(|| read_environ(c.pid));
         let mut launch = Launch {
@@ -432,7 +549,7 @@ pub fn snapshot_with(name: &str, cfg: &Config) -> Result<Layout> {
 
         if !is_packaged && (cfg.is_terminal(&c.class) || cfg.is_terminal(&c.initial_class)) {
             let kind = TerminalKind::from_program(&program_names);
-            launch.terminal = Some(terminal_hint(c.pid, kind, &c.title, cfg));
+            launch.terminal = Some(terminal_hint(c.pid, kind, &c.title, cfg, &mut tmux_cache));
         } else if !is_packaged && browser::is_chromium_browser(&program_names) {
             let entries = desktop_entries.get_or_insert_with(desktop::load_entries);
             let urls = desktop_urls.get_or_insert_with(|| desktop::webapp_urls(entries));
@@ -460,6 +577,8 @@ pub fn snapshot_with(name: &str, cfg: &Config) -> Result<Layout> {
             .iter()
             .find(|(id, _)| *id == c.workspace.id)
             .map(|(_, l)| l.clone());
+        captured_addrs.push(c.address);
+        captured_groups.push(c.grouped);
         windows.push(WindowEntry {
             class: c.class,
             initial_class: c.initial_class,
@@ -477,11 +596,14 @@ pub fn snapshot_with(name: &str, cfg: &Config) -> Result<Layout> {
             secondary: false,
             disabled: false,
             tiled_layout,
+            group: None,
+            group_index: None,
         });
     }
+    assign_groups(&captured_addrs, &captured_groups, &mut windows);
     mark_secondary(&mut windows);
     crate::new_window::assign(&mut windows, cfg);
-    windows.sort_by_key(|w| (w.workspace_id, w.at));
+    windows.sort_by_key(|w| (w.workspace_id, w.at, w.group_index.unwrap_or(0)));
 
     Ok(Layout {
         schema: SCHEMA,
@@ -875,6 +997,76 @@ mod tests {
         assert_eq!(
             launch.shell_command().unwrap(),
             "cd /home/u && exec alacritty --working-directory=/home/u"
+        );
+    }
+
+    #[test]
+    fn screensaver_argv_is_filtered() {
+        assert!(is_screensaver_argv(&v(&[
+            "qml6",
+            "/home/u/.local/share/omarchy-arcade-screensavers/shared/WindowPreview.qml",
+            "--screensaver",
+            "--fullscreen"
+        ])));
+        assert!(is_screensaver_argv(&v(&["omarchy-launch-screensaver"])));
+        assert!(!is_screensaver_argv(&v(&["qml6", "/home/u/app/Main.qml"])));
+    }
+
+    #[test]
+    fn groups_are_assigned_in_tab_order() {
+        let mut ws = vec![
+            WindowEntry { class: "foot".into(), ..Default::default() },
+            WindowEntry { class: "firefox".into(), ..Default::default() },
+            WindowEntry { class: "foot".into(), ..Default::default() },
+        ];
+        let addrs = v(&["0x1", "0x2", "0x3"]);
+        let grouped = vec![
+            v(&["0x3", "0x1"]),
+            Vec::new(),
+            v(&["0x3", "0x1"]),
+        ];
+        assign_groups(&addrs, &grouped, &mut ws);
+        assert_eq!(ws[0].group, Some(1));
+        assert_eq!(ws[0].group_index, Some(1));
+        assert_eq!(ws[1].group, None);
+        assert_eq!(ws[2].group, Some(1));
+        assert_eq!(ws[2].group_index, Some(0));
+    }
+
+    #[test]
+    fn multiplexer_reattach_for_tmux_and_zellij() {
+        let shell = proc(5128, "bash", &["-bash"], "/home/u/proj");
+        let tmux_fg = proc(901, "tmux: client", &["tmux"], "/home/u/proj");
+        let clients = vec![(901, "work".to_string())];
+        let hint = build_hint_with_mux(
+            TerminalKind::Foot,
+            Some(&shell),
+            Some(&tmux_fg),
+            &Config::default(),
+            &clients,
+            None,
+        );
+        assert_eq!(hint.multiplexer.as_deref(), Some("tmux:work"));
+        assert!(hint.relaunch_foreground);
+        assert_eq!(
+            hint.foreground.as_ref().unwrap().argv,
+            v(&["tmux", "new-session", "-A", "-s", "work"])
+        );
+
+        let zellij_fg = proc(902, "zellij", &["zellij", "attach", "dev"], "/home/u/proj");
+        let hint = build_hint_with_mux(
+            TerminalKind::Foot,
+            Some(&shell),
+            Some(&zellij_fg),
+            &Config::default(),
+            &[],
+            None,
+        );
+        assert_eq!(hint.multiplexer.as_deref(), Some("zellij:dev"));
+        assert!(hint.relaunch_foreground);
+        assert_eq!(
+            hint.foreground.as_ref().unwrap().argv,
+            v(&["zellij", "attach", "-c", "dev"])
         );
     }
 }

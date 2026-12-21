@@ -284,6 +284,117 @@ pub fn relaunch_argv(
     out
 }
 
+/// Parse `tmux list-clients -F "#{client_pid}\t#{session_name}"` output.
+pub fn parse_tmux_clients(output: &str) -> Vec<(i32, String)> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let (pid, session) = line.split_once('\t')?;
+            let pid = pid.trim().parse::<i32>().ok()?;
+            let session = session.trim();
+            (!session.is_empty()).then(|| (pid, session.to_string()))
+        })
+        .collect()
+}
+
+/// Extract a Zellij session name from client argv (e.g. `zellij attach work`,
+/// `zellij -s dev`, `zellij --session=dev`).
+pub fn zellij_session_from_argv(argv: &[String]) -> Option<String> {
+    let mut i = 1;
+    while i < argv.len() {
+        let a = argv[i].as_str();
+        if let Some(val) = a.strip_prefix("--session=") {
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        } else if matches!(a, "-s" | "--session") {
+            if let Some(val) = argv.get(i + 1).filter(|v| !v.is_empty() && !v.starts_with('-')) {
+                return Some(val.clone());
+            }
+            i += 1;
+        } else if matches!(a, "attach" | "a") {
+            let mut j = i + 1;
+            while j < argv.len() {
+                let b = argv[j].as_str();
+                if matches!(b, "-c" | "--create" | "-b" | "--create-background" | "-f" | "--force-run-commands") {
+                    j += 1;
+                    continue;
+                }
+                if !b.starts_with('-') && !b.is_empty() {
+                    return Some(b.to_string());
+                }
+                break;
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Extract a tmux target session from client argv (e.g. `tmux attach -t work`,
+/// `tmux new -s work`, `tmux new-session -As work`).
+pub fn tmux_session_from_argv(argv: &[String]) -> Option<String> {
+    let mut i = 1;
+    while i < argv.len() {
+        let a = argv[i].as_str();
+        if matches!(a, "-t" | "-s") {
+            if let Some(val) = argv.get(i + 1).filter(|v| !v.is_empty() && !v.starts_with('-')) {
+                return Some(val.clone());
+            }
+            i += 1;
+        } else if let Some(val) = a.strip_prefix("-t").or_else(|| a.strip_prefix("-s")) {
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// If the foreground process is a `tmux` or `zellij` client, return
+/// `(label, idempotent_reattach_argv)` such as
+/// `("tmux:work", ["tmux", "new-session", "-A", "-s", "work"])` or
+/// `("zellij:dev", ["zellij", "attach", "-c", "dev"])`.
+pub fn multiplexer_reattach(
+    fg_names: &[&str],
+    fg_argv: &[String],
+    fg_pid: i32,
+    tmux_clients: &[(i32, String)],
+    zellij_env: Option<&str>,
+) -> Option<(String, Vec<String>)> {
+    let is_tmux = fg_names
+        .iter()
+        .any(|n| unwrap_program_name(n) == "tmux" || n.starts_with("tmux:"));
+    if is_tmux {
+        let session = tmux_clients
+            .iter()
+            .find(|(pid, _)| *pid == fg_pid)
+            .map(|(_, s)| s.clone())
+            .or_else(|| tmux_session_from_argv(fg_argv))?;
+        return Some((
+            format!("tmux:{session}"),
+            vec![
+                "tmux".into(),
+                "new-session".into(),
+                "-A".into(),
+                "-s".into(),
+                session,
+            ],
+        ));
+    }
+    let is_zellij = fg_names.iter().any(|n| unwrap_program_name(n) == "zellij");
+    if is_zellij {
+        let session = zellij_session_from_argv(fg_argv)
+            .or_else(|| zellij_env.filter(|s| !s.is_empty()).map(str::to_string))?;
+        return Some((
+            format!("zellij:{session}"),
+            vec!["zellij".into(), "attach".into(), "-c".into(), session],
+        ));
+    }
+    None
+}
+
 /// The fields of `/proc/<pid>/stat` that capture needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcStat {
