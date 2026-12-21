@@ -163,15 +163,15 @@ menu (`omarchy menu system`, also opened by the power key) is defined in
 pre-shutdown hook (the hooks are `post-boot`, `post-update`, `theme-set`,
 `font-set`, `battery-low` and `pre-refresh-pacman`). The supported way to
 change a menu row is the user extension file
-`~/.config/omarchy/extensions/omarchy-menu.jsonc`: a row with the same id
-is merged over the default key by key, so only `action` needs to be given,
-and the shell picks up the change without a restart. Add, inside its
-outer `{ }`:
+`~/.config/omarchy/extensions/omarchy-menu.jsonc`. Include `icon`, `label`
+(and `alt` on `system.reboot`), because Omarchy normalizes each user entry
+before merging it over the default, and the shell picks up the change
+without a restart. Add, inside its outer `{ }`:
 
 ```jsonc
-"system.logout":   {"action":"timeout 20 encore prepare-exit; omarchy-system logout"},
-"system.reboot":   {"action":"timeout 20 encore prepare-exit; omarchy-system reboot"},
-"system.shutdown": {"action":"timeout 20 encore prepare-exit; omarchy-system shutdown"},
+"system.logout":   {"icon":"󰍃","label":"Logout","action":"timeout 20 encore prepare-exit; omarchy-system logout"},
+"system.reboot":   {"icon":"󰜉","label":"Reboot","alt":"system.firmware","action":"timeout 20 encore prepare-exit; omarchy-system reboot"},
+"system.shutdown": {"icon":"󰐥","label":"Shutdown","action":"timeout 20 encore prepare-exit; omarchy-system shutdown"},
 ```
 
 The `;` runs Omarchy's own action whatever happens before it: `encore`
