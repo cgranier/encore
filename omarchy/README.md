@@ -218,9 +218,10 @@ need the Encore window:
   not overwrite `last` (the watcher keeps `last` current anyway; type `last`
   to save it by hand). `encore-menu restore` lists layouts only,
   `encore-menu save` goes straight to the prompt.
-- The `cgranier.encore` bar widget shows the name of the layout restored
-  last (`encore restored`, read every 5 s), or an icon before any restore.
-  Click runs `encore-menu`; right click opens `encore-ui`.
+- The `cgranier.encore` bar widget puts the Encore icon on the bar and
+  shows the active layout (`encore restored`), latest autosave, and saved
+  layout counts (`encore list`) on hover. Click runs `encore-menu`; right
+  click opens `encore-ui`.
 
 Omarchy has no way to add a list that is filled in at run time to its menu
 from user files (the menu's `provider`s are a fixed table in Omarchy's
