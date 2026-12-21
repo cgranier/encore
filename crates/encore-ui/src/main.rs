@@ -1623,8 +1623,8 @@ impl Manager {
                 (0.0, 0.0, max_x, max_y)
             }
         };
-        let box_w: f32 = 152.0;
-        let box_h: f32 = (box_w * (mh / mw)).clamp(72.0, 102.0);
+        let box_w: f32 = 160.0;
+        let box_h: f32 = (box_w * (mh / mw)).clamp(76.0, 106.0);
         let sx = box_w / mw;
         let sy = box_h / mh;
 
@@ -1678,8 +1678,17 @@ impl Manager {
                         } else {
                             t.tint(cat_color, 0.55)
                         };
-                        let show_icon = rw >= 20.0 && rh >= 18.0;
-                        let show_text = rw >= 56.0 && rh >= 34.0;
+                        let show_icon = rw >= 16.0 && rh >= 16.0;
+                        let show_text = rw >= 58.0 && rh >= 44.0;
+                        let icon_px = if rw >= 96.0 && rh >= 58.0 {
+                            28.0
+                        } else if rw >= 52.0 && rh >= 36.0 {
+                            22.0
+                        } else if rw >= 26.0 && rh >= 24.0 {
+                            16.0
+                        } else {
+                            12.0
+                        };
                         div()
                             .id(ElementId::NamedInteger("minimap-tile".into(), i as u64))
                             .absolute()
@@ -1691,6 +1700,7 @@ impl Manager {
                             .overflow_hidden()
                             .flex()
                             .flex_col()
+                            .gap(px(2.))
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
@@ -1706,7 +1716,8 @@ impl Manager {
                             .when(show_icon, |d| {
                                 d.child(
                                     div()
-                                        .text_size(px(12.))
+                                        .text_size(px(icon_px))
+                                        .line_height(px(icon_px + 2.0))
                                         .text_color(cat_color)
                                         .child(vis.icon),
                                 )
@@ -1717,7 +1728,8 @@ impl Manager {
                                         .w_full()
                                         .min_w_0()
                                         .truncate()
-                                        .text_size(px(9.))
+                                        .text_center()
+                                        .text_size(px(9.5))
                                         .text_color(t.fg)
                                         .child(icons::short_label(w)),
                                 )
@@ -2868,8 +2880,8 @@ impl Manager {
                     // App category icon badge
                     .child(
                         div()
-                            .w(px(32.))
-                            .h(px(32.))
+                            .w(px(34.))
+                            .h(px(34.))
                             .mt(px(1.))
                             .flex_shrink_0()
                             .rounded_md()
@@ -2879,7 +2891,7 @@ impl Manager {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_base()
+                            .text_size(px(19.))
                             .text_color(cat_color)
                             .child(vis.icon),
                     )
