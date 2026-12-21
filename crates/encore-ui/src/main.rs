@@ -17,9 +17,9 @@ use encore::model::{Layout, MonitorInfo, WindowEntry};
 use encore::restore::RestoreEvent;
 use encore::{capture, guard, new_window, restore, store};
 use gpui::{
-    actions, div, prelude::*, px, size, AnyElement, App, Application, Bounds, ClickEvent, Context,
-    ElementId, Entity, FocusHandle, Focusable, FontWeight, KeyBinding, Rgba, SharedString,
-    Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    actions, div, img, prelude::*, px, size, AnyElement, App, Application, Bounds, ClickEvent,
+    Context, ElementId, Entity, FocusHandle, Focusable, FontWeight, KeyBinding, ObjectFit, Rgba,
+    SharedString, Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::mpsc;
@@ -101,6 +101,7 @@ enum Editing {
 struct Manager {
     theme: Theme,
     theme_watch: ThemeWatch,
+    icon_catalog: icons::IconCatalog,
     view: ViewMode,
     layouts: Vec<Layout>,
     selected: usize,
@@ -159,6 +160,7 @@ impl Manager {
         let mut m = Self {
             theme,
             theme_watch,
+            icon_catalog: icons::IconCatalog::load(),
             view: ViewMode::Layouts,
             layouts: Vec::new(),
             selected: 0,
@@ -295,6 +297,7 @@ impl Manager {
 
     fn reload(&mut self, cx: &mut Context<Self>) {
         self.check_theme(cx);
+        self.icon_catalog = icons::IconCatalog::load();
         self.load_layouts();
         self.refresh_live_state();
         if !self.config_dirty {
@@ -314,6 +317,7 @@ impl Manager {
             return;
         };
         self.theme = theme;
+        self.icon_catalog = icons::IconCatalog::load();
         let colors = theme.input_colors();
         self.input.update(cx, |i, cx| {
             i.colors = colors;
@@ -1717,8 +1721,8 @@ impl Manager {
                         let ry = ((w.at[1] as f32 - my) * sy).clamp(1.0, box_h - 8.0);
                         let rw = ((w.size[0] as f32) * sx).clamp(8.0, box_w - rx - 1.0);
                         let rh = ((w.size[1] as f32) * sy).clamp(8.0, box_h - ry - 1.0);
-                        let vis = icons::for_window(w);
-                        let cat_color = vis.color(t);
+                        let resolved = self.icon_catalog.resolve_window(w);
+                        let cat_color = resolved.visual.color(t);
                         let is_open = live_match.get(i).copied().flatten().is_some();
                         let is_hl = self.highlighted.as_ref() == Some(&(layout_name.clone(), i));
                         let fill = if is_hl {
@@ -1739,15 +1743,16 @@ impl Manager {
                         };
                         let show_icon = rw >= 16.0 && rh >= 16.0;
                         let show_text = rw >= 58.0 && rh >= 44.0;
-                        let icon_px = if rw >= 96.0 && rh >= 58.0 {
-                            28.0
+                        let (img_px, glyph_px) = if rw >= 96.0 && rh >= 58.0 {
+                            (34.0, 28.0)
                         } else if rw >= 52.0 && rh >= 36.0 {
-                            22.0
+                            (26.0, 22.0)
                         } else if rw >= 26.0 && rh >= 24.0 {
-                            16.0
+                            (18.0, 16.0)
                         } else {
-                            12.0
+                            (13.0, 12.0)
                         };
+                        let tile_label = resolved.short_label(w);
                         div()
                             .id(ElementId::NamedInteger("minimap-tile".into(), i as u64))
                             .absolute()
@@ -1759,7 +1764,7 @@ impl Manager {
                             .overflow_hidden()
                             .flex()
                             .flex_col()
-                            .gap(px(2.))
+                            .gap(px(3.))
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
@@ -1773,13 +1778,7 @@ impl Manager {
                                 this.select_minimap_window(ws, i, cx)
                             }))
                             .when(show_icon, |d| {
-                                d.child(
-                                    div()
-                                        .text_size(px(icon_px))
-                                        .line_height(px(icon_px + 2.0))
-                                        .text_color(cat_color)
-                                        .child(vis.icon),
-                                )
+                                d.child(render_app_icon(&resolved, img_px, glyph_px, t))
                             })
                             .when(show_text, |d| {
                                 d.child(
@@ -1790,7 +1789,7 @@ impl Manager {
                                         .text_center()
                                         .text_size(px(9.5))
                                         .text_color(t.fg)
-                                        .child(icons::short_label(w)),
+                                        .child(tile_label),
                                 )
                             })
                     })),
@@ -2186,8 +2185,8 @@ impl Manager {
                                         )),
                                 )
                                 .children(unlisted_live.into_iter().map(|(cidx, c)| {
-                                    let vis = icons::for_class(&c.class);
-                                    let cat_color = vis.color(t);
+                                    let resolved = self.icon_catalog.resolve_class(&c.class);
+                                    let cat_color = resolved.visual.color(t);
                                     div()
                                         .w_full()
                                         .min_w_0()
@@ -2206,13 +2205,11 @@ impl Manager {
                                                 .h(px(24.))
                                                 .flex_shrink_0()
                                                 .rounded_sm()
-                                                .bg(t.tint(cat_color, 0.16))
+                                                .bg(t.tint(cat_color, 0.14))
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
-                                                .text_xs()
-                                                .text_color(cat_color)
-                                                .child(vis.icon),
+                                                .child(render_app_icon(&resolved, 16.0, 12.0, t)),
                                         )
                                         .child(
                                             div()
@@ -2887,8 +2884,8 @@ impl Manager {
         let t = self.theme;
         let how = describe::how(w);
         let command = describe::command(w);
-        let vis = icons::for_window(w);
-        let cat_color = vis.color(t);
+        let resolved = self.icon_catalog.resolve_window(w);
+        let cat_color = resolved.visual.color(t);
         let name = self.selected_name().unwrap_or_default();
         let editing_cmd = self.editing.as_ref().is_some_and(|e| {
             *e == Editing::Command {
@@ -2924,7 +2921,11 @@ impl Manager {
             _ => "normal",
         };
         let headline = if w.title.is_empty() {
-            w.class.clone()
+            resolved
+                .display_name
+                .clone()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| w.class.clone())
         } else {
             w.title.clone()
         };
@@ -2960,23 +2961,21 @@ impl Manager {
                     .flex()
                     .items_start()
                     .gap_3()
-                    // App category icon badge
+                    // App icon badge (real XDG SVG/PNG icon with Nerd Font fallback)
                     .child(
                         div()
-                            .w(px(34.))
-                            .h(px(34.))
+                            .w(px(36.))
+                            .h(px(36.))
                             .mt(px(1.))
                             .flex_shrink_0()
                             .rounded_md()
-                            .bg(t.tint(cat_color, 0.16))
+                            .bg(t.tint(cat_color, 0.14))
                             .border_1()
-                            .border_color(t.tint(cat_color, 0.30))
+                            .border_color(t.tint(cat_color, 0.26))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(19.))
-                            .text_color(cat_color)
-                            .child(vis.icon),
+                            .child(render_app_icon(&resolved, 24.0, 19.0, t)),
                     )
                     // Text column
                     .child(
@@ -3500,6 +3499,28 @@ impl Manager {
                             .child("Ctrl+S save · Ctrl+F filter · F2 rename · Ctrl+, settings"),
                     ),
             )
+    }
+}
+
+fn render_app_icon(
+    resolved: &icons::ResolvedApp,
+    img_px: f32,
+    glyph_px: f32,
+    t: Theme,
+) -> AnyElement {
+    if let Some(path) = &resolved.icon_path {
+        img(path.clone())
+            .w(px(img_px))
+            .h(px(img_px))
+            .object_fit(ObjectFit::Contain)
+            .into_any_element()
+    } else {
+        div()
+            .text_size(px(glyph_px))
+            .line_height(px(glyph_px + 2.0))
+            .text_color(resolved.visual.color(t))
+            .child(resolved.visual.icon)
+            .into_any_element()
     }
 }
 

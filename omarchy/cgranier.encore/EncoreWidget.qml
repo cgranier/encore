@@ -71,7 +71,7 @@ BarWidget {
 
   function iconForClass(cls) {
     var low = String(cls || "").toLowerCase()
-    if (low.indexOf("x.com") >= 0 || low.indexOf("twitter.com") >= 0) return "󰕄"
+    if (low.indexOf("x.com") >= 0 || low.indexOf("twitter.com") >= 0) return "𝕏"
     if (low.indexOf("github.com") >= 0) return "󰊤"
     if (low.indexOf("youtube.com") >= 0) return "󰗃"
     if (low.indexOf("discord") >= 0) return "󰙯"
