@@ -151,13 +151,20 @@ pick() {
 
 case "${1:-}" in
   "") pick 1 ;;
-  restore) pick 0 ;;
+  restore)
+    if [[ -n ${2:-} ]]; then
+      valid_name "$2" || die "“$2” is not a valid layout name."
+      restore "$2"
+    else
+      pick 0
+    fi
+    ;;
   save) save ;;
   -h | --help)
     sed -n '2,10s/^# \{0,1\}//p' "$0"
     ;;
   *)
-    echo "Usage: encore-menu [restore|save]" >&2
+    echo "Usage: encore-menu [restore [name]|save]" >&2
     exit 2
     ;;
 esac

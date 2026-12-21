@@ -77,6 +77,7 @@ package() {
   # The layout picker the Omarchy menu row and the bar widget run. On PATH,
   # because the menu row and the widget call it by name.
   install -Dm755 omarchy/encore-menu "$pkgdir/usr/bin/encore-menu"
+  install -Dm755 omarchy/encore-setup "$pkgdir/usr/bin/encore-setup"
   # Copied into ~/.config/omarchy by the user (see omarchy/README.md): the
   # menu row to merge into the menu extensions, and the bar widget plugin.
   install -Dm644 omarchy/omarchy-menu.jsonc "$pkgdir/usr/share/encore/omarchy/omarchy-menu.jsonc"

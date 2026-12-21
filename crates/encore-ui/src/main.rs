@@ -140,6 +140,8 @@ struct Manager {
     close_warned: bool,
     /// Rows showing their whole command, by layout name and window index.
     expanded: HashSet<(String, usize)>,
+    /// Window row highlighted by clicking a tile in the workspace minimap.
+    highlighted: Option<(String, usize)>,
     /// What the last restore started from this window did.
     last_restore: Option<LastRestore>,
     focus: FocusHandle,
@@ -192,6 +194,7 @@ impl Manager {
             confirm_delete: None,
             close_warned: false,
             expanded: HashSet::new(),
+            highlighted: None,
             last_restore: None,
             focus: cx.focus_handle(),
             _input_events: sub,
@@ -503,6 +506,57 @@ impl Manager {
     fn remove_window(&mut self, i: usize, cx: &mut Context<Self>) {
         if let Some(d) = self.draft_mut() {
             d.remove_window(i);
+        }
+        cx.notify();
+    }
+
+    fn add_live_client(&mut self, client_idx: usize, cx: &mut Context<Self>) {
+        let Some(c) = self.live_clients.get(client_idx).cloned() else {
+            return;
+        };
+        let snap = match capture::snapshot_with("_live", &self.config) {
+            Ok(s) => s,
+            Err(e) => {
+                self.set_status(format!("could not capture window: {e:#}"), false);
+                cx.notify();
+                return;
+            }
+        };
+        let found = snap
+            .windows
+            .into_iter()
+            .find(|w| {
+                w.pid == c.pid
+                    && w.class == c.class
+                    && w.workspace_id == c.workspace.id
+                    && w.at == c.at
+            })
+            .or_else(|| None);
+        let Some(entry) = found else {
+            self.set_status(format!("window `{}` is no longer open", c.class), false);
+            cx.notify();
+            return;
+        };
+        let cls = entry.class.clone();
+        if let Some(d) = self.draft_mut() {
+            d.add_window(entry);
+            self.set_status(
+                format!("added `{cls}` to draft (click Save edits to write)"),
+                true,
+            );
+        }
+        cx.notify();
+    }
+
+    fn select_minimap_window(&mut self, i: usize, cx: &mut Context<Self>) {
+        if let Some(name) = self.selected_name() {
+            let key = (name, i);
+            if self.highlighted.as_ref() == Some(&key) {
+                self.highlighted = None;
+            } else {
+                self.highlighted = Some(key.clone());
+                self.expanded.insert(key);
+            }
         }
         cx.notify();
     }
@@ -1167,7 +1221,7 @@ impl Manager {
         let settings_active = self.view == ViewMode::Settings;
 
         div()
-            .w(px(280.))
+            .w(px(240.))
             .flex_shrink_0()
             .flex()
             .flex_col()
@@ -1449,8 +1503,10 @@ impl Manager {
         monitor: Option<&MonitorInfo>,
         windows: &[(usize, &WindowEntry)],
         live_match: &[Option<usize>],
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme;
+        let layout_name = self.selected_name().unwrap_or_default();
         let (mx, my, mw, mh) = match monitor {
             Some(m) if m.width > 0 && m.height > 0 => {
                 let scale = if m.scale > 0.0 { m.scale } else { 1.0 };
@@ -1462,7 +1518,6 @@ impl Manager {
                 (m.x as f32, m.y as f32, rw.max(1.0), rh.max(1.0))
             }
             _ => {
-                // Infer bounding box from the windows themselves.
                 let max_x = windows
                     .iter()
                     .map(|(_, w)| (w.at[0] + w.size[0]).max(1))
@@ -1477,7 +1532,7 @@ impl Manager {
             }
         };
         let box_w: f32 = 160.0;
-        let box_h: f32 = (box_w * (mh / mw)).clamp(64.0, 120.0);
+        let box_h: f32 = (box_w * (mh / mw)).clamp(64.0, 112.0);
         let sx = box_w / mw;
         let sy = box_h / mh;
 
@@ -1497,7 +1552,10 @@ impl Manager {
                 let rw = ((w.size[0] as f32) * sx).clamp(6.0, box_w - rx);
                 let rh = ((w.size[1] as f32) * sy).clamp(6.0, box_h - ry);
                 let is_open = live_match.get(i).copied().flatten().is_some();
-                let border = if w.disabled {
+                let is_hl = self.highlighted.as_ref() == Some(&(layout_name.clone(), i));
+                let border = if is_hl {
+                    t.yellow
+                } else if w.disabled {
                     t.fg_dim
                 } else if w.floating {
                     t.accent
@@ -1506,17 +1564,46 @@ impl Manager {
                 } else {
                     t.muted
                 };
+                let tile_label = (rw >= 38.0 && rh >= 18.0).then(|| short_class(&w.class));
                 div()
+                    .id(ElementId::NamedInteger("minimap-tile".into(), i as u64))
                     .absolute()
                     .left(px(rx))
                     .top(px(ry))
                     .w(px(rw))
                     .h(px(rh))
+                    .px(px(2.))
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
                     .rounded(px(2.))
-                    .bg(if w.floating { t.selection } else { t.bg_light })
+                    .bg(if is_hl {
+                        t.selection
+                    } else if w.floating {
+                        t.selection
+                    } else {
+                        t.bg_light
+                    })
                     .border_1()
                     .border_color(border)
                     .when(w.disabled, |d| d.opacity(0.4))
+                    .hover(move |s| s.border_color(t.accent))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_minimap_window(i, cx)
+                    }))
+                    .when_some(tile_label, |d, lbl| {
+                        d.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(9.))
+                                .text_color(t.fg_dim)
+                                .child(lbl),
+                        )
+                    })
             }))
             .into_any_element()
     }
@@ -1555,6 +1642,19 @@ impl Manager {
         // Compare layout windows against live Hyprland session.
         let refs: Vec<&WindowEntry> = layout.windows.iter().collect();
         let live_match = restore::match_present(&refs, &self.live_clients);
+        let matched_live: HashSet<usize> = live_match.iter().filter_map(|m| *m).collect();
+        let unlisted_live: Vec<(usize, &Client)> = self
+            .live_clients
+            .iter()
+            .enumerate()
+            .filter(|(idx, c)| {
+                c.mapped
+                    && !c.hidden
+                    && !matched_live.contains(idx)
+                    && !self.config.is_ignored(&c.class)
+                    && !self.config.is_title_ignored(&c.title)
+            })
+            .collect();
 
         let mut by_workspace: BTreeMap<i32, Vec<(usize, &WindowEntry)>> = BTreeMap::new();
         for (i, w) in layout.windows.iter().enumerate() {
@@ -1578,29 +1678,36 @@ impl Manager {
         let saved = layout
             .saved_at
             .with_timezone(&chrono::Local)
-            .format("%A %b %-d, %Y at %H:%M");
+            .format("%b %-d, %Y · %H:%M");
 
         div()
             .id("detail")
             .flex_1()
             .min_w_0()
             .overflow_y_scroll()
+            .overflow_x_hidden()
             .p_4()
             .flex()
             .flex_col()
             .gap_4()
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .gap_1()
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .gap_2()
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .truncate()
                                     .text_lg()
                                     .text_color(t.fg_bright)
@@ -1612,6 +1719,7 @@ impl Manager {
                                 |d| {
                                     d.child(
                                         div()
+                                            .flex_shrink_0()
                                             .text_xs()
                                             .px_2()
                                             .rounded_sm()
@@ -1623,34 +1731,34 @@ impl Manager {
                             )
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .text_xs()
                                     .px_2()
                                     .rounded_sm()
                                     .bg(t.bg_light)
                                     .text_color(t.fg)
                                     .child(format!(
-                                        "{open_count}/{} open now",
+                                        "{open_count}/{} open",
                                         layout.windows.len()
                                     )),
                             ),
                     )
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .truncate()
                             .text_xs()
                             .text_color(t.fg_dim)
-                            .child(format!("Saved {saved} · Monitors: {monitors}")),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(t.fg_dim)
-                            .child("Shortcuts: ↑/↓ select · Ctrl+S save · Ctrl+Enter restore · Ctrl+F filter · F2 rename · Ctrl+, settings"),
+                            .child(format!("Saved {saved} · {monitors}")),
                     ),
             )
             .when_some(self.restore_progress.as_ref(), |d, msg| {
                 d.child(
                     div()
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
                         .px_3()
                         .py_2()
                         .rounded_md()
@@ -1668,6 +1776,9 @@ impl Manager {
             .when_some(auto, |d, why| {
                 d.child(
                     div()
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
                         .flex()
                         .items_center()
                         .gap_3()
@@ -1709,26 +1820,33 @@ impl Manager {
                     .unwrap_or("");
                 let mon_name = first.monitor.clone();
                 let mon_info = layout.monitors.iter().find(|m| m.name == mon_name);
-                let minimap = self.workspace_minimap(mon_info, &windows, &live_match);
+                let minimap = self.workspace_minimap(mon_info, &windows, &live_match, cx);
 
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .gap_2()
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .flex()
                             .items_end()
                             .gap_3()
                             .child(minimap)
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .gap_1()
                                     .child(
                                         div()
                                             .flex()
+                                            .flex_wrap()
                                             .items_center()
                                             .gap_2()
                                             .child(
@@ -1762,7 +1880,7 @@ impl Manager {
                                         div()
                                             .text_xs()
                                             .text_color(t.fg_dim)
-                                            .child(format!("{} window(s)", windows.len())),
+                                            .child(format!("{} window(s) · click tile to highlight", windows.len())),
                                     ),
                             ),
                     )
@@ -1776,6 +1894,78 @@ impl Manager {
                         self.window_row(i, w, auto.is_none(), changed, live_client, cx)
                     }))
             }))
+            .when(!unlisted_live.is_empty(), |d| {
+                let editable = auto.is_none();
+                d.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(t.muted)
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(t.fg_dim)
+                                .child(format!(
+                                    "OPEN NOW, NOT IN THIS LAYOUT ({})",
+                                    unlisted_live.len()
+                                )),
+                        )
+                        .children(unlisted_live.into_iter().map(|(cidx, c)| {
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .px_3()
+                                .py_1()
+                                .rounded_sm()
+                                .bg(t.bg_dark)
+                                .child(
+                                    div()
+                                        .max_w(px(180.))
+                                        .flex_shrink_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(t.fg_bright)
+                                        .child(c.class.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(t.fg_dim)
+                                        .child(c.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .text_color(t.fg_dim)
+                                        .child(format!("ws {}", c.workspace.name)),
+                                )
+                                .when(editable, |d| {
+                                    d.child(small_button(
+                                        ElementId::NamedInteger("add-live".into(), cidx as u64),
+                                        "+ Add",
+                                        t,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.add_live_client(cidx, cx)
+                                        }),
+                                    ))
+                                })
+                        })),
+                )
+            })
             .into_any_element()
     }
 
@@ -1790,6 +1980,9 @@ impl Manager {
                           on: bool,
                           on_click: Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>| {
             div()
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
                 .flex()
                 .items_center()
                 .gap_3()
@@ -1852,6 +2045,9 @@ impl Manager {
                 ConfigList::NeverSignal => 6000,
             };
             div()
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
                 .flex()
                 .flex_col()
                 .gap_2()
@@ -2000,18 +2196,22 @@ impl Manager {
             .flex_1()
             .min_w_0()
             .overflow_y_scroll()
+            .overflow_x_hidden()
             .p_4()
             .flex()
             .flex_col()
             .gap_3()
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .gap_3()
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .child(
@@ -2023,9 +2223,12 @@ impl Manager {
                             )
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_xs()
                                     .text_color(t.fg_dim)
-                                    .child(format!("Config file: {}", cfg_path.display())),
+                                    .child(format!("{}", cfg_path.display())),
                             ),
                     )
                     .child(button(
@@ -2311,7 +2514,8 @@ impl Manager {
                 index: i,
             }
         });
-        let expanded = self.expanded.contains(&(name, i));
+        let expanded = self.expanded.contains(&(name.clone(), i));
+        let highlighted = self.highlighted.as_ref() == Some(&(name, i));
         let fg_to_allow: Option<String> = w.launch.terminal.as_ref().and_then(|term| {
             let fg = term.foreground.as_ref()?;
             (!term.relaunch_foreground && !self.config.relaunch_foreground.contains(&fg.name))
@@ -2337,25 +2541,36 @@ impl Manager {
         };
 
         div()
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
             .flex()
             .flex_col()
             .gap_1()
             .px_3()
             .py_2()
             .rounded_md()
-            .bg(t.bg_light)
+            .bg(if highlighted { t.selection } else { t.bg_light })
             .border_l_2()
-            .border_color(if changed { t.yellow } else { t.bg_light })
+            .border_color(if highlighted {
+                t.accent
+            } else if changed {
+                t.yellow
+            } else {
+                t.bg_light
+            })
             .when(w.disabled, |d| d.opacity(0.6))
             // Top line: class, title, live status pill, geometry badge
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .gap_2()
                     .items_center()
                     .child(
                         div()
-                            .max_w(px(240.))
+                            .max_w(px(190.))
                             .flex_shrink_0()
                             .truncate()
                             .text_color(t.fg_bright)
@@ -2391,7 +2606,7 @@ impl Manager {
                                 .rounded_sm()
                                 .bg(t.bg_dark)
                                 .text_color(t.accent)
-                                .child("○ Will launch"),
+                                .child("○ Missing"),
                         )
                     })
                     .when(!editable && w.floating, |d| {
@@ -2552,6 +2767,9 @@ impl Manager {
             })
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
+                    .truncate()
                     .text_xs()
                     .text_color(if how.method.launched() {
                         t.fg
@@ -2564,12 +2782,15 @@ impl Manager {
                 d.child(
                     div()
                         .id(ElementId::NamedInteger("command".into(), i as u64))
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
                         .text_xs()
                         .text_color(t.fg_dim)
                         .cursor_pointer()
                         .when(!expanded, |d| d.truncate())
                         .on_click(cx.listener(move |this, _, _, cx| this.toggle_expanded(i, cx)))
-                        .child(command),
+                        .child(format!("{} {command}", if expanded { "▾" } else { "▸" })),
                 )
             })
             .when(editing, |d| {
@@ -2611,103 +2832,200 @@ impl Manager {
     fn footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let name = self.selected_name();
-        let has_selection = self.current().is_some();
+        let current = self.current();
+        let has_selection = current.is_some();
         let dirty = name.as_deref().is_some_and(|n| self.dirty(n));
         let changed = self.current_draft().map_or(0, Draft::changed_windows);
+
+        // Compute live missing vs launchable counts for an unmistakable Restore CTA.
+        let (launchable_total, missing_count) = match current {
+            Some(layout) => {
+                let launchable: Vec<&WindowEntry> = layout
+                    .windows
+                    .iter()
+                    .filter(|w| restore::skip_reason(w).is_none())
+                    .collect();
+                let present = restore::match_present(&launchable, &self.live_clients);
+                let missing = present.iter().filter(|m| m.is_none()).count();
+                (launchable.len(), missing)
+            }
+            None => (0, 0),
+        };
+        let restore_label: SharedString = if self.restoring {
+            "Restoring…".into()
+        } else if !has_selection {
+            "Restore".into()
+        } else if self.restore_all {
+            format!("Launch all {launchable_total}").into()
+        } else if missing_count == 0 {
+            "All windows open".into()
+        } else {
+            format!("Restore {missing_count} missing").into()
+        };
+        let restore_disabled =
+            self.restoring || dirty || !has_selection || (!self.restore_all && missing_count == 0);
+
         div()
+            .w_full()
             .flex()
-            .items_center()
-            .gap_2()
-            .px_4()
-            .py_2()
+            .flex_col()
             .bg(t.bg_dark)
             .border_t_1()
             .border_color(t.muted)
-            .child(button(
-                "refresh",
-                "Refresh",
-                t,
-                false,
-                false,
-                cx.listener(|this, _, _, cx| this.reload(cx)),
-            ))
-            .child(button(
-                "save",
-                "Save current…",
-                t,
-                false,
-                false,
-                cx.listener(|this, _, window, cx| this.start_save_snapshot(window, cx)),
-            ))
-            .child(button(
-                "restore",
-                if self.restoring {
-                    "Restoring…"
-                } else if self.restore_all {
-                    "Restore all"
-                } else {
-                    "Restore"
-                },
-                t,
-                true,
-                self.restoring || dirty || !has_selection,
-                cx.listener(|this, _, _, cx| this.restore_selected(cx)),
-            ))
-            .child(pill_toggle(
-                "opt-all",
-                "--all",
-                self.restore_all,
-                t,
-                cx.listener(|this, _, _, cx| {
-                    this.restore_all = !this.restore_all;
-                    cx.notify();
-                }),
-            ))
-            .child(pill_toggle(
-                "opt-arrange",
-                "tiling",
-                self.restore_arrange,
-                t,
-                cx.listener(|this, _, _, cx| {
-                    this.restore_arrange = !this.restore_arrange;
-                    cx.notify();
-                }),
-            ))
-            .when(dirty, |d| {
-                d.child(div().w(px(8.)))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(t.yellow)
-                            .child(format!("{changed} edited")),
-                    )
-                    .child(button(
-                        "save-edits",
-                        "Save edits",
-                        t,
-                        true,
-                        false,
-                        cx.listener(|this, _, window, cx| this.save_edits(window, cx)),
-                    ))
-                    .child(button(
-                        "discard-edits",
-                        "Discard",
-                        t,
-                        false,
-                        false,
-                        cx.listener(|this, _, window, cx| this.discard_edits(window, cx)),
-                    ))
-            })
-            .child(div().flex_1())
+            // Primary action bar
             .child(
                 div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_4()
+                    .py_2()
+                    .child(button(
+                        "refresh",
+                        "Refresh",
+                        t,
+                        false,
+                        false,
+                        cx.listener(|this, _, _, cx| this.reload(cx)),
+                    ))
+                    .child(button(
+                        "save",
+                        "Save current…",
+                        t,
+                        false,
+                        false,
+                        cx.listener(|this, _, window, cx| this.start_save_snapshot(window, cx)),
+                    ))
+                    .when(dirty, |d| {
+                        d.child(div().w(px(6.)))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .text_color(t.yellow)
+                                    .child(format!("{changed} edited")),
+                            )
+                            .child(button(
+                                "save-edits",
+                                "Save edits",
+                                t,
+                                true,
+                                false,
+                                cx.listener(|this, _, window, cx| this.save_edits(window, cx)),
+                            ))
+                            .child(button(
+                                "discard-edits",
+                                "Discard",
+                                t,
+                                false,
+                                false,
+                                cx.listener(|this, _, window, cx| this.discard_edits(window, cx)),
+                            ))
+                    })
+                    .child(div().flex_1())
+                    .child(pill_toggle(
+                        "opt-all",
+                        if self.restore_all {
+                            "Mode: Launch all"
+                        } else {
+                            "Mode: Missing only"
+                        },
+                        self.restore_all,
+                        t,
+                        cx.listener(|this, _, _, cx| {
+                            this.restore_all = !this.restore_all;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(pill_toggle(
+                        "opt-arrange",
+                        if self.restore_arrange {
+                            "Rebuild tiling: On"
+                        } else {
+                            "Rebuild tiling: Off"
+                        },
+                        self.restore_arrange,
+                        t,
+                        cx.listener(|this, _, _, cx| {
+                            this.restore_arrange = !this.restore_arrange;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(button_str(
+                        "restore",
+                        restore_label,
+                        t,
+                        true,
+                        restore_disabled,
+                        cx.listener(|this, _, _, cx| this.restore_selected(cx)),
+                    )),
+            )
+            // Slim full-width status bar (never collides with action buttons)
+            .child(
+                div()
+                    .w_full()
                     .min_w_0()
-                    .truncate()
-                    .text_xs()
-                    .text_color(if self.status_ok { t.fg_dim } else { t.red })
-                    .child(self.status.clone()),
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_4()
+                    .py_1()
+                    .border_t_1()
+                    .border_color(t.bg_light)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(if self.status_ok { t.fg_dim } else { t.red })
+                            .child(self.status.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(t.fg_dim)
+                            .child("Ctrl+S save · Ctrl+F filter · F2 rename · Ctrl+, settings"),
+                    ),
             )
     }
+}
+
+fn short_class(class: &str) -> String {
+    if let Some(rest) = class.strip_prefix("chrome-") {
+        rest.split('.').next().unwrap_or(rest).to_string()
+    } else if let Some(last) = class.rsplit('.').next() {
+        last.to_string()
+    } else {
+        class.to_string()
+    }
+}
+
+fn button_str(
+    id: impl Into<ElementId>,
+    label: SharedString,
+    t: Theme,
+    primary: bool,
+    busy: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .px_3()
+        .py_1()
+        .rounded_md()
+        .bg(if primary { t.accent } else { t.muted })
+        .text_color(if primary { t.bg } else { t.fg_bright })
+        .when(busy, |d| d.opacity(0.5).cursor_default())
+        .when(!busy, |d| {
+            d.cursor_pointer()
+                .hover(|s| s.opacity(0.85))
+                .on_click(on_click)
+        })
+        .child(label)
 }
 
 fn button(

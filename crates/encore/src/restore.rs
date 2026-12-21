@@ -1021,12 +1021,14 @@ pub fn restore_with_progress(
     };
     // Launch independent non-running apps first, then already-running apps
     // (which wait on a hand-off), then late apps (web apps, secondary windows).
+    // Within each tier, preserve workspace and left-to-right (`at[0]`, `at[1]`)
+    // order so `scrolling` workspaces map columns in their saved order.
     candidates.sort_by_key(|w| {
         let late = launches_late(w);
         let running = !late
             && !opts.dry_run
             && program_running(w, initial_exes.iter().map(String::as_str));
-        (late, running)
+        (late, running, w.workspace_id, w.at[0], w.at[1])
     });
     let mut clean_exit = CleanExit::new(&candidates, &mut report);
     let mut waiter = if opts.dry_run {

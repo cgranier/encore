@@ -173,6 +173,13 @@ impl Draft {
         true
     }
 
+    pub fn add_window(&mut self, w: WindowEntry) {
+        self.edited.windows.push(w);
+        self.edited
+            .windows
+            .sort_by_key(|w| (w.workspace_id, w.at));
+    }
+
     /// Whether window `i` differs from what is on disk.
     pub fn window_changed(&self, i: usize) -> bool {
         match (self.original.windows.get(i), self.edited.windows.get(i)) {

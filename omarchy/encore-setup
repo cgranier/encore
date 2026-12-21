@@ -1,0 +1,66 @@
+#!/bin/bash
+# One-command Omarchy integration setup & upgrade for Encore.
+# Installs/updates:
+#   1. post-boot restore hook
+#   2. encore-watch.service systemd user unit
+#   3. cgranier.encore bar widget plugin (copy + validate + enable)
+#   4. floating window rule for encore-ui in ~/.config/hypr/hyprland.lua
+#   5. Omarchy menu & power-menu entries in ~/.config/omarchy/extensions/omarchy-menu.jsonc
+set -euo pipefail
+
+SHARE="${ENCORE_SHARE:-/usr/share/encore/omarchy}"
+if [[ ! -d "$SHARE" ]]; then
+  SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+  if [[ -d "$SCRIPT_DIR/cgranier.encore" ]]; then
+    SHARE="$SCRIPT_DIR"
+  else
+    echo "encore-setup: cannot find Omarchy integration files in $SHARE" >&2
+    exit 1
+  fi
+fi
+
+echo "==> Installing post-boot restore hook"
+omarchy hook install post-boot "$SHARE/post-boot-restore.sh"
+
+echo "==> Enabling and restarting encore-watch.service"
+systemctl --user daemon-reload
+systemctl --user enable --now encore-watch.service
+systemctl --user restart encore-watch.service
+
+echo "==> Installing cgranier.encore bar widget plugin"
+PLUGIN_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/plugins/cgranier.encore"
+rm -rf "$PLUGIN_DIR"
+mkdir -p "$(dirname "$PLUGIN_DIR")"
+cp -r "$SHARE/cgranier.encore" "$PLUGIN_DIR"
+omarchy plugin validate "$PLUGIN_DIR"
+omarchy-shell shell rescanPlugins >/dev/null 2>&1 || true
+omarchy plugin enable cgranier.encore --section right >/dev/null 2>&1 || true
+
+HYPR_LUA="${XDG_CONFIG_HOME:-$HOME/.config}/hypr/hyprland.lua"
+if [[ -f "$HYPR_LUA" ]] && ! grep -q 'encore-ui' "$HYPR_LUA"; then
+  echo "==> Adding floating window rule for encore-ui to $HYPR_LUA"
+  cp "$HYPR_LUA" "$HYPR_LUA.bak.$(date +%s)"
+  cat >>"$HYPR_LUA" <<'EOF'
+
+-- Encore layout manager: open floating & centered instead of tiling.
+o.window("^encore-ui$", { float = true, center = true, size = { 1080, 720 } })
+EOF
+  if command -v hyprctl >/dev/null && [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
+    hyprctl reload >/dev/null 2>&1 || true
+  fi
+fi
+
+MENU_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/extensions/omarchy-menu.jsonc"
+if [[ ! -f "$MENU_FILE" ]]; then
+  echo "==> Creating $MENU_FILE with Encore menu entry"
+  install -Dm644 "$SHARE/omarchy-menu.jsonc" "$MENU_FILE"
+  omarchy menu refresh >/dev/null 2>&1 || true
+elif ! grep -q '"encore"' "$MENU_FILE"; then
+  echo "==> Note: $MENU_FILE already exists without an \"encore\" row."
+  echo "    Paste the \"encore\" line from $SHARE/omarchy-menu.jsonc into it."
+fi
+
+echo "==> Restarting Omarchy shell so the updated bar widget loads"
+omarchy restart shell >/dev/null 2>&1 || true
+
+echo "Done! Encore is installed and active."

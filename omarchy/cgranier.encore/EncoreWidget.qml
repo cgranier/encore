@@ -30,8 +30,10 @@ BarWidget {
   property int savedCount: 0
   property int backupCount: 0
   property bool hasSkipped: false
+  property bool showBackups: false
   // Bounded list of `{ name, kind, windows, savedLocal }` for the PopupCard.
   property var layoutEntries: []
+  property var backupEntries: []
 
   Commons.Translations {
     id: strings
@@ -90,6 +92,7 @@ BarWidget {
     var skipped = false
     var savedRows = []
     var autoRows = []
+    var backupRows = []
 
     for (var i = 0; i < items.length && i < 64; i++) {
       var it = items[i]
@@ -110,6 +113,7 @@ BarWidget {
         autoRows.push({ name: name, kind: kind, windows: count, savedLocal: when })
       } else if (kind === "backup") {
         backups++
+        backupRows.push({ name: name, kind: kind, windows: count, savedLocal: when })
       } else if (kind === "skipped") {
         skipped = true
       } else {
@@ -127,6 +131,7 @@ BarWidget {
     root.hasSkipped = skipped
     // Show user-saved layouts first, then `last`, capped for compact display.
     root.layoutEntries = savedRows.concat(autoRows).slice(0, 12)
+    root.backupEntries = backupRows.slice(0, 6)
   }
 
   function statusLabel() {
@@ -173,7 +178,11 @@ BarWidget {
     var valid = safeName(name)
     if (!valid || !root.bar) return
     root.popupOpen = false
-    root.bar.run(shellQuote(root.encoreCommand) + " restore " + valid)
+    // Route through `encore-menu restore <name>` for desktop notifications and
+    // unified restore.log output, falling back to `encore restore`.
+    root.bar.run("if command -v " + shellQuote(root.menuCommand) + " >/dev/null; then "
+      + shellQuote(root.menuCommand) + " restore " + valid
+      + "; else " + shellQuote(root.encoreCommand) + " restore " + valid + "; fi")
     refreshTimer.restart()
   }
 
@@ -444,6 +453,106 @@ BarWidget {
 
             MouseArea {
               id: rowMouse
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: root.runRestore(modelData.name)
+            }
+          }
+        }
+      }
+
+      // Collapsible backups (`last-1..3`) for 1-click rollback
+      Column {
+        visible: root.backupEntries.length > 0
+        width: parent.width
+        spacing: Style.space(2)
+
+        Rectangle {
+          width: parent.width
+          radius: Style.space(4)
+          color: backupToggleMouse.containsMouse ? Qt.alpha(Commons.Color.popups.text, 0.08) : "transparent"
+          implicitHeight: backupToggleText.implicitHeight + Style.space(6)
+
+          Text {
+            id: backupToggleText
+            anchors {
+              left: parent.left
+              right: parent.right
+              verticalCenter: parent.verticalCenter
+              leftMargin: Style.space(8)
+              rightMargin: Style.space(8)
+            }
+            textFormat: Text.PlainText
+            text: (root.showBackups ? "▾ " : "▸ ") + strings.tn("section.backups", root.backupEntries.length).arg(Commons.I18n.formatNumber(root.backupEntries.length))
+            color: Qt.alpha(Commons.Color.popups.text, 0.72)
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption
+          }
+
+          MouseArea {
+            id: backupToggleMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: root.showBackups = !root.showBackups
+          }
+        }
+
+        Repeater {
+          model: root.showBackups ? root.backupEntries : []
+
+          Rectangle {
+            required property var modelData
+            width: parent.width
+            radius: Style.space(5)
+            color: bRowMouse.containsMouse ? Qt.alpha(Commons.Color.accent, 0.18) : "transparent"
+            implicitHeight: bRowContent.implicitHeight + Style.space(8)
+
+            Row {
+              id: bRowContent
+              anchors {
+                left: parent.left
+                right: parent.right
+                verticalCenter: parent.verticalCenter
+                leftMargin: Style.space(12)
+                rightMargin: Style.space(8)
+              }
+              spacing: Style.space(6)
+
+              Text {
+                textFormat: Text.PlainText
+                text: "󰋚"
+                color: Qt.alpha(Commons.Color.popups.text, 0.65)
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+                anchors.verticalCenter: parent.verticalCenter
+              }
+
+              Text {
+                textFormat: Text.PlainText
+                text: modelData.name
+                color: Qt.alpha(Commons.Color.popups.text, 0.85)
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+                width: parent.width - bMetaText.implicitWidth - Style.space(22)
+                elide: Text.ElideRight
+                anchors.verticalCenter: parent.verticalCenter
+              }
+
+              Text {
+                id: bMetaText
+                textFormat: Text.PlainText
+                text: Commons.I18n.formatNumber(modelData.windows) + "w · " + root.formatSavedTime(modelData.savedLocal)
+                color: Qt.alpha(Commons.Color.popups.text, 0.6)
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+                anchors.verticalCenter: parent.verticalCenter
+              }
+            }
+
+            MouseArea {
+              id: bRowMouse
               anchors.fill: parent
               hoverEnabled: true
               cursorShape: Qt.PointingHandCursor

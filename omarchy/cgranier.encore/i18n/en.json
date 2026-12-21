@@ -22,6 +22,7 @@
   "kind.auto": "Autosave",
   "kind.backup": "Backup",
   "kind.skipped": "Skipped",
+  "section.backups": { "one": "Backups (%1)", "other": "Backups (%1)" },
   "action.save": "Save…",
   "action.restoreLast": "Restore last",
   "action.openUi": "Open Encore"
