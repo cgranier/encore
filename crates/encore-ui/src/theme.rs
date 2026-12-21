@@ -40,10 +40,16 @@ fn hex(v: &str) -> Option<Rgba> {
 }
 
 fn colors_file() -> PathBuf {
-    let home = std::env::var_os("HOME")
+    let state = std::env::var_os("XDG_STATE_HOME")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_default();
-    home.join(".local/state/omarchy/current/theme/colors.toml")
+        .unwrap_or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_default()
+                .join(".local/state")
+        });
+    state.join("omarchy/current/theme/colors.toml")
 }
 
 /// The text of the active theme's `colors.toml`, if it can be read.

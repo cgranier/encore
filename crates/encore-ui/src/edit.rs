@@ -92,19 +92,107 @@ impl Draft {
         changed
     }
 
+    pub fn shift_workspace(&mut self, i: usize, delta: i32) -> bool {
+        let Some(w) = self.edited.windows.get_mut(i) else {
+            return false;
+        };
+        if w.workspace_id < 0 {
+            return false;
+        }
+        let next = (w.workspace_id + delta).max(1);
+        if next == w.workspace_id {
+            return false;
+        }
+        w.workspace_id = next;
+        w.workspace_name = next.to_string();
+        true
+    }
+
+    pub fn toggle_floating(&mut self, i: usize) -> bool {
+        let Some(w) = self.edited.windows.get_mut(i) else {
+            return false;
+        };
+        w.floating = !w.floating;
+        true
+    }
+
+    pub fn toggle_pinned(&mut self, i: usize) -> bool {
+        let Some(w) = self.edited.windows.get_mut(i) else {
+            return false;
+        };
+        w.pinned = !w.pinned;
+        true
+    }
+
+    pub fn cycle_fullscreen(&mut self, i: usize) -> bool {
+        let Some(w) = self.edited.windows.get_mut(i) else {
+            return false;
+        };
+        w.fullscreen = match w.fullscreen {
+            0 => 1,
+            1 => 2,
+            _ => 0,
+        };
+        true
+    }
+
+    pub fn toggle_relaunch_foreground(&mut self, i: usize) -> bool {
+        let Some(t) = self
+            .edited
+            .windows
+            .get_mut(i)
+            .and_then(|w| w.launch.terminal.as_mut())
+        else {
+            return false;
+        };
+        if t.foreground.is_none() {
+            return false;
+        }
+        t.relaunch_foreground = !t.relaunch_foreground;
+        true
+    }
+
+    pub fn toggle_desktop_relaunch(&mut self, i: usize) -> bool {
+        let Some(d) = self
+            .edited
+            .windows
+            .get_mut(i)
+            .and_then(|w| w.launch.desktop.as_mut())
+        else {
+            return false;
+        };
+        d.relaunch = !d.relaunch;
+        true
+    }
+
+    pub fn remove_window(&mut self, i: usize) -> bool {
+        if i >= self.edited.windows.len() {
+            return false;
+        }
+        self.edited.windows.remove(i);
+        true
+    }
+
     /// Whether window `i` differs from what is on disk.
     pub fn window_changed(&self, i: usize) -> bool {
         match (self.original.windows.get(i), self.edited.windows.get(i)) {
-            (Some(a), Some(b)) => a.disabled != b.disabled || a.launch.command != b.launch.command,
+            (Some(a), Some(b)) => serde_json::to_value(a).ok() != serde_json::to_value(b).ok(),
+            (None, Some(_)) => true,
             _ => false,
         }
     }
 
-    /// How many windows differ from what is on disk.
+    /// How many windows differ from what is on disk (including removed ones).
     pub fn changed_windows(&self) -> usize {
-        (0..self.edited.windows.len())
+        let modified = (0..self.edited.windows.len())
             .filter(|&i| self.window_changed(i))
-            .count()
+            .count();
+        let removed = self
+            .original
+            .windows
+            .len()
+            .saturating_sub(self.edited.windows.len());
+        modified + removed
     }
 }
 

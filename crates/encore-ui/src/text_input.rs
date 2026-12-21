@@ -18,10 +18,16 @@ actions!(
     [
         Backspace,
         Delete,
+        BackspaceWord,
+        DeleteWord,
         Left,
         Right,
+        WordLeft,
+        WordRight,
         SelectLeft,
         SelectRight,
+        SelectHome,
+        SelectEnd,
         SelectAll,
         Home,
         End,
@@ -41,10 +47,16 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("backspace", Backspace, c),
         KeyBinding::new("delete", Delete, c),
+        KeyBinding::new("ctrl-backspace", BackspaceWord, c),
+        KeyBinding::new("ctrl-delete", DeleteWord, c),
         KeyBinding::new("left", Left, c),
         KeyBinding::new("right", Right, c),
+        KeyBinding::new("ctrl-left", WordLeft, c),
+        KeyBinding::new("ctrl-right", WordRight, c),
         KeyBinding::new("shift-left", SelectLeft, c),
         KeyBinding::new("shift-right", SelectRight, c),
+        KeyBinding::new("shift-home", SelectHome, c),
+        KeyBinding::new("shift-end", SelectEnd, c),
         KeyBinding::new("ctrl-a", SelectAll, c),
         KeyBinding::new("ctrl-v", Paste, c),
         KeyBinding::new("shift-insert", Paste, c),
@@ -163,6 +175,69 @@ impl TextInput {
         self.move_to(self.content.len(), cx);
     }
 
+    fn select_home(&mut self, _: &SelectHome, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(0, cx);
+    }
+
+    fn select_end(&mut self, _: &SelectEnd, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(self.content.len(), cx);
+    }
+
+    fn word_left_offset(&self, offset: usize) -> usize {
+        let before = &self.content[..offset];
+        let trimmed = before.trim_end();
+        if trimmed.is_empty() {
+            return 0;
+        }
+        trimmed
+            .rfind(|c: char| c.is_whitespace() || "/=:,;".contains(c))
+            .map(|i| {
+                let next = i + trimmed[i..].chars().next().map_or(1, char::len_utf8);
+                if next < trimmed.len() { next } else { i }
+            })
+            .unwrap_or(0)
+    }
+
+    fn word_right_offset(&self, offset: usize) -> usize {
+        let after = &self.content[offset..];
+        let trimmed = after.trim_start();
+        let skipped = after.len() - trimmed.len();
+        if trimmed.is_empty() {
+            return self.content.len();
+        }
+        let step = trimmed
+            .find(|c: char| c.is_whitespace() || "/=:,;".contains(c))
+            .unwrap_or(trimmed.len())
+            .max(trimmed.chars().next().map_or(1, char::len_utf8));
+        offset + skipped + step
+    }
+
+    fn word_left(&mut self, _: &WordLeft, _: &mut Window, cx: &mut Context<Self>) {
+        let target = self.word_left_offset(self.cursor_offset());
+        self.move_to(target, cx);
+    }
+
+    fn word_right(&mut self, _: &WordRight, _: &mut Window, cx: &mut Context<Self>) {
+        let target = self.word_right_offset(self.cursor_offset());
+        self.move_to(target, cx);
+    }
+
+    fn backspace_word(&mut self, _: &BackspaceWord, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_range.is_empty() {
+            let target = self.word_left_offset(self.cursor_offset());
+            self.select_to(target, cx);
+        }
+        self.replace_text_in_range(None, "", window, cx)
+    }
+
+    fn delete_word(&mut self, _: &DeleteWord, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_range.is_empty() {
+            let target = self.word_right_offset(self.cursor_offset());
+            self.select_to(target, cx);
+        }
+        self.replace_text_in_range(None, "", window, cx)
+    }
+
     fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected_range.is_empty() {
             self.select_to(self.previous_boundary(self.cursor_offset()), cx)
@@ -187,10 +262,19 @@ impl TextInput {
 
     fn on_mouse_down(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.is_selecting = true;
-        if event.modifiers.shift {
-            self.select_to(self.index_for_mouse_position(event.position), cx);
+        let idx = self.index_for_mouse_position(event.position);
+        if event.click_count >= 3 {
+            self.move_to(0, cx);
+            self.select_to(self.content.len(), cx);
+        } else if event.click_count == 2 {
+            let start = self.word_left_offset(idx);
+            let end = self.word_right_offset(idx);
+            self.move_to(start, cx);
+            self.select_to(end, cx);
+        } else if event.modifiers.shift {
+            self.select_to(idx, cx);
         } else {
-            self.move_to(self.index_for_mouse_position(event.position), cx)
+            self.move_to(idx, cx);
         }
     }
 
@@ -655,10 +739,16 @@ impl Render for TextInput {
             .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete))
+            .on_action(cx.listener(Self::backspace_word))
+            .on_action(cx.listener(Self::delete_word))
             .on_action(cx.listener(Self::left))
             .on_action(cx.listener(Self::right))
+            .on_action(cx.listener(Self::word_left))
+            .on_action(cx.listener(Self::word_right))
             .on_action(cx.listener(Self::select_left))
             .on_action(cx.listener(Self::select_right))
+            .on_action(cx.listener(Self::select_home))
+            .on_action(cx.listener(Self::select_end))
             .on_action(cx.listener(Self::select_all))
             .on_action(cx.listener(Self::home))
             .on_action(cx.listener(Self::end))
