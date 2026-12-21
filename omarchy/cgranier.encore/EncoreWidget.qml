@@ -67,6 +67,36 @@ BarWidget {
     return strings.tn("window", n).arg(Commons.I18n.formatNumber(n))
   }
 
+  function iconForClass(cls) {
+    var low = String(cls || "").toLowerCase()
+    if (low.indexOf("x.com") >= 0 || low.indexOf("twitter.com") >= 0) return "󰕄"
+    if (low.indexOf("github.com") >= 0) return "󰊤"
+    if (low.indexOf("youtube.com") >= 0) return "󰗃"
+    if (low.indexOf("discord") >= 0) return "󰙯"
+    if (low.indexOf("slack") >= 0) return "󰒱"
+    if (low.indexOf("spotify") >= 0) return "󰓇"
+    if (low.indexOf("hub") >= 0 || low.indexOf("obsidian") >= 0) return "󱞁"
+    if (low.indexOf("chrome-") === 0 || low.indexOf("brave-") === 0 || low.indexOf("crx_") === 0) return "󰖟"
+    if (low.indexOf("firefox") >= 0 || low.indexOf("librewolf") >= 0 || low === "zen" || low.indexOf("zen-") === 0) return "󰈹"
+    if (low.indexOf("chrome") >= 0 || low.indexOf("chromium") >= 0 || low.indexOf("brave") >= 0 || low.indexOf("vivaldi") >= 0 || low.indexOf("opera") >= 0 || low.indexOf("edge") >= 0) return "󰊯"
+    if (low.indexOf("foot") >= 0 || low.indexOf("alacritty") >= 0 || low.indexOf("kitty") >= 0 || low.indexOf("ghostty") >= 0 || low.indexOf("wezterm") >= 0 || low.indexOf("herdr") >= 0 || low.indexOf("terminal") >= 0 || low.indexOf("tui.") === 0) return ""
+    if (low.indexOf("code") >= 0 || low.indexOf("cursor") >= 0 || low.indexOf("zed") >= 0 || low.indexOf("sublime") >= 0 || low === "plain" || low === "omawrite") return "󰨞"
+    if (low === "folio" || low.indexOf("nautilus") >= 0 || low.indexOf("dolphin") >= 0 || low.indexOf("thunar") >= 0 || low.indexOf("nemo") >= 0) return "󰉋"
+    if (low.indexOf("steam") >= 0) return "󰓓"
+    if (low.indexOf("mpv") >= 0 || low.indexOf("vlc") >= 0 || low.indexOf("obs") >= 0 || low.indexOf("omacut") >= 0) return "󰕧"
+    return "󰣆"
+  }
+
+  function iconStripForClasses(classes) {
+    if (!Array.isArray(classes)) return ""
+    var seen = []
+    for (var i = 0; i < classes.length && seen.length < 5; i++) {
+      var ic = iconForClass(classes[i])
+      if (seen.indexOf(ic) < 0) seen.push(ic)
+    }
+    return seen.join(" ")
+  }
+
   function parseStatusJson(text) {
     var parsed
     try {
@@ -100,25 +130,28 @@ BarWidget {
       var name = safeName(it.name)
       if (!name) continue
       var count = Math.max(0, Math.min(9999, Math.floor(Number(it.windows) || 0)))
+      var wsCount = Math.max(0, Math.min(99, Math.floor(Number(it.workspaces) || 0)))
+      var icons = iconStripForClasses(it.classes)
       var kind = String(it.kind || "saved")
       if (kind !== "saved" && kind !== "auto" && kind !== "backup" && kind !== "skipped")
         kind = "saved"
       var when = String(it.saved_local || "").slice(0, 32)
+      var row = { name: name, kind: kind, windows: count, workspaces: wsCount, icons: icons, savedLocal: when }
 
       if (active !== "" && name === active) activeWin = count
       if (kind === "auto") {
         foundAuto = true
         autoWin = count
         autoTime = when
-        autoRows.push({ name: name, kind: kind, windows: count, savedLocal: when })
+        autoRows.push(row)
       } else if (kind === "backup") {
         backups++
-        backupRows.push({ name: name, kind: kind, windows: count, savedLocal: when })
+        backupRows.push(row)
       } else if (kind === "skipped") {
         skipped = true
       } else {
         saved++
-        savedRows.push({ name: name, kind: kind, windows: count, savedLocal: when })
+        savedRows.push(row)
       }
     }
 
@@ -402,14 +435,20 @@ BarWidget {
             required property var modelData
             readonly property bool isActive: modelData.name === root.layoutName
             width: parent.width
-            radius: Style.space(5)
+            radius: Style.space(6)
             color: rowMouse.containsMouse
               ? Qt.alpha(Commons.Color.accent, 0.18)
               : (isActive ? Qt.alpha(Commons.Color.popups.text, 0.08) : "transparent")
-            implicitHeight: rowContent.implicitHeight + Style.space(10)
+            border.width: isActive ? 1 : 0
+            border.color: Qt.alpha(Commons.Color.accent, 0.35)
+            implicitHeight: rowCol.implicitHeight + Style.space(12)
 
-            Row {
-              id: rowContent
+            Behavior on color {
+              ColorAnimation { duration: Style.duration(150); easing.type: Easing.OutCubic }
+            }
+
+            Column {
+              id: rowCol
               anchors {
                 left: parent.left
                 right: parent.right
@@ -417,37 +456,67 @@ BarWidget {
                 leftMargin: Style.space(8)
                 rightMargin: Style.space(8)
               }
-              spacing: Style.space(6)
+              spacing: Style.space(2)
 
-              Text {
-                textFormat: Text.PlainText
-                text: isActive ? "✓" : (modelData.kind === "auto" ? "󰁯" : "󰕮")
-                color: isActive ? Commons.Color.accent : Qt.alpha(Commons.Color.popups.text, 0.72)
-                font.family: Style.font.family
-                font.pixelSize: Style.font.body
-                anchors.verticalCenter: parent.verticalCenter
+              Row {
+                width: parent.width
+                spacing: Style.space(6)
+
+                Text {
+                  textFormat: Text.PlainText
+                  text: isActive ? "✓" : (modelData.kind === "auto" ? "󰁯" : "󰕮")
+                  color: isActive ? Commons.Color.accent : Qt.alpha(Commons.Color.popups.text, 0.72)
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.body
+                  anchors.verticalCenter: parent.verticalCenter
+                }
+
+                Text {
+                  textFormat: Text.PlainText
+                  text: modelData.name
+                  color: Commons.Color.popups.text
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.body
+                  font.bold: isActive
+                  width: parent.width - metaText.implicitWidth - Style.space(24)
+                  elide: Text.ElideRight
+                  anchors.verticalCenter: parent.verticalCenter
+                }
+
+                Text {
+                  id: metaText
+                  textFormat: Text.PlainText
+                  text: Commons.I18n.formatNumber(modelData.windows) + "w · " + root.formatSavedTime(modelData.savedLocal)
+                  color: Qt.alpha(Commons.Color.popups.text, 0.65)
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  anchors.verticalCenter: parent.verticalCenter
+                }
               }
 
-              Text {
-                textFormat: Text.PlainText
-                text: modelData.name
-                color: Commons.Color.popups.text
-                font.family: Style.font.family
-                font.pixelSize: Style.font.body
-                font.bold: isActive
-                width: parent.width - metaText.implicitWidth - Style.space(24)
-                elide: Text.ElideRight
-                anchors.verticalCenter: parent.verticalCenter
-              }
+              Row {
+                visible: modelData.icons !== "" || modelData.workspaces > 0
+                width: parent.width
+                leftPadding: Style.space(18)
+                spacing: Style.space(8)
 
-              Text {
-                id: metaText
-                textFormat: Text.PlainText
-                text: Commons.I18n.formatNumber(modelData.windows) + "w · " + root.formatSavedTime(modelData.savedLocal)
-                color: Qt.alpha(Commons.Color.popups.text, 0.65)
-                font.family: Style.font.family
-                font.pixelSize: Style.font.caption
-                anchors.verticalCenter: parent.verticalCenter
+                Text {
+                  textFormat: Text.PlainText
+                  text: modelData.icons
+                  color: Qt.alpha(Commons.Color.popups.text, 0.72)
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  visible: modelData.icons !== ""
+                }
+
+                Text {
+                  textFormat: Text.PlainText
+                  text: modelData.workspaces > 0 ? (Commons.I18n.formatNumber(modelData.workspaces) + " ws") : ""
+                  color: Qt.alpha(Commons.Color.popups.text, 0.5)
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  visible: modelData.workspaces > 0
+                }
               }
             }
 
@@ -583,11 +652,19 @@ BarWidget {
           Rectangle {
             required property var modelData
             width: (parent.width - Style.space(6)) / 2
-            radius: Style.space(5)
+            radius: Style.space(6)
             color: actionMouse.containsMouse
               ? Qt.alpha(Commons.Color.accent, 0.22)
               : Qt.alpha(Commons.Color.popups.text, 0.08)
+            border.width: 1
+            border.color: actionMouse.containsMouse
+              ? Qt.alpha(Commons.Color.accent, 0.45)
+              : Qt.alpha(Commons.Color.popups.text, 0.12)
             implicitHeight: actionText.implicitHeight + Style.space(10)
+
+            Behavior on color {
+              ColorAnimation { duration: Style.duration(150); easing.type: Easing.OutCubic }
+            }
 
             Text {
               id: actionText

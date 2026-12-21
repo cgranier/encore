@@ -107,6 +107,18 @@ impl Theme {
             selection: self.selection,
         }
     }
+
+    /// Translucent tint of `color` at `alpha` (0.0..=1.0), for soft pill
+    /// backgrounds, category tiles, and hairline borders that adapt cleanly to
+    /// both dark and light Omarchy themes.
+    pub fn tint(&self, color: Rgba, alpha: f32) -> Rgba {
+        Rgba { a: alpha, ..color }
+    }
+
+    /// Subtle hairline border color.
+    pub fn hairline(&self) -> Rgba {
+        self.tint(self.fg_dim, 0.28)
+    }
 }
 
 /// Follows the theme file: [`Self::check`] returns the new theme when the

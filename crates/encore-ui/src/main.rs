@@ -1,10 +1,11 @@
-//! Encore layout manager: a GPUI window that lists saved layouts, previews
-//! workspace geometry and live-session diffs, edits per-window settings and
-//! `config.toml`, and restores layouts with live progress.
+//! Encore layout manager: a GPUI window with a Mission-Control-style workspace
+//! overview strip, clean 2-line app cards with collapsible Edit drawers, live
+//! session comparison, visual `config.toml` Settings, and streaming restore.
 //! Colors follow the active Omarchy theme.
 
 mod describe;
 mod edit;
+mod icons;
 mod report;
 mod text_input;
 mod theme;
@@ -17,8 +18,8 @@ use encore::restore::RestoreEvent;
 use encore::{capture, guard, new_window, restore, store};
 use gpui::{
     actions, div, prelude::*, px, size, AnyElement, App, Application, Bounds, ClickEvent, Context,
-    ElementId, Entity, FocusHandle, Focusable, FontWeight, KeyBinding, SharedString, Subscription,
-    TitlebarOptions, Window, WindowBounds, WindowOptions,
+    ElementId, Entity, FocusHandle, Focusable, FontWeight, KeyBinding, Rgba, SharedString,
+    Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::mpsc;
@@ -83,24 +84,17 @@ enum ConfigList {
 /// What the last restore from this window did.
 struct LastRestore {
     layout: String,
-    /// Local time it ended, `HH:MM`.
     at: String,
-    /// The report's sections, or why the restore failed as a whole.
     result: Result<Vec<report::Section>, String>,
 }
 
 /// What the text field is editing.
 #[derive(Clone, PartialEq, Eq)]
 enum Editing {
-    /// The launch command of window `index` of a layout.
     Command { layout: String, index: usize },
-    /// A layout's name.
     Rename { layout: String },
-    /// Prompting for a new snapshot name.
     SaveAs,
-    /// Filtering layouts and windows.
     Filter,
-    /// Adding an item to a config list in Settings.
     ConfigAdd(ConfigList),
 }
 
@@ -110,6 +104,8 @@ struct Manager {
     view: ViewMode,
     layouts: Vec<Layout>,
     selected: usize,
+    /// Optional workspace filter toggled by clicking a card in the Hero strip.
+    selected_workspace: Option<i32>,
     active_restored: Option<String>,
     watcher_running: bool,
     live_clients: Vec<Client>,
@@ -117,32 +113,24 @@ struct Manager {
     filter_query: String,
     status: SharedString,
     status_ok: bool,
-    /// True while a restore runs; further Restore clicks are ignored.
     restoring: bool,
     restore_progress: Option<String>,
-    /// Restore options configurable from the footer.
     restore_all: bool,
     restore_arrange: bool,
-    /// Editable config draft for the Settings panel.
     config: Config,
     config_dirty: bool,
     config_error: Option<String>,
-    /// Layouts with edits, by name. Kept across selection changes and
-    /// Refresh until saved or discarded.
     drafts: HashMap<String, Draft>,
-    /// The one text field, moved to whichever row/prompt is being edited.
     input: Entity<TextInput>,
     editing: Option<Editing>,
-    /// Layout whose Delete was clicked and awaits confirmation.
     confirm_delete: Option<String>,
-    /// Set by a close request refused for unsaved edits; a second one
-    /// closes.
     close_warned: bool,
-    /// Rows showing their whole command, by layout name and window index.
+    /// Rows with expanded command preview.
     expanded: HashSet<(String, usize)>,
-    /// Window row highlighted by clicking a tile in the workspace minimap.
+    /// Rows with the collapsible `Edit ▾` inspector drawer open.
+    inspecting: HashSet<(String, usize)>,
+    /// Row highlighted by clicking a tile in the hero minimap.
     highlighted: Option<(String, usize)>,
-    /// What the last restore started from this window did.
     last_restore: Option<LastRestore>,
     focus: FocusHandle,
     _input_events: Subscription,
@@ -174,6 +162,7 @@ impl Manager {
             view: ViewMode::Layouts,
             layouts: Vec::new(),
             selected: 0,
+            selected_workspace: None,
             active_restored: None,
             watcher_running: false,
             live_clients: Vec::new(),
@@ -194,6 +183,7 @@ impl Manager {
             confirm_delete: None,
             close_warned: false,
             expanded: HashSet::new(),
+            inspecting: HashSet::new(),
             highlighted: None,
             last_restore: None,
             focus: cx.focus_handle(),
@@ -275,7 +265,6 @@ impl Manager {
         self.layouts.get(self.selected).map(|l| l.name.clone())
     }
 
-    /// The selected layout as shown: with its unsaved edits, if any.
     fn current(&self) -> Option<&Layout> {
         let l = self.layouts.get(self.selected)?;
         Some(self.drafts.get(&l.name).map_or(l, |d| &d.edited))
@@ -293,8 +282,6 @@ impl Manager {
         self.drafts.values().any(Draft::is_dirty) || self.config_dirty
     }
 
-    /// The selected layout's draft, made on first use. `None` for a layout
-    /// that is not edited in place.
     fn draft_mut(&mut self) -> Option<&mut Draft> {
         let l = self.layouts.get(self.selected)?;
         if edit::auto_layout(&l.name).is_some() {
@@ -335,8 +322,6 @@ impl Manager {
         cx.notify();
     }
 
-    /// Periodically check theme, watcher/active status, live clients, and
-    /// external layout changes (e.g. from `encore watch` or `encore-menu`).
     fn poll_environment(&mut self, cx: &mut Context<Self>) {
         self.check_theme(cx);
         let new_restored = store::restored();
@@ -383,6 +368,8 @@ impl Manager {
         if self.selected != i || self.view != ViewMode::Layouts {
             self.close_editor(window, cx);
             self.confirm_delete = None;
+            self.selected_workspace = None;
+            self.highlighted = None;
         }
         self.view = ViewMode::Layouts;
         self.selected = i;
@@ -415,6 +402,7 @@ impl Manager {
                 self.refresh_live_state();
                 self.select_name(name);
                 self.view = ViewMode::Layouts;
+                self.selected_workspace = None;
                 self.set_status(format!("saved `{name}`"), true);
             }
             Err(e) => self.set_status(format!("save failed: {e:#}"), false),
@@ -447,6 +435,25 @@ impl Manager {
             if !self.expanded.remove(&key) {
                 self.expanded.insert(key);
             }
+        }
+        cx.notify();
+    }
+
+    fn toggle_inspect(&mut self, i: usize, cx: &mut Context<Self>) {
+        if let Some(name) = self.selected_name() {
+            let key = (name, i);
+            if !self.inspecting.remove(&key) {
+                self.inspecting.insert(key);
+            }
+        }
+        cx.notify();
+    }
+
+    fn toggle_workspace_filter(&mut self, ws: i32, cx: &mut Context<Self>) {
+        if self.selected_workspace == Some(ws) {
+            self.selected_workspace = None;
+        } else {
+            self.selected_workspace = Some(ws);
         }
         cx.notify();
     }
@@ -522,16 +529,9 @@ impl Manager {
                 return;
             }
         };
-        let found = snap
-            .windows
-            .into_iter()
-            .find(|w| {
-                w.pid == c.pid
-                    && w.class == c.class
-                    && w.workspace_id == c.workspace.id
-                    && w.at == c.at
-            })
-            .or_else(|| None);
+        let found = snap.windows.into_iter().find(|w| {
+            w.pid == c.pid && w.class == c.class && w.workspace_id == c.workspace.id && w.at == c.at
+        });
         let Some(entry) = found else {
             self.set_status(format!("window `{}` is no longer open", c.class), false);
             cx.notify();
@@ -548,12 +548,13 @@ impl Manager {
         cx.notify();
     }
 
-    fn select_minimap_window(&mut self, i: usize, cx: &mut Context<Self>) {
+    fn select_minimap_window(&mut self, ws: i32, i: usize, cx: &mut Context<Self>) {
         if let Some(name) = self.selected_name() {
             let key = (name, i);
             if self.highlighted.as_ref() == Some(&key) {
                 self.highlighted = None;
             } else {
+                self.selected_workspace = Some(ws);
                 self.highlighted = Some(key.clone());
                 self.expanded.insert(key);
             }
@@ -596,6 +597,7 @@ impl Manager {
             .or_else(|| edit::recorded_command(w))
             .unwrap_or_default();
         let layout = d.edited.name.clone();
+        self.inspecting.insert((layout.clone(), i));
         self.open_editor(
             Editing::Command { layout, index: i },
             text,
@@ -725,7 +727,10 @@ impl Manager {
                 self.config_dirty = false;
                 self.config_error = None;
                 self.set_status(
-                    format!("saved settings to {}", encore::config::config_path().display()),
+                    format!(
+                        "saved settings to {}",
+                        encore::config::config_path().display()
+                    ),
                     true,
                 );
             }
@@ -738,7 +743,10 @@ impl Manager {
         self.config = Config::default();
         self.config_dirty = true;
         self.close_warned = false;
-        self.set_status("reset settings to defaults (click Save settings to write)", true);
+        self.set_status(
+            "reset settings to defaults (click Save settings to write)",
+            true,
+        );
         cx.notify();
     }
 
@@ -1099,6 +1107,9 @@ impl Manager {
         } else if !self.filter_query.is_empty() {
             self.filter_query.clear();
             cx.notify();
+        } else if self.selected_workspace.is_some() {
+            self.selected_workspace = None;
+            cx.notify();
         } else if self.last_restore.is_some() {
             self.last_restore = None;
             cx.notify();
@@ -1155,15 +1166,35 @@ impl Manager {
                 .saved_at
                 .with_timezone(&chrono::Local)
                 .format("%b %-d, %H:%M");
+            let mut app_icons: Vec<&'static str> = Vec::new();
+            for w in &l.windows {
+                if !w.disabled {
+                    let ic = icons::for_window(w).icon;
+                    if !app_icons.contains(&ic) && app_icons.len() < 5 {
+                        app_icons.push(ic);
+                    }
+                }
+            }
+            let icon_strip = app_icons.join(" ");
+
             div()
                 .id(ElementId::NamedInteger("layout".into(), i as u64))
-                .px_4()
+                .mx_2()
+                .my(px(1.))
+                .px_3()
                 .py_2()
+                .rounded_md()
                 .cursor_pointer()
-                .border_l_2()
-                .border_color(if selected { t.accent } else { t.bg_dark })
-                .when(selected, |d| d.bg(t.selection))
-                .hover(move |s| s.bg(t.bg_light))
+                .when(selected, |d| {
+                    d.bg(t.tint(t.accent, 0.16))
+                        .border_1()
+                        .border_color(t.tint(t.accent, 0.35))
+                })
+                .when(!selected, |d| {
+                    d.border_1()
+                        .border_color(t.tint(t.bg_dark, 0.0))
+                        .hover(move |s| s.bg(t.tint(t.fg, 0.06)))
+                })
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.select(i, window, cx)
                 }))
@@ -1177,6 +1208,11 @@ impl Manager {
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
+                                .font_weight(if selected {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
                                 .text_color(if selected { t.fg_bright } else { t.fg })
                                 .child(l.name.clone()),
                         )
@@ -1190,13 +1226,7 @@ impl Manager {
                             )
                         })
                         .when(skipped, |d| {
-                            d.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_xs()
-                                    .text_color(t.red)
-                                    .child("skipped"),
-                            )
+                            d.child(tinted_pill("skipped", t.red, t))
                         })
                         .when(dirty, |d| {
                             d.child(
@@ -1210,10 +1240,28 @@ impl Manager {
                 )
                 .child(
                     div()
-                        .truncate()
-                        .text_xs()
-                        .text_color(t.fg_dim)
-                        .child(format!("{} windows · {when}", l.windows.len())),
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .mt(px(2.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(t.fg_dim)
+                                .child(format!("{}w · {when}", l.windows.len())),
+                        )
+                        .when(!icon_strip.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .text_color(t.tint(t.fg, 0.65))
+                                    .child(icon_strip),
+                            )
+                        }),
                 )
         };
 
@@ -1221,13 +1269,14 @@ impl Manager {
         let settings_active = self.view == ViewMode::Settings;
 
         div()
-            .w(px(240.))
+            .w(px(244.))
             .flex_shrink_0()
             .flex()
             .flex_col()
             .bg(t.bg_dark)
             .border_r_1()
-            .border_color(t.muted)
+            .border_color(t.hairline())
+            // Brand header
             .child(
                 div()
                     .flex()
@@ -1236,7 +1285,7 @@ impl Manager {
                     .px_4()
                     .py_3()
                     .border_b_1()
-                    .border_color(t.muted)
+                    .border_color(t.hairline())
                     .child(
                         div()
                             .flex_1()
@@ -1245,7 +1294,7 @@ impl Manager {
                             .gap_2()
                             .text_color(t.fg_bright)
                             .font_weight(FontWeight::BOLD)
-                            .child("󰕮")
+                            .child(div().text_color(t.accent).child("󰕮"))
                             .child("Encore"),
                     )
                     .child(
@@ -1253,10 +1302,14 @@ impl Manager {
                             .id("open-settings")
                             .text_xs()
                             .px_2()
-                            .py(px(2.))
-                            .rounded_sm()
+                            .py(px(3.))
+                            .rounded_md()
                             .cursor_pointer()
-                            .bg(if settings_active { t.accent } else { t.bg_light })
+                            .bg(if settings_active {
+                                t.accent
+                            } else {
+                                t.tint(t.fg, 0.08)
+                            })
                             .text_color(if settings_active { t.bg } else { t.fg })
                             .hover(|s| s.opacity(0.85))
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -1275,20 +1328,24 @@ impl Manager {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .px_4()
+                    .px_3()
                     .py_2()
                     .border_b_1()
-                    .border_color(t.bg_light)
+                    .border_color(t.hairline())
                     .child(
                         div()
                             .flex_1()
-                            .text_xs()
-                            .text_color(if self.watcher_running { t.green } else { t.fg_dim })
-                            .child(if self.watcher_running {
-                                "● Watcher running"
-                            } else {
-                                "○ Watcher stopped"
-                            }),
+                            .flex()
+                            .items_center()
+                            .child(tinted_pill(
+                                if self.watcher_running {
+                                    "● Watching"
+                                } else {
+                                    "○ Watcher off"
+                                },
+                                if self.watcher_running { t.green } else { t.fg_dim },
+                                t,
+                            )),
                     )
                     .child(small_button(
                         "filter-btn",
@@ -1310,7 +1367,7 @@ impl Manager {
                         .px_3()
                         .py_2()
                         .border_b_1()
-                        .border_color(t.muted)
+                        .border_color(t.hairline())
                         .when(is_filtering, |d| {
                             d.child(input_box(t, self.input.clone()))
                         })
@@ -1345,18 +1402,19 @@ impl Manager {
                     .child(
                         div()
                             .w_full()
+                            .py_2()
                             .flex()
                             .flex_col()
                             .when(!saved_rows.is_empty(), |d| {
                                 d.child(
                                     div()
                                         .px_4()
-                                        .pt_3()
+                                        .pt_1()
                                         .pb_1()
                                         .text_xs()
                                         .text_color(t.fg_dim)
                                         .font_weight(FontWeight::BOLD)
-                                        .child("SAVED LAYOUTS"),
+                                        .child("SAVED"),
                                 )
                                 .children(saved_rows.into_iter().map(|r| render_row(r, cx)))
                             })
@@ -1384,14 +1442,19 @@ impl Manager {
             .flex()
             .flex_col()
             .gap_2()
-            .px_4()
+            .px_3()
             .py_3()
             .border_t_1()
-            .border_color(t.muted);
+            .border_color(t.hairline());
 
         if matches!(self.editing, Some(Editing::SaveAs)) {
             return bar
-                .child(div().text_xs().text_color(t.fg_dim).child("Save current session as"))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(t.fg_dim)
+                        .child("Save current session as"),
+                )
                 .child(input_box(t, self.input.clone()))
                 .child(
                     div()
@@ -1459,6 +1522,7 @@ impl Manager {
                                 .flex_shrink_0()
                                 .text_xs()
                                 .px_2()
+                                .py(px(2.))
                                 .rounded_sm()
                                 .bg(t.red)
                                 .text_color(t.bg)
@@ -1484,7 +1548,7 @@ impl Manager {
             div()
                 .flex()
                 .flex_wrap()
-                .gap_2()
+                .gap_1()
                 .child(small_button(
                     "rename",
                     "Rename",
@@ -1509,8 +1573,11 @@ impl Manager {
         .into_any_element()
     }
 
-    fn workspace_minimap(
+    /// Mission-Control-style proportional workspace preview card with
+    /// category-tinted tiles and centered app icons.
+    fn hero_workspace_card(
         &self,
+        ws: i32,
         monitor: Option<&MonitorInfo>,
         windows: &[(usize, &WindowEntry)],
         live_match: &[Option<usize>],
@@ -1518,6 +1585,20 @@ impl Manager {
     ) -> AnyElement {
         let t = self.theme;
         let layout_name = self.selected_name().unwrap_or_default();
+        let is_filtered = self.selected_workspace == Some(ws);
+        let first = windows[0].1;
+        let ws_short = if (-99..=-2).contains(&ws) {
+            format!("S:{}", first.workspace_name)
+        } else if ws < 0 {
+            first.workspace_name.clone()
+        } else {
+            format!("WS {ws}")
+        };
+        let layout_mode = windows
+            .iter()
+            .find_map(|(_, w)| w.tiled_layout.as_deref())
+            .unwrap_or("");
+
         let (mx, my, mw, mh) = match monitor {
             Some(m) if m.width > 0 && m.height > 0 => {
                 let scale = if m.scale > 0.0 { m.scale } else { 1.0 };
@@ -1542,80 +1623,150 @@ impl Manager {
                 (0.0, 0.0, max_x, max_y)
             }
         };
-        let box_w: f32 = 160.0;
-        let box_h: f32 = (box_w * (mh / mw)).clamp(64.0, 112.0);
+        let box_w: f32 = 152.0;
+        let box_h: f32 = (box_w * (mh / mw)).clamp(72.0, 102.0);
         let sx = box_w / mw;
         let sy = box_h / mh;
 
         div()
-            .relative()
-            .w(px(box_w))
-            .h(px(box_h))
             .flex_shrink_0()
-            .rounded_sm()
-            .bg(t.bg_dark)
+            .w(px(box_w + 12.0))
+            .p(px(6.))
+            .rounded_md()
+            .bg(if is_filtered {
+                t.tint(t.accent, 0.14)
+            } else {
+                t.bg_light
+            })
             .border_1()
-            .border_color(t.muted)
-            .overflow_hidden()
-            .children(windows.iter().map(|&(i, w)| {
-                let rx = ((w.at[0] as f32 - mx) * sx).clamp(0.0, box_w - 6.0);
-                let ry = ((w.at[1] as f32 - my) * sy).clamp(0.0, box_h - 6.0);
-                let rw = ((w.size[0] as f32) * sx).clamp(6.0, box_w - rx);
-                let rh = ((w.size[1] as f32) * sy).clamp(6.0, box_h - ry);
-                let is_open = live_match.get(i).copied().flatten().is_some();
-                let is_hl = self.highlighted.as_ref() == Some(&(layout_name.clone(), i));
-                let border = if is_hl {
-                    t.yellow
-                } else if w.disabled {
-                    t.fg_dim
-                } else if w.floating {
-                    t.accent
-                } else if is_open {
-                    t.green
-                } else {
-                    t.muted
-                };
-                let tile_label = (rw >= 38.0 && rh >= 18.0).then(|| short_class(&w.class));
+            .border_color(if is_filtered { t.accent } else { t.hairline() })
+            .flex()
+            .flex_col()
+            .gap(px(5.))
+            .child(
                 div()
-                    .id(ElementId::NamedInteger("minimap-tile".into(), i as u64))
-                    .absolute()
-                    .left(px(rx))
-                    .top(px(ry))
-                    .w(px(rw))
-                    .h(px(rh))
-                    .px(px(2.))
+                    .relative()
+                    .w(px(box_w))
+                    .h(px(box_h))
+                    .rounded_sm()
+                    .bg(t.bg_dark)
+                    .border_1()
+                    .border_color(t.hairline())
                     .overflow_hidden()
+                    .children(windows.iter().map(|&(i, w)| {
+                        let rx = ((w.at[0] as f32 - mx) * sx).clamp(1.0, box_w - 8.0);
+                        let ry = ((w.at[1] as f32 - my) * sy).clamp(1.0, box_h - 8.0);
+                        let rw = ((w.size[0] as f32) * sx).clamp(8.0, box_w - rx - 1.0);
+                        let rh = ((w.size[1] as f32) * sy).clamp(8.0, box_h - ry - 1.0);
+                        let vis = icons::for_window(w);
+                        let cat_color = vis.color(t);
+                        let is_open = live_match.get(i).copied().flatten().is_some();
+                        let is_hl = self.highlighted.as_ref() == Some(&(layout_name.clone(), i));
+                        let fill = if is_hl {
+                            t.tint(t.yellow, 0.28)
+                        } else {
+                            t.tint(cat_color, if w.floating { 0.28 } else { 0.18 })
+                        };
+                        let border = if is_hl {
+                            t.yellow
+                        } else if w.disabled {
+                            t.fg_dim
+                        } else if w.floating {
+                            t.accent
+                        } else if is_open {
+                            t.tint(t.green, 0.75)
+                        } else {
+                            t.tint(cat_color, 0.55)
+                        };
+                        let show_icon = rw >= 20.0 && rh >= 18.0;
+                        let show_text = rw >= 56.0 && rh >= 34.0;
+                        div()
+                            .id(ElementId::NamedInteger("minimap-tile".into(), i as u64))
+                            .absolute()
+                            .left(px(rx))
+                            .top(px(ry))
+                            .w(px(rw))
+                            .h(px(rh))
+                            .px(px(3.))
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .rounded(px(3.))
+                            .bg(fill)
+                            .border_1()
+                            .border_color(border)
+                            .when(w.disabled, |d| d.opacity(0.35))
+                            .hover(move |s| s.border_color(t.fg_bright))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.select_minimap_window(ws, i, cx)
+                            }))
+                            .when(show_icon, |d| {
+                                d.child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(cat_color)
+                                        .child(vis.icon),
+                                )
+                            })
+                            .when(show_text, |d| {
+                                d.child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(9.))
+                                        .text_color(t.fg)
+                                        .child(icons::short_label(w)),
+                                )
+                            })
+                    })),
+            )
+            // Clickable caption bar to filter to this workspace
+            .child(
+                div()
+                    .id(ElementId::NamedInteger(
+                        "hero-ws".into(),
+                        (ws as i64 + 10_000) as u64,
+                    ))
+                    .w_full()
                     .flex()
                     .items_center()
-                    .justify_center()
+                    .gap_1()
                     .cursor_pointer()
-                    .rounded(px(2.))
-                    .bg(if is_hl {
-                        t.selection
-                    } else if w.floating {
-                        t.selection
-                    } else {
-                        t.bg_light
-                    })
-                    .border_1()
-                    .border_color(border)
-                    .when(w.disabled, |d| d.opacity(0.4))
-                    .hover(move |s| s.border_color(t.accent))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.select_minimap_window(i, cx)
+                        this.toggle_workspace_filter(ws, cx)
                     }))
-                    .when_some(tile_label, |d, lbl| {
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(if is_filtered { t.accent } else { t.fg_bright })
+                            .child(ws_short),
+                    )
+                    .when(!layout_mode.is_empty(), |d| {
                         d.child(
                             div()
-                                .w_full()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(9.))
+                                .text_size(px(10.))
                                 .text_color(t.fg_dim)
-                                .child(lbl),
+                                .child(layout_mode.to_string()),
                         )
                     })
-            }))
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .px(px(4.))
+                            .rounded_sm()
+                            .bg(t.bg_dark)
+                            .text_color(t.fg_dim)
+                            .child(format!("{}", windows.len())),
+                    ),
+            )
             .into_any_element()
     }
 
@@ -1634,7 +1785,12 @@ impl Manager {
                 .items_center()
                 .justify_center()
                 .text_color(t.fg_dim)
-                .child(div().text_lg().text_color(t.fg_bright).child("󰕮 No layouts yet"))
+                .child(
+                    div()
+                        .text_lg()
+                        .text_color(t.fg_bright)
+                        .child("󰕮  No layouts yet"),
+                )
                 .child("Save your current Hyprland session to get started, or run `encore save` in a terminal.")
                 .child(button(
                     "empty-save",
@@ -1650,7 +1806,6 @@ impl Manager {
         let draft = self.current_draft();
         let query = self.filter_query.to_ascii_lowercase();
 
-        // Compare layout windows against live Hyprland session.
         let refs: Vec<&WindowEntry> = layout.windows.iter().collect();
         let live_match = restore::match_present(&refs, &self.live_clients);
         let matched_live: HashSet<usize> = live_match.iter().filter_map(|m| *m).collect();
@@ -1667,8 +1822,20 @@ impl Manager {
             })
             .collect();
 
+        // All workspaces for the Hero overview strip (unfiltered by selected_workspace).
+        let mut all_by_ws: BTreeMap<i32, Vec<(usize, &WindowEntry)>> = BTreeMap::new();
+        for (i, w) in layout.windows.iter().enumerate() {
+            all_by_ws.entry(w.workspace_id).or_default().push((i, w));
+        }
+
+        // Filtered workspaces for the window cards below.
         let mut by_workspace: BTreeMap<i32, Vec<(usize, &WindowEntry)>> = BTreeMap::new();
         for (i, w) in layout.windows.iter().enumerate() {
+            if let Some(ws_filter) = self.selected_workspace {
+                if w.workspace_id != ws_filter {
+                    continue;
+                }
+            }
             if !query.is_empty()
                 && !w.class.to_ascii_lowercase().contains(&query)
                 && !w.title.to_ascii_lowercase().contains(&query)
@@ -1704,283 +1871,319 @@ impl Manager {
                     .flex()
                     .flex_col()
                     .gap_4()
-                    .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
+                    // Layout title & metadata header
                     .child(
                         div()
                             .w_full()
                             .min_w_0()
                             .flex()
-                            .items_center()
-                            .gap_2()
+                            .flex_col()
+                            .gap_1()
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_lg()
-                                    .text_color(t.fg_bright)
-                                    .font_weight(FontWeight::BOLD)
-                                    .child(layout.name.clone()),
-                            )
-                            .when(
-                                self.active_restored.as_deref() == Some(layout.name.as_str()),
-                                |d| {
-                                    d.child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_xs()
-                                            .px_2()
-                                            .rounded_sm()
-                                            .bg(t.bg_light)
-                                            .text_color(t.green)
-                                            .child("✓ active"),
-                                    )
-                                },
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_xs()
-                                    .px_2()
-                                    .rounded_sm()
-                                    .bg(t.bg_light)
-                                    .text_color(t.fg)
-                                    .child(format!(
-                                        "{open_count}/{} open",
-                                        layout.windows.len()
-                                    )),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .truncate()
-                            .text_xs()
-                            .text_color(t.fg_dim)
-                            .child(format!("Saved {saved} · {monitors}")),
-                    ),
-            )
-            .when_some(self.restore_progress.as_ref(), |d, msg| {
-                d.child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .px_3()
-                        .py_2()
-                        .rounded_md()
-                        .bg(t.selection)
-                        .border_1()
-                        .border_color(t.accent)
-                        .text_xs()
-                        .text_color(t.fg_bright)
-                        .child(msg.clone()),
-                )
-            })
-            .when_some(self.last_restore.as_ref(), |d, lr| {
-                d.child(self.restore_panel(lr, cx))
-            })
-            .when_some(auto, |d, why| {
-                d.child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .px_3()
-                        .py_2()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(t.yellow)
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_xs()
-                                .text_color(t.fg)
-                                .child(why),
-                        )
-                        .child(button(
-                            "keep-copy",
-                            "Keep a copy",
-                            t,
-                            false,
-                            false,
-                            cx.listener(|this, _, _, cx| this.keep_copy(cx)),
-                        )),
-                )
-            })
-            .children(by_workspace.into_iter().map(|(ws, windows)| {
-                let first = windows[0].1;
-                let ws_title = if (-99..=-2).contains(&ws) {
-                    format!("SPECIAL · {}", first.workspace_name)
-                } else if ws < 0 {
-                    format!("NAMED · {}", first.workspace_name)
-                } else {
-                    format!("WORKSPACE {ws}")
-                };
-                let layout_mode = windows
-                    .iter()
-                    .find_map(|(_, w)| w.tiled_layout.as_deref())
-                    .unwrap_or("");
-                let mon_name = first.monitor.clone();
-                let mon_info = layout.monitors.iter().find(|m| m.name == mon_name);
-                let minimap = self.workspace_minimap(mon_info, &windows, &live_match, cx);
-
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .flex()
-                            .items_end()
-                            .gap_3()
-                            .child(minimap)
-                            .child(
-                                div()
-                                    .flex_1()
+                                    .w_full()
                                     .min_w_0()
                                     .flex()
-                                    .flex_col()
-                                    .gap_1()
+                                    .items_center()
+                                    .gap_2()
                                     .child(
                                         div()
-                                            .flex()
-                                            .flex_wrap()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(t.accent)
-                                                    .child(ws_title),
-                                            )
-                                            .when(!layout_mode.is_empty(), |d| {
-                                                d.child(
-                                                    div()
-                                                        .text_xs()
-                                                        .px_1()
-                                                        .rounded_sm()
-                                                        .bg(t.bg_light)
-                                                        .text_color(t.fg_dim)
-                                                        .child(layout_mode.to_string()),
-                                                )
-                                            })
-                                            .when(!mon_name.is_empty(), |d| {
-                                                d.child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(t.fg_dim)
-                                                        .child(mon_name),
-                                                )
-                                            }),
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_xl()
+                                            .text_color(t.fg_bright)
+                                            .font_weight(FontWeight::BOLD)
+                                            .child(layout.name.clone()),
                                     )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(t.fg_dim)
-                                            .child(format!("{} window(s) · click tile to highlight", windows.len())),
-                                    ),
+                                    .when(
+                                        self.active_restored.as_deref()
+                                            == Some(layout.name.as_str()),
+                                        |d| d.child(tinted_pill("✓ active", t.green, t)),
+                                    )
+                                    .child(tinted_pill(
+                                        format!("{open_count}/{} open", layout.windows.len()),
+                                        if open_count == layout.windows.len() {
+                                            t.green
+                                        } else {
+                                            t.accent
+                                        },
+                                        t,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(t.fg_dim)
+                                    .child(format!("Saved {saved} · {monitors}")),
                             ),
                     )
-                    .children(windows.into_iter().map(|(i, w)| {
-                        let changed = draft.is_some_and(|d| d.window_changed(i));
-                        let live_client = live_match
-                            .get(i)
-                            .copied()
-                            .flatten()
-                            .and_then(|idx| self.live_clients.get(idx));
-                        self.window_row(i, w, auto.is_none(), changed, live_client, cx)
-                    }))
-            }))
-            .when(!unlisted_live.is_empty(), |d| {
-                let editable = auto.is_none();
-                d.child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .pt_2()
-                        .border_t_1()
-                        .border_color(t.muted)
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(t.fg_dim)
-                                .child(format!(
-                                    "OPEN NOW, NOT IN THIS LAYOUT ({})",
-                                    unlisted_live.len()
-                                )),
-                        )
-                        .children(unlisted_live.into_iter().map(|(cidx, c)| {
+                    // Streaming restore progress banner
+                    .when_some(self.restore_progress.as_ref(), |d, msg| {
+                        d.child(
                             div()
                                 .w_full()
                                 .min_w_0()
-                                .overflow_hidden()
+                                .px_3()
+                                .py_2()
+                                .rounded_md()
+                                .bg(t.tint(t.accent, 0.16))
+                                .border_1()
+                                .border_color(t.tint(t.accent, 0.5))
+                                .text_xs()
+                                .text_color(t.fg_bright)
+                                .child(msg.clone()),
+                        )
+                    })
+                    .when_some(self.last_restore.as_ref(), |d, lr| {
+                        d.child(self.restore_panel(lr, cx))
+                    })
+                    // Auto-layout notice banner
+                    .when_some(auto, |d, why| {
+                        d.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
                                 .flex()
                                 .items_center()
-                                .gap_2()
+                                .gap_3()
                                 .px_3()
-                                .py_1()
-                                .rounded_sm()
-                                .bg(t.bg_dark)
-                                .child(
-                                    div()
-                                        .max_w(px(180.))
-                                        .flex_shrink_0()
-                                        .truncate()
-                                        .text_xs()
-                                        .text_color(t.fg_bright)
-                                        .child(c.class.clone()),
-                                )
+                                .py_2()
+                                .rounded_md()
+                                .bg(t.tint(t.yellow, 0.10))
+                                .border_1()
+                                .border_color(t.tint(t.yellow, 0.45))
                                 .child(
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .truncate()
                                         .text_xs()
-                                        .text_color(t.fg_dim)
-                                        .child(c.title.clone()),
+                                        .text_color(t.fg)
+                                        .child(why),
+                                )
+                                .child(button(
+                                    "keep-copy",
+                                    "Keep a copy",
+                                    t,
+                                    false,
+                                    false,
+                                    cx.listener(|this, _, _, cx| this.keep_copy(cx)),
+                                )),
+                        )
+                    })
+                    // Hero Workspace Overview Strip (Mission Control style)
+                    .when(!all_by_ws.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(t.fg_dim)
+                                                .child("WORKSPACES"),
+                                        )
+                                        .when(self.selected_workspace.is_some(), |d| {
+                                            d.child(small_button(
+                                                "clear-ws-filter",
+                                                "Show all",
+                                                t,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.selected_workspace = None;
+                                                    this.highlighted = None;
+                                                    cx.notify();
+                                                }),
+                                            ))
+                                        })
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(t.fg_dim)
+                                                .child("Click a workspace to filter · click a tile to inspect"),
+                                        ),
                                 )
                                 .child(
                                     div()
-                                        .flex_shrink_0()
+                                        .w_full()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap_2()
+                                        .children(all_by_ws.iter().map(|(&ws, wins)| {
+                                            let mon = layout
+                                                .monitors
+                                                .iter()
+                                                .find(|m| m.name == wins[0].1.monitor);
+                                            self.hero_workspace_card(
+                                                ws,
+                                                mon,
+                                                wins,
+                                                &live_match,
+                                                cx,
+                                            )
+                                        })),
+                                ),
+                        )
+                    })
+                    // Per-workspace clean window cards
+                    .children(by_workspace.into_iter().map(|(ws, windows)| {
+                        let first = windows[0].1;
+                        let ws_title = if (-99..=-2).contains(&ws) {
+                            format!("SPECIAL · {}", first.workspace_name)
+                        } else if ws < 0 {
+                            format!("NAMED · {}", first.workspace_name)
+                        } else {
+                            format!("WORKSPACE {ws}")
+                        };
+                        let layout_mode = windows
+                            .iter()
+                            .find_map(|(_, w)| w.tiled_layout.as_deref())
+                            .unwrap_or("");
+                        let mon_name = first.monitor.clone();
+
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .pt_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(t.accent)
+                                            .child(ws_title),
+                                    )
+                                    .when(!layout_mode.is_empty(), |d| {
+                                        d.child(tinted_pill(layout_mode.to_string(), t.fg_dim, t))
+                                    })
+                                    .when(!mon_name.is_empty(), |d| {
+                                        d.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(t.fg_dim)
+                                                .child(mon_name),
+                                        )
+                                    }),
+                            )
+                            .children(windows.into_iter().map(|(i, w)| {
+                                let changed = draft.is_some_and(|d| d.window_changed(i));
+                                let live_client = live_match
+                                    .get(i)
+                                    .copied()
+                                    .flatten()
+                                    .and_then(|idx| self.live_clients.get(idx));
+                                self.window_row(i, w, auto.is_none(), changed, live_client, cx)
+                            }))
+                    }))
+                    // Unlisted live windows section
+                    .when(!unlisted_live.is_empty(), |d| {
+                        let editable = auto.is_none();
+                        d.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .pt_3()
+                                .border_t_1()
+                                .border_color(t.hairline())
+                                .child(
+                                    div()
                                         .text_xs()
+                                        .font_weight(FontWeight::BOLD)
                                         .text_color(t.fg_dim)
-                                        .child(format!("ws {}", c.workspace.name)),
+                                        .child(format!(
+                                            "OPEN NOW, NOT IN THIS LAYOUT ({})",
+                                            unlisted_live.len()
+                                        )),
                                 )
-                                .when(editable, |d| {
-                                    d.child(small_button(
-                                        ElementId::NamedInteger("add-live".into(), cidx as u64),
-                                        "+ Add",
-                                        t,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.add_live_client(cidx, cx)
-                                        }),
-                                    ))
-                                })
-                        })),
-                )
-            }),
+                                .children(unlisted_live.into_iter().map(|(cidx, c)| {
+                                    let vis = icons::for_class(&c.class);
+                                    let cat_color = vis.color(t);
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .px_3()
+                                        .py_2()
+                                        .rounded_md()
+                                        .bg(t.bg_dark)
+                                        .border_1()
+                                        .border_color(t.hairline())
+                                        .child(
+                                            div()
+                                                .w(px(24.))
+                                                .h(px(24.))
+                                                .flex_shrink_0()
+                                                .rounded_sm()
+                                                .bg(t.tint(cat_color, 0.16))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_xs()
+                                                .text_color(cat_color)
+                                                .child(vis.icon),
+                                        )
+                                        .child(
+                                            div()
+                                                .max_w(px(180.))
+                                                .flex_shrink_0()
+                                                .truncate()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.fg_bright)
+                                                .child(c.class.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_xs()
+                                                .text_color(t.fg_dim)
+                                                .child(c.title.clone()),
+                                        )
+                                        .child(tinted_pill(
+                                            format!("ws {}", c.workspace.name),
+                                            t.fg_dim,
+                                            t,
+                                        ))
+                                        .when(editable, |d| {
+                                            d.child(small_button(
+                                                ElementId::NamedInteger(
+                                                    "add-live".into(),
+                                                    cidx as u64,
+                                                ),
+                                                "+ Add",
+                                                t,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.add_live_client(cidx, cx)
+                                                }),
+                                            ))
+                                        })
+                                })),
+                        )
+                    }),
             )
             .into_any_element()
     }
@@ -1998,21 +2201,28 @@ impl Manager {
             div()
                 .w_full()
                 .min_w_0()
-                .overflow_hidden()
                 .flex()
                 .items_center()
                 .gap_3()
                 .px_3()
-                .py_2()
+                .py_3()
                 .rounded_md()
                 .bg(t.bg_light)
+                .border_1()
+                .border_color(t.hairline())
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .flex()
                         .flex_col()
-                        .child(div().text_color(t.fg_bright).child(title))
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.fg_bright)
+                                .child(title),
+                        )
                         .child(div().text_xs().text_color(t.fg_dim).child(desc)),
                 )
                 .child(
@@ -2021,10 +2231,20 @@ impl Manager {
                         .flex_shrink_0()
                         .px_3()
                         .py_1()
-                        .rounded_sm()
+                        .rounded_md()
                         .cursor_pointer()
-                        .bg(if on { t.green } else { t.muted })
-                        .text_color(if on { t.bg } else { t.fg_bright })
+                        .bg(if on {
+                            t.tint(t.green, 0.20)
+                        } else {
+                            t.bg_dark
+                        })
+                        .border_1()
+                        .border_color(if on {
+                            t.tint(t.green, 0.55)
+                        } else {
+                            t.hairline()
+                        })
+                        .text_color(if on { t.green } else { t.fg_dim })
                         .text_xs()
                         .font_weight(FontWeight::BOLD)
                         .hover(|s| s.opacity(0.85))
@@ -2033,7 +2253,6 @@ impl Manager {
                 )
         };
 
-        // Distinct live window classes for "Pick from running windows".
         let mut live_classes: Vec<String> = Vec::new();
         for c in &self.live_clients {
             if !c.class.is_empty()
@@ -2063,7 +2282,6 @@ impl Manager {
             div()
                 .w_full()
                 .min_w_0()
-                .overflow_hidden()
                 .flex()
                 .flex_col()
                 .gap_2()
@@ -2071,6 +2289,8 @@ impl Manager {
                 .py_3()
                 .rounded_md()
                 .bg(t.bg_light)
+                .border_1()
+                .border_color(t.hairline())
                 .child(
                     div()
                         .flex()
@@ -2079,9 +2299,16 @@ impl Manager {
                         .child(
                             div()
                                 .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .flex_col()
-                                .child(div().text_color(t.fg_bright).child(title))
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.fg_bright)
+                                        .child(title),
+                                )
                                 .child(div().text_xs().text_color(t.fg_dim).child(desc)),
                         )
                         .child(small_button(
@@ -2136,7 +2363,7 @@ impl Manager {
                                 .rounded_sm()
                                 .bg(t.bg_dark)
                                 .border_1()
-                                .border_color(t.muted)
+                                .border_color(t.hairline())
                                 .text_xs()
                                 .text_color(t.fg_bright)
                                 .cursor_pointer()
@@ -2172,12 +2399,13 @@ impl Manager {
                                         .px_2()
                                         .py(px(1.))
                                         .rounded_sm()
+                                        .bg(t.tint(t.accent, 0.10))
                                         .border_1()
-                                        .border_color(t.muted)
+                                        .border_color(t.tint(t.accent, 0.30))
                                         .text_xs()
-                                        .text_color(t.fg)
+                                        .text_color(t.accent)
                                         .cursor_pointer()
-                                        .hover(move |s| s.bg(t.muted).text_color(t.fg_bright))
+                                        .hover(move |s| s.bg(t.accent).text_color(t.bg))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.add_config_list_item(list, val_clone.clone());
                                             cx.notify();
@@ -2221,216 +2449,246 @@ impl Manager {
                     .flex_col()
                     .gap_3()
                     .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap_3()
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_xl()
+                                            .text_color(t.fg_bright)
+                                            .font_weight(FontWeight::BOLD)
+                                            .child("Settings"),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_family("monospace")
+                                            .text_xs()
+                                            .text_color(t.fg_dim)
+                                            .child(format!("{}", cfg_path.display())),
+                                    ),
+                            )
+                            .child(button(
+                                "cfg-reset",
+                                "Reset defaults",
+                                t,
+                                false,
+                                false,
+                                cx.listener(|this, _, _, cx| this.reset_config_defaults(cx)),
+                            ))
+                            .child(button(
+                                "cfg-save",
+                                "Save settings",
+                                t,
+                                true,
+                                !self.config_dirty,
+                                cx.listener(|this, _, _, cx| this.save_config(cx)),
+                            )),
+                    )
+                    .when_some(self.config_error.as_ref(), |d, err| {
+                        d.child(
+                            div()
+                                .px_3()
+                                .py_2()
+                                .rounded_md()
+                                .bg(t.tint(t.red, 0.12))
+                                .border_1()
+                                .border_color(t.tint(t.red, 0.5))
+                                .text_xs()
+                                .text_color(t.red)
+                                .child(format!("Config parse error (showing defaults): {err}")),
+                        )
+                    })
+                    .child(toggle_row(
+                        "toggle-special-ws",
+                        "Capture special (scratchpad) workspaces",
+                        "Include windows open on special:* scratchpad workspaces when saving layouts.",
+                        cfg.capture_special_workspaces,
+                        Box::new(cx.listener(|this, _, _, cx| {
+                            this.config.capture_special_workspaces =
+                                !this.config.capture_special_workspaces;
+                            this.config_dirty = true;
+                            this.close_warned = false;
+                            cx.notify();
+                        })),
+                    ))
+                    .child(toggle_row(
+                        "toggle-clean-exit",
+                        "Mark Chromium-family browser profiles cleanly exited",
+                        "Sets profile.exit_type = Normal before restore so tabs reopen without the Restore pages? prompt.",
+                        cfg.mark_browser_clean_exit,
+                        Box::new(cx.listener(|this, _, _, cx| {
+                            this.config.mark_browser_clean_exit =
+                                !this.config.mark_browser_clean_exit;
+                            this.config_dirty = true;
+                            this.close_warned = false;
+                            cx.notify();
+                        })),
+                    ))
+                    .child(chip_section(
+                        "Relaunch foreground terminal programs",
+                        "Programs automatically rerun inside their terminal on restore (supports trailing * globs). Click any chip to remove.",
+                        ConfigList::RelaunchForeground,
+                        &cfg.relaunch_foreground,
+                        &fg_presets,
+                        cx,
+                    ))
+                    .child(chip_section(
+                        "Ignored window classes",
+                        "Window classes (or prefix*) skipped during capture. Quick-add shows classes currently open on your desktop.",
+                        ConfigList::IgnoreClasses,
+                        &cfg.ignore_classes,
+                        &live_classes,
+                        cx,
+                    ))
+                    .child(chip_section(
+                        "Ignored window titles",
+                        "Window titles (or prefix*) skipped during capture (useful for dialogs sharing an app's class).",
+                        ConfigList::IgnoreTitles,
+                        &cfg.ignore_titles,
+                        &title_presets,
+                        cx,
+                    ))
+                    .child(chip_section(
+                        "Terminal emulator classes",
+                        "Window classes treated as terminals so their shell working directory and foreground app are captured.",
+                        ConfigList::TerminalClasses,
+                        &cfg.terminal_classes,
+                        &[],
+                        cx,
+                    ))
+                    .child(chip_section(
+                        "Extra captured environment variables",
+                        "Additional env vars preserved from each process and restored on relaunch.",
+                        ConfigList::CaptureEnv,
+                        &cfg.capture_env,
+                        &env_presets,
+                        cx,
+                    ))
                     .child(
                         div()
-                            .flex_1()
+                            .w_full()
                             .min_w_0()
                             .flex()
                             .flex_col()
+                            .gap_2()
+                            .px_3()
+                            .py_3()
+                            .rounded_md()
+                            .bg(t.bg_light)
+                            .border_1()
+                            .border_color(t.hairline())
                             .child(
                                 div()
-                                    .text_lg()
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(t.fg_bright)
-                                    .font_weight(FontWeight::BOLD)
-                                    .child("Settings"),
+                                    .child("Protected from SIGTERM on prepare-exit (built-in)"),
                             )
                             .child(
                                 div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .truncate()
                                     .text_xs()
                                     .text_color(t.fg_dim)
-                                    .child(format!("{}", cfg_path.display())),
+                                    .child("Click a built-in pattern to toggle whether `encore prepare-exit` skips sending SIGTERM to it."),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_1()
+                                    .children(DEFAULT_NEVER_SIGNAL.iter().enumerate().map(
+                                        |(i, &pat)| {
+                                            let protected =
+                                                !cfg.signal_anyway.iter().any(|p| p == pat);
+                                            div()
+                                                .id(ElementId::NamedInteger(
+                                                    "sig-builtin".into(),
+                                                    i as u64,
+                                                ))
+                                                .px_2()
+                                                .py(px(2.))
+                                                .rounded_sm()
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .bg(if protected {
+                                                    t.tint(t.accent, 0.16)
+                                                } else {
+                                                    t.bg_dark
+                                                })
+                                                .border_1()
+                                                .border_color(if protected {
+                                                    t.tint(t.accent, 0.45)
+                                                } else {
+                                                    t.hairline()
+                                                })
+                                                .text_color(if protected {
+                                                    t.fg_bright
+                                                } else {
+                                                    t.fg_dim
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.toggle_builtin_never_signal(pat, cx)
+                                                }))
+                                                .child(if protected {
+                                                    format!("✓ {pat}")
+                                                } else {
+                                                    format!("○ {pat}")
+                                                })
+                                        },
+                                    )),
                             ),
                     )
-                    .child(button(
-                        "cfg-reset",
-                        "Reset defaults",
-                        t,
-                        false,
-                        false,
-                        cx.listener(|this, _, _, cx| this.reset_config_defaults(cx)),
+                    .child(chip_section(
+                        "Additional do-not-signal patterns (never_signal)",
+                        "Extra apps `encore prepare-exit` will not send SIGTERM to.",
+                        ConfigList::NeverSignal,
+                        &cfg.never_signal,
+                        &[],
+                        cx,
                     ))
-                    .child(button(
-                        "cfg-save",
-                        "Save settings",
-                        t,
-                        true,
-                        !self.config_dirty,
-                        cx.listener(|this, _, _, cx| this.save_config(cx)),
-                    )),
-            )
-            .when_some(self.config_error.as_ref(), |d, err| {
-                d.child(
-                    div()
-                        .px_3()
-                        .py_2()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(t.red)
-                        .text_xs()
-                        .text_color(t.red)
-                        .child(format!("Config parse error (showing defaults): {err}")),
-                )
-            })
-            .child(toggle_row(
-                "toggle-special-ws",
-                "Capture special (scratchpad) workspaces",
-                "Include windows open on special:* scratchpad workspaces when saving layouts.",
-                cfg.capture_special_workspaces,
-                Box::new(cx.listener(|this, _, _, cx| {
-                    this.config.capture_special_workspaces =
-                        !this.config.capture_special_workspaces;
-                    this.config_dirty = true;
-                    this.close_warned = false;
-                    cx.notify();
-                })),
-            ))
-            .child(toggle_row(
-                "toggle-clean-exit",
-                "Mark Chromium-family browser profiles cleanly exited",
-                "Sets profile.exit_type = Normal before restore so tabs reopen without the Restore pages? prompt.",
-                cfg.mark_browser_clean_exit,
-                Box::new(cx.listener(|this, _, _, cx| {
-                    this.config.mark_browser_clean_exit = !this.config.mark_browser_clean_exit;
-                    this.config_dirty = true;
-                    this.close_warned = false;
-                    cx.notify();
-                })),
-            ))
-            .child(chip_section(
-                "Relaunch foreground terminal programs",
-                "Programs automatically rerun inside their terminal on restore (supports trailing * globs). Click any chip to remove.",
-                ConfigList::RelaunchForeground,
-                &cfg.relaunch_foreground,
-                &fg_presets,
-                cx,
-            ))
-            .child(chip_section(
-                "Ignored window classes",
-                "Window classes (or prefix*) skipped during capture. Quick-add shows classes currently open on your desktop.",
-                ConfigList::IgnoreClasses,
-                &cfg.ignore_classes,
-                &live_classes,
-                cx,
-            ))
-            .child(chip_section(
-                "Ignored window titles",
-                "Window titles (or prefix*) skipped during capture (useful for dialogs sharing an app's class).",
-                ConfigList::IgnoreTitles,
-                &cfg.ignore_titles,
-                &title_presets,
-                cx,
-            ))
-            .child(chip_section(
-                "Terminal emulator classes",
-                "Window classes treated as terminals so their shell working directory and foreground app are captured.",
-                ConfigList::TerminalClasses,
-                &cfg.terminal_classes,
-                &[],
-                cx,
-            ))
-            .child(chip_section(
-                "Extra captured environment variables",
-                "Additional env vars preserved from each process and restored on relaunch.",
-                ConfigList::CaptureEnv,
-                &cfg.capture_env,
-                &env_presets,
-                cx,
-            ))
-            // Built-in SIGTERM protection toggles + custom additions
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .px_3()
-                    .py_3()
-                    .rounded_md()
-                    .bg(t.bg_light)
                     .child(
                         div()
-                            .text_color(t.fg_bright)
-                            .child("Protected from SIGTERM on prepare-exit (built-in)"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(t.fg_dim)
-                            .child("Click a built-in pattern to toggle whether `encore prepare-exit` skips sending SIGTERM to it."),
-                    )
-                    .child(
-                        div()
+                            .w_full()
+                            .min_w_0()
                             .flex()
-                            .flex_wrap()
+                            .flex_col()
                             .gap_1()
-                            .children(DEFAULT_NEVER_SIGNAL.iter().enumerate().map(|(i, &pat)| {
-                                let protected = !cfg.signal_anyway.iter().any(|p| p == pat);
+                            .px_3()
+                            .py_3()
+                            .rounded_md()
+                            .bg(t.bg_light)
+                            .border_1()
+                            .border_color(t.hairline())
+                            .child(
                                 div()
-                                    .id(ElementId::NamedInteger("sig-builtin".into(), i as u64))
-                                    .px_2()
-                                    .py(px(2.))
-                                    .rounded_sm()
-                                    .cursor_pointer()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.fg_bright)
+                                    .child("Built-in multi-window app commands"),
+                            )
+                            .child(
+                                div()
                                     .text_xs()
-                                    .bg(if protected { t.selection } else { t.bg_dark })
-                                    .border_1()
-                                    .border_color(if protected { t.accent } else { t.muted })
-                                    .text_color(if protected { t.fg_bright } else { t.fg_dim })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.toggle_builtin_never_signal(pat, cx)
-                                    }))
-                                    .child(if protected {
-                                        format!("✓ {pat}")
-                                    } else {
-                                        format!("○ {pat}")
-                                    })
+                                    .text_color(t.fg_dim)
+                                    .child("Used automatically for secondary windows; customize under [new_window_commands] in config.toml."),
+                            )
+                            .children(new_window::BUILTIN.iter().map(|(cls, argv)| {
+                                div()
+                                    .font_family("monospace")
+                                    .text_xs()
+                                    .text_color(t.fg)
+                                    .child(format!("{cls}  →  {}", argv.join(" ")))
                             })),
                     ),
-            )
-            .child(chip_section(
-                "Additional do-not-signal patterns (never_signal)",
-                "Extra apps `encore prepare-exit` will not send SIGTERM to.",
-                ConfigList::NeverSignal,
-                &cfg.never_signal,
-                &[],
-                cx,
-            ))
-            // Built-in multi-window commands reference
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .px_3()
-                    .py_3()
-                    .rounded_md()
-                    .bg(t.bg_light)
-                    .child(
-                        div()
-                            .text_color(t.fg_bright)
-                            .child("Built-in multi-window app commands"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(t.fg_dim)
-                            .child("Used automatically for secondary windows; customize under [new_window_commands] in config.toml."),
-                    )
-                    .children(new_window::BUILTIN.iter().map(|(cls, argv)| {
-                        div()
-                            .text_xs()
-                            .text_color(t.fg)
-                            .child(format!("{cls}  →  {}", argv.join(" ")))
-                    })),
-            ),
             )
             .into_any_element()
     }
@@ -2480,14 +2738,17 @@ impl Manager {
                 .into_any_element(),
         };
         div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap_2()
             .px_3()
             .py_2()
             .rounded_md()
+            .bg(t.bg_dark)
             .border_1()
-            .border_color(t.muted)
+            .border_color(t.hairline())
             .child(
                 div()
                     .flex()
@@ -2498,6 +2759,7 @@ impl Manager {
                             .flex_1()
                             .min_w_0()
                             .truncate()
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(t.fg_bright)
                             .child(format!("Last restore: `{}` at {}", lr.layout, lr.at)),
                     )
@@ -2515,6 +2777,9 @@ impl Manager {
             .into_any_element()
     }
 
+    /// Clean 2-line app card with a left category icon badge, translucent
+    /// status pills, monospace expandable command strip, and a collapsible
+    /// `Edit ▾` inspector drawer.
     fn window_row(
         &self,
         i: usize,
@@ -2527,15 +2792,19 @@ impl Manager {
         let t = self.theme;
         let how = describe::how(w);
         let command = describe::command(w);
+        let vis = icons::for_window(w);
+        let cat_color = vis.color(t);
         let name = self.selected_name().unwrap_or_default();
-        let editing = self.editing.as_ref().is_some_and(|e| {
+        let editing_cmd = self.editing.as_ref().is_some_and(|e| {
             *e == Editing::Command {
                 layout: name.clone(),
                 index: i,
             }
         });
         let expanded = self.expanded.contains(&(name.clone(), i));
+        let inspecting = editable && (self.inspecting.contains(&(name.clone(), i)) || editing_cmd);
         let highlighted = self.highlighted.as_ref() == Some(&(name, i));
+
         let fg_to_allow: Option<String> = w.launch.terminal.as_ref().and_then(|term| {
             let fg = term.foreground.as_ref()?;
             (!term.relaunch_foreground && !self.config.relaunch_foreground.contains(&fg.name))
@@ -2555,295 +2824,402 @@ impl Manager {
         let desktop_relaunch_on = w.launch.desktop.as_ref().is_some_and(|d| d.relaunch);
 
         let fs_label = match w.fullscreen {
-            1 => "max",
-            2 | 3 => "full",
+            1 => "maximized",
+            2 | 3 => "fullscreen",
             _ => "normal",
+        };
+        let headline = if w.title.is_empty() {
+            w.class.clone()
+        } else {
+            w.title.clone()
         };
 
         div()
             .w_full()
             .min_w_0()
-            .overflow_hidden()
             .flex()
             .flex_col()
-            .gap_1()
+            .gap_2()
             .px_3()
             .py_2()
             .rounded_md()
-            .bg(if highlighted { t.selection } else { t.bg_light })
-            .border_l_2()
-            .border_color(if highlighted {
-                t.accent
-            } else if changed {
-                t.yellow
+            .bg(if highlighted {
+                t.tint(t.accent, 0.14)
             } else {
                 t.bg_light
             })
-            .when(w.disabled, |d| d.opacity(0.6))
-            // Top line: class, title, live status pill, geometry badge
+            .border_1()
+            .border_color(if highlighted {
+                t.accent
+            } else if changed {
+                t.tint(t.yellow, 0.65)
+            } else {
+                t.hairline()
+            })
+            .when(w.disabled, |d| d.opacity(0.55))
+            // Main 2-line content row with icon badge on the left
             .child(
                 div()
                     .w_full()
                     .min_w_0()
                     .flex()
-                    .gap_2()
-                    .items_center()
+                    .items_start()
+                    .gap_3()
+                    // App category icon badge
                     .child(
                         div()
-                            .max_w(px(190.))
+                            .w(px(32.))
+                            .h(px(32.))
+                            .mt(px(1.))
                             .flex_shrink_0()
-                            .truncate()
-                            .text_color(t.fg_bright)
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(w.class.clone()),
+                            .rounded_md()
+                            .bg(t.tint(cat_color, 0.16))
+                            .border_1()
+                            .border_color(t.tint(cat_color, 0.30))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_base()
+                            .text_color(cat_color)
+                            .child(vis.icon),
                     )
+                    // Text column
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .truncate()
-                            .text_color(t.fg)
-                            .child(w.title.clone()),
-                    )
-                    .when_some(live_client, |d, c| {
-                        d.child(
-                            div()
-                                .flex_shrink_0()
-                                .text_xs()
-                                .px_1()
-                                .rounded_sm()
-                                .bg(t.bg_dark)
-                                .text_color(t.green)
-                                .child(format!("● Open · ws {}", c.workspace.name)),
-                        )
-                    })
-                    .when(live_client.is_none() && how.method.launched(), |d| {
-                        d.child(
-                            div()
-                                .flex_shrink_0()
-                                .text_xs()
-                                .px_1()
-                                .rounded_sm()
-                                .bg(t.bg_dark)
-                                .text_color(t.accent)
-                                .child("○ Missing"),
-                        )
-                    })
-                    .when(!editable && w.floating, |d| {
-                        d.child(
-                            div()
-                                .flex_shrink_0()
-                                .text_xs()
-                                .px_1()
-                                .rounded_sm()
-                                .bg(t.muted)
-                                .text_color(t.fg_bright)
-                                .child(format!("float {}×{}", w.size[0], w.size[1])),
-                        )
-                    })
-                    .when(!editable && w.pinned, |d| {
-                        d.child(
-                            div()
-                                .flex_shrink_0()
-                                .text_xs()
-                                .px_1()
-                                .rounded_sm()
-                                .bg(t.muted)
-                                .text_color(t.fg_bright)
-                                .child("pin"),
-                        )
-                    })
-                    .when(!editable && w.fullscreen > 0, |d| {
-                        d.child(
-                            div()
-                                .flex_shrink_0()
-                                .text_xs()
-                                .px_1()
-                                .rounded_sm()
-                                .bg(t.muted)
-                                .text_color(t.fg_bright)
-                                .child(fs_label),
-                        )
-                    }),
-            )
-            // Action / edit bar (when editable, or quick "Always relaunch" button)
-            .when(editable || fg_to_allow.is_some(), |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_1()
-                        .when(editable && w.workspace_id >= 0, |d| {
-                            d.child(small_button(
-                                ElementId::NamedInteger("ws-prev".into(), i as u64),
-                                "ws −",
-                                t,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.shift_window_workspace(i, -1, cx)
-                                }),
-                            ))
-                            .child(small_button(
-                                ElementId::NamedInteger("ws-next".into(), i as u64),
-                                "ws +",
-                                t,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.shift_window_workspace(i, 1, cx)
-                                }),
-                            ))
-                        })
-                        .when(editable, |d| {
-                            d.child(pill_toggle(
-                                ElementId::NamedInteger("float".into(), i as u64),
-                                "float",
-                                w.floating,
-                                t,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.toggle_window_floating(i, cx)
-                                }),
-                            ))
-                            .child(pill_toggle(
-                                ElementId::NamedInteger("pin".into(), i as u64),
-                                "pin",
-                                w.pinned,
-                                t,
-                                cx.listener(move |this, _, _, cx| this.toggle_window_pinned(i, cx)),
-                            ))
-                            .child(pill_toggle(
-                                ElementId::NamedInteger("fs".into(), i as u64),
-                                fs_label,
-                                w.fullscreen > 0,
-                                t,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.cycle_window_fullscreen(i, cx)
-                                }),
-                            ))
-                            .when(has_terminal_fg, |d| {
-                                d.child(pill_toggle(
-                                    ElementId::NamedInteger("relaunch-fg".into(), i as u64),
-                                    "relaunch fg",
-                                    term_relaunch_on,
-                                    t,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.toggle_window_relaunch_fg(i, cx)
-                                    }),
-                                ))
-                            })
-                            .when(has_desktop, |d| {
-                                d.child(pill_toggle(
-                                    ElementId::NamedInteger("use-desktop".into(), i as u64),
-                                    ".desktop",
-                                    desktop_relaunch_on,
-                                    t,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.toggle_window_desktop_relaunch(i, cx)
-                                    }),
-                                ))
-                            })
-                            .child(small_button(
-                                ElementId::NamedInteger("toggle".into(), i as u64),
-                                if w.disabled { "Enable" } else { "Disable" },
-                                t,
-                                cx.listener(move |this, _, _, cx| this.toggle_disabled(i, cx)),
-                            ))
-                            .when(!editing, |d| {
-                                d.child(small_button(
-                                    ElementId::NamedInteger("edit".into(), i as u64),
-                                    "Edit command",
-                                    t,
-                                    cx.listener(move |this, _, window, cx| {
-                                        this.start_edit_command(i, window, cx)
-                                    }),
-                                ))
-                            })
-                            .child(small_button(
-                                ElementId::NamedInteger("remove-win".into(), i as u64),
-                                "Remove",
-                                t,
-                                cx.listener(move |this, _, _, cx| this.remove_window(i, cx)),
-                            ))
-                        })
-                        .when_some(fg_to_allow, |d, prog| {
-                            let label: SharedString = format!("Always relaunch `{prog}`").into();
-                            d.child(
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            // Line 1: Title + class + status/mode pills + Edit button
+                            .child(
                                 div()
-                                    .id(ElementId::NamedInteger("allow-fg".into(), i as u64))
-                                    .flex_shrink_0()
-                                    .text_xs()
-                                    .px_2()
-                                    .rounded_sm()
-                                    .border_1()
-                                    .border_color(t.accent)
-                                    .text_color(t.accent)
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(t.accent).text_color(t.bg))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.always_relaunch_program(prog.clone(), cx)
-                                    }))
-                                    .child(label),
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.fg_bright)
+                                            .child(headline),
+                                    )
+                                    .when(!w.title.is_empty(), |d| {
+                                        d.child(
+                                            div()
+                                                .max_w(px(150.))
+                                                .flex_shrink_0()
+                                                .truncate()
+                                                .text_xs()
+                                                .text_color(t.fg_dim)
+                                                .child(w.class.clone()),
+                                        )
+                                    })
+                                    .when(w.floating, |d| d.child(tinted_pill("float", t.accent, t)))
+                                    .when(w.pinned, |d| d.child(tinted_pill("pin", t.yellow, t)))
+                                    .when(w.fullscreen > 0, |d| {
+                                        d.child(tinted_pill(fs_label, t.yellow, t))
+                                    })
+                                    .when_some(live_client, |d, c| {
+                                        d.child(tinted_pill(
+                                            format!("● Open · ws {}", c.workspace.name),
+                                            t.green,
+                                            t,
+                                        ))
+                                    })
+                                    .when(live_client.is_none() && how.method.launched(), |d| {
+                                        d.child(tinted_pill("○ Missing", t.accent, t))
+                                    })
+                                    .when(editable, |d| {
+                                        d.child(small_button(
+                                            ElementId::NamedInteger("inspect".into(), i as u64),
+                                            if inspecting { "Edit ▴" } else { "Edit ▾" },
+                                            t,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.toggle_inspect(i, cx)
+                                            }),
+                                        ))
+                                    }),
                             )
-                        }),
-                )
-            })
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .truncate()
-                    .text_xs()
-                    .text_color(if how.method.launched() {
-                        t.fg
-                    } else {
-                        t.yellow
-                    })
-                    .child(how.text),
+                            // Line 2: Method summary + quick command disclosure + terminal quick-allow
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(if how.method.launched() {
+                                                t.fg_dim
+                                            } else {
+                                                t.yellow
+                                            })
+                                            .child(how.text),
+                                    )
+                                    .when_some(fg_to_allow, |d, prog| {
+                                        let lbl: SharedString =
+                                            format!("+ Always relaunch `{prog}`").into();
+                                        d.child(
+                                            div()
+                                                .id(ElementId::NamedInteger(
+                                                    "allow-fg".into(),
+                                                    i as u64,
+                                                ))
+                                                .flex_shrink_0()
+                                                .text_xs()
+                                                .px_2()
+                                                .py(px(1.))
+                                                .rounded_sm()
+                                                .bg(t.tint(t.accent, 0.14))
+                                                .text_color(t.accent)
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(t.accent).text_color(t.bg))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.always_relaunch_program(prog.clone(), cx)
+                                                }))
+                                                .child(lbl),
+                                        )
+                                    })
+                                    .when(!editing_cmd, |d| {
+                                        d.child(
+                                            div()
+                                                .id(ElementId::NamedInteger(
+                                                    "cmd-toggle".into(),
+                                                    i as u64,
+                                                ))
+                                                .flex_shrink_0()
+                                                .text_xs()
+                                                .text_color(t.fg_dim)
+                                                .cursor_pointer()
+                                                .hover(move |s| s.text_color(t.fg_bright))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.toggle_expanded(i, cx)
+                                                }))
+                                                .child(if expanded {
+                                                    "▾ Command"
+                                                } else {
+                                                    "▸ Command"
+                                                }),
+                                        )
+                                    }),
+                            ),
+                    ),
             )
-            .when(!editing, |d| {
+            // Expanded monospace command preview strip
+            .when(expanded && !editing_cmd, |d| {
                 d.child(
                     div()
-                        .id(ElementId::NamedInteger("command".into(), i as u64))
                         .w_full()
                         .min_w_0()
-                        .overflow_hidden()
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .bg(t.bg_dark)
+                        .border_1()
+                        .border_color(t.hairline())
+                        .font_family("monospace")
                         .text_xs()
-                        .text_color(t.fg_dim)
-                        .cursor_pointer()
-                        .when(!expanded, |d| d.truncate())
-                        .on_click(cx.listener(move |this, _, _, cx| this.toggle_expanded(i, cx)))
-                        .child(format!("{} {command}", if expanded { "▾" } else { "▸" })),
+                        .text_color(t.fg)
+                        .child(command),
                 )
             })
-            .when(editing, |d| {
+            // Collapsible Edit Inspector Drawer (progressive disclosure)
+            .when(inspecting, |d| {
                 d.child(
                     div()
+                        .w_full()
+                        .min_w_0()
+                        .p_2()
+                        .rounded_sm()
+                        .bg(t.bg_dark)
+                        .border_1()
+                        .border_color(t.hairline())
                         .flex()
-                        .items_center()
+                        .flex_col()
                         .gap_2()
-                        .child(input_box(t, self.input.clone()))
-                        .child(small_button(
-                            "apply-command",
-                            "Apply",
-                            t,
-                            cx.listener(|this, _, window, cx| this.submit_input(window, cx)),
-                        ))
-                        .child(small_button(
-                            "clear-command",
-                            "No override",
-                            t,
-                            cx.listener(|this, _, window, cx| this.clear_command(window, cx)),
-                        ))
-                        .child(small_button(
-                            "cancel-command",
-                            "Cancel",
-                            t,
-                            cx.listener(|this, _, window, cx| this.cancel_edit(window, cx)),
-                        )),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(t.fg_dim)
-                        .child("Enter applies, Escape cancels. An empty field, or the recorded command unchanged, means no override. Nothing is written until Save edits."),
+                        // Row A: Placement controls
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(t.fg_dim)
+                                        .pr_1()
+                                        .child("Placement:"),
+                                )
+                                .when(w.workspace_id >= 0, |d| {
+                                    d.child(small_button(
+                                        ElementId::NamedInteger("ws-prev".into(), i as u64),
+                                        "ws −",
+                                        t,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.shift_window_workspace(i, -1, cx)
+                                        }),
+                                    ))
+                                    .child(small_button(
+                                        ElementId::NamedInteger("ws-next".into(), i as u64),
+                                        "ws +",
+                                        t,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.shift_window_workspace(i, 1, cx)
+                                        }),
+                                    ))
+                                })
+                                .child(pill_toggle(
+                                    ElementId::NamedInteger("float".into(), i as u64),
+                                    "float",
+                                    w.floating,
+                                    t,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.toggle_window_floating(i, cx)
+                                    }),
+                                ))
+                                .child(pill_toggle(
+                                    ElementId::NamedInteger("pin".into(), i as u64),
+                                    "pin",
+                                    w.pinned,
+                                    t,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.toggle_window_pinned(i, cx)
+                                    }),
+                                ))
+                                .child(pill_toggle(
+                                    ElementId::NamedInteger("fs".into(), i as u64),
+                                    fs_label,
+                                    w.fullscreen > 0,
+                                    t,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.cycle_window_fullscreen(i, cx)
+                                    }),
+                                )),
+                        )
+                        // Row B: Launch controls
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(t.fg_dim)
+                                        .pr_1()
+                                        .child("Launch:"),
+                                )
+                                .when(has_terminal_fg, |d| {
+                                    d.child(pill_toggle(
+                                        ElementId::NamedInteger("relaunch-fg".into(), i as u64),
+                                        "relaunch fg",
+                                        term_relaunch_on,
+                                        t,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.toggle_window_relaunch_fg(i, cx)
+                                        }),
+                                    ))
+                                })
+                                .when(has_desktop, |d| {
+                                    d.child(pill_toggle(
+                                        ElementId::NamedInteger("use-desktop".into(), i as u64),
+                                        ".desktop",
+                                        desktop_relaunch_on,
+                                        t,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.toggle_window_desktop_relaunch(i, cx)
+                                        }),
+                                    ))
+                                })
+                                .child(small_button(
+                                    ElementId::NamedInteger("toggle".into(), i as u64),
+                                    if w.disabled { "Enable" } else { "Disable" },
+                                    t,
+                                    cx.listener(move |this, _, _, cx| this.toggle_disabled(i, cx)),
+                                ))
+                                .when(!editing_cmd, |d| {
+                                    d.child(small_button(
+                                        ElementId::NamedInteger("edit".into(), i as u64),
+                                        "Edit command",
+                                        t,
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.start_edit_command(i, window, cx)
+                                        }),
+                                    ))
+                                })
+                                .child(div().flex_1())
+                                .child(
+                                    div()
+                                        .id(ElementId::NamedInteger("remove-win".into(), i as u64))
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .px_2()
+                                        .py(px(1.))
+                                        .rounded_sm()
+                                        .bg(t.tint(t.red, 0.12))
+                                        .border_1()
+                                        .border_color(t.tint(t.red, 0.35))
+                                        .text_color(t.red)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(t.red).text_color(t.bg))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.remove_window(i, cx)
+                                        }))
+                                        .child("Remove"),
+                                ),
+                        )
+                        // Inline command editor when active
+                        .when(editing_cmd, |d| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(input_box(t, self.input.clone()))
+                                    .child(small_button(
+                                        "apply-command",
+                                        "Apply",
+                                        t,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.submit_input(window, cx)
+                                        }),
+                                    ))
+                                    .child(small_button(
+                                        "clear-command",
+                                        "No override",
+                                        t,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.clear_command(window, cx)
+                                        }),
+                                    ))
+                                    .child(small_button(
+                                        "cancel-command",
+                                        "Cancel",
+                                        t,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.cancel_edit(window, cx)
+                                        }),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(t.fg_dim)
+                                    .child("Enter applies, Escape cancels. Empty or unchanged recorded command clears the override."),
+                            )
+                        }),
                 )
             })
             .into_any_element()
@@ -2857,7 +3233,6 @@ impl Manager {
         let dirty = name.as_deref().is_some_and(|n| self.dirty(n));
         let changed = self.current_draft().map_or(0, Draft::changed_windows);
 
-        // Compute live missing vs launchable counts for an unmistakable Restore CTA.
         let (launchable_total, missing_count) = match current {
             Some(layout) => {
                 let launchable: Vec<&WindowEntry> = layout
@@ -2891,8 +3266,7 @@ impl Manager {
             .flex_col()
             .bg(t.bg_dark)
             .border_t_1()
-            .border_color(t.muted)
-            // Primary action bar
+            .border_color(t.hairline())
             .child(
                 div()
                     .w_full()
@@ -2918,14 +3292,8 @@ impl Manager {
                         cx.listener(|this, _, window, cx| this.start_save_snapshot(window, cx)),
                     ))
                     .when(dirty, |d| {
-                        d.child(div().w(px(6.)))
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_xs()
-                                    .text_color(t.yellow)
-                                    .child(format!("{changed} edited")),
-                            )
+                        d.child(div().w(px(4.)))
+                            .child(tinted_pill(format!("{changed} edited"), t.yellow, t))
                             .child(button(
                                 "save-edits",
                                 "Save edits",
@@ -2981,7 +3349,6 @@ impl Manager {
                         cx.listener(|this, _, _, cx| this.restore_selected(cx)),
                     )),
             )
-            // Slim full-width status bar (never collides with action buttons)
             .child(
                 div()
                     .w_full()
@@ -2992,7 +3359,7 @@ impl Manager {
                     .px_4()
                     .py_1()
                     .border_t_1()
-                    .border_color(t.bg_light)
+                    .border_color(t.hairline())
                     .child(
                         div()
                             .flex_1()
@@ -3013,14 +3380,16 @@ impl Manager {
     }
 }
 
-fn short_class(class: &str) -> String {
-    if let Some(rest) = class.strip_prefix("chrome-") {
-        rest.split('.').next().unwrap_or(rest).to_string()
-    } else if let Some(last) = class.rsplit('.').next() {
-        last.to_string()
-    } else {
-        class.to_string()
-    }
+fn tinted_pill(label: impl Into<SharedString>, color: Rgba, t: Theme) -> impl IntoElement {
+    div()
+        .flex_shrink_0()
+        .text_xs()
+        .px_2()
+        .py(px(1.))
+        .rounded_sm()
+        .bg(t.tint(color, 0.16))
+        .text_color(color)
+        .child(label.into())
 }
 
 fn button_str(
@@ -3037,9 +3406,18 @@ fn button_str(
         .px_3()
         .py_1()
         .rounded_md()
-        .bg(if primary { t.accent } else { t.muted })
+        .font_weight(if primary {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::NORMAL
+        })
+        .bg(if primary {
+            t.accent
+        } else {
+            t.tint(t.fg, 0.10)
+        })
         .text_color(if primary { t.bg } else { t.fg_bright })
-        .when(busy, |d| d.opacity(0.5).cursor_default())
+        .when(busy, |d| d.opacity(0.45).cursor_default())
         .when(!busy, |d| {
             d.cursor_pointer()
                 .hover(|s| s.opacity(0.85))
@@ -3056,21 +3434,7 @@ fn button(
     busy: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    div()
-        .id(id)
-        .flex_shrink_0()
-        .px_3()
-        .py_1()
-        .rounded_md()
-        .bg(if primary { t.accent } else { t.muted })
-        .text_color(if primary { t.bg } else { t.fg_bright })
-        .when(busy, |d| d.opacity(0.5).cursor_default())
-        .when(!busy, |d| {
-            d.cursor_pointer()
-                .hover(|s| s.opacity(0.85))
-                .on_click(on_click)
-        })
-        .child(label)
+    button_str(id, label.into(), t, primary, busy, on_click)
 }
 
 fn pill_toggle(
@@ -3085,10 +3449,19 @@ fn pill_toggle(
         .flex_shrink_0()
         .text_xs()
         .px_2()
+        .py(px(2.))
         .rounded_sm()
         .border_1()
-        .border_color(if active { t.accent } else { t.muted })
-        .bg(if active { t.selection } else { t.bg_dark })
+        .border_color(if active {
+            t.tint(t.accent, 0.50)
+        } else {
+            t.hairline()
+        })
+        .bg(if active {
+            t.tint(t.accent, 0.16)
+        } else {
+            t.bg_dark
+        })
         .text_color(if active { t.fg_bright } else { t.fg_dim })
         .cursor_pointer()
         .hover(move |s| s.border_color(t.accent))
@@ -3096,7 +3469,6 @@ fn pill_toggle(
         .child(label)
 }
 
-/// The text field in its frame.
 fn input_box(t: Theme, input: Entity<TextInput>) -> impl IntoElement {
     div()
         .flex_1()
@@ -3108,6 +3480,7 @@ fn input_box(t: Theme, input: Entity<TextInput>) -> impl IntoElement {
         .bg(t.bg_dark)
         .border_1()
         .border_color(t.accent)
+        .font_family("monospace")
         .text_xs()
         .child(input)
 }
@@ -3123,12 +3496,14 @@ fn small_button(
         .flex_shrink_0()
         .text_xs()
         .px_2()
+        .py(px(1.))
         .rounded_sm()
+        .bg(t.tint(t.fg, 0.06))
         .border_1()
-        .border_color(t.muted)
+        .border_color(t.hairline())
         .text_color(t.fg)
         .cursor_pointer()
-        .hover(move |s| s.bg(t.muted).text_color(t.fg_bright))
+        .hover(move |s| s.bg(t.tint(t.fg, 0.14)).text_color(t.fg_bright))
         .on_click(on_click)
         .child(label)
 }

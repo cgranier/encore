@@ -266,10 +266,24 @@ fn layout_kind(name: &str) -> &'static str {
 }
 
 fn layout_summary_json(l: &encore::model::Layout) -> serde_json::Value {
+    let mut classes: Vec<&str> = Vec::new();
+    let mut workspaces: Vec<i32> = Vec::new();
+    for w in &l.windows {
+        if !w.disabled {
+            if !w.class.is_empty() && !classes.contains(&w.class.as_str()) && classes.len() < 8 {
+                classes.push(&w.class);
+            }
+            if !workspaces.contains(&w.workspace_id) {
+                workspaces.push(w.workspace_id);
+            }
+        }
+    }
     serde_json::json!({
         "name": l.name,
         "kind": layout_kind(&l.name),
         "windows": l.windows.len(),
+        "workspaces": workspaces.len(),
+        "classes": classes,
         "saved_at": l.saved_at.to_rfc3339(),
         "saved_local": l.saved_at
             .with_timezone(&chrono::Local)
