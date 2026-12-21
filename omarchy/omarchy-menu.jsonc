@@ -11,5 +11,5 @@
   //
   // To file it under Trigger instead of the root, rename the id to
   // "trigger.encore". The row hides itself while encore-menu is not on PATH.
-  "encore": {"icon":"󰕮","label":"Layouts","description":"Restore or save an Encore session layout","aliases":["layouts"],"when":"command -v encore-menu >/dev/null","action":"encore-menu"}
+  "encore": {"icon":"󰕮","label":"Layouts","description":"Restore or save an Encore session layout","aliases":["layouts"],"when":"command -v encore-menu >/dev/null && command -v encore >/dev/null","action":"encore-menu"}
 }

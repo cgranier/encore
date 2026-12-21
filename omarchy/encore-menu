@@ -11,11 +11,17 @@
 set -uo pipefail
 
 ENCORE=${ENCORE:-encore}
+ENCORE_UI=${ENCORE_UI:-encore-ui}
 STATE="${XDG_STATE_HOME:-$HOME/.local/state}/encore"
 SAVE_ROW="Save current layout…"
+OPEN_UI_ROW="Open Encore window…"
 ICON_LAYOUT=$'\U000f056e'
+ICON_AUTO=$'\U000f006f'
+ICON_BACKUP=$'\U000f02da'
+ICON_SKIPPED=$'\U000f0026'
 ICON_CURRENT="✓"
 ICON_SAVE=$'\U000f0193'
+ICON_UI=$'\U000f05af'
 
 notify() {
   if command -v notify-send >/dev/null; then
@@ -39,29 +45,38 @@ valid_name() {
   [[ $1 =~ ^[A-Za-z0-9_-]{1,64}$ ]]
 }
 
-# `encore list` rows: "<name>  <n> windows  <date> <time>". Names are
-# [A-Za-z0-9_-] only, so the first field is the name; anything else on the
-# output (the "no layouts saved" line) does not match and is dropped.
-# Prints "<name><TAB><n> windows, saved <when>" per layout, newest first.
+# Prints "<name><TAB><kind><TAB><n> windows, saved <when>" per layout.
+# Prefers structured `encore status --json` when `jq` is installed, falling
+# back to parsing `encore list`.
 layouts() {
+  if command -v jq >/dev/null; then
+    "$ENCORE" status --json 2>/dev/null \
+      | jq -r '.layouts[]? | "\(.name)\t\(.kind)\t\(.windows) \(if .windows == 1 then "window" else "windows" end), saved \(.saved_local)"' \
+      && return 0
+  fi
   local line
   "$ENCORE" list 2>/dev/null | while IFS= read -r line; do
     if [[ $line =~ ^([A-Za-z0-9_-]+)[[:space:]]+([0-9]+)[[:space:]]+windows[[:space:]]+(.+)$ ]]; then
-      printf '%s\t%s windows, saved %s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}"
+      local name=${BASH_REMATCH[1]} kind=saved
+      if [[ $name == last ]]; then kind=auto
+      elif [[ $name == last-skipped ]]; then kind=skipped
+      elif [[ $name =~ ^last-[1-3]$ ]]; then kind=backup
+      fi
+      printf '%s\t%s\t%s windows, saved %s\n' "$name" "$kind" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}"
     fi
   done
 }
 
 layout_exists() {
   local name
-  while IFS=$'\t' read -r name _; do
+  while IFS=$'\t' read -r name _ _; do
     [[ $name == "$1" ]] && return 0
   done < <(layouts)
   return 1
 }
 
 restore() {
-  local name=$1 output status
+  local name=$1 output status summary
   notify -t 4000 "Restoring $name" "Launching the windows that are not open yet."
   mkdir -p -m 700 "$STATE"
   # Same log the login hook writes, so a menu restore can be looked into too.
@@ -73,9 +88,9 @@ restore() {
     } | tee -a "$STATE/restore.log"
   )
   status=$(sed -n 's/^=== exit status \([0-9]*\)$/\1/p' <<<"$output" | tail -n1)
-  # The second line is encore's summary: "launched N window(s) from `name`".
+  summary=$(grep -m1 -E '^(launched|would launch) ' <<<"$output")
   if [[ $status == 0 ]]; then
-    notify "Restored $name" "$(sed -n 2p <<<"$output")"
+    notify "Restored $name" "${summary:-Done.}"
   else
     notify -u critical "Restore of $name had problems" \
       "$(grep -v '^===' <<<"$output" | grep -E '^ *failed |[Ee]rror' | head -n 5)"
@@ -101,14 +116,22 @@ save() {
 }
 
 pick() {
-  local with_save=$1 current rows=() name detail selection icon
+  local with_save=$1 current rows=() name kind detail selection icon
   current=$("$ENCORE" restored 2>/dev/null)
   (( with_save )) && rows+=("$ICON_SAVE"$'\t'"$SAVE_ROW")
-  while IFS=$'\t' read -r name detail; do
-    icon=$ICON_LAYOUT
+  while IFS=$'\t' read -r name kind detail; do
+    case "$kind" in
+      auto) icon=$ICON_AUTO; detail="Autosave · $detail" ;;
+      backup) icon=$ICON_BACKUP; detail="Backup · $detail" ;;
+      skipped) icon=$ICON_SKIPPED; detail="Login skipped · $detail" ;;
+      *) icon=$ICON_LAYOUT ;;
+    esac
     [[ $name == "$current" ]] && icon=$ICON_CURRENT
     rows+=("$icon"$'\t'"$name"$'\t'"$detail")
   done < <(layouts)
+  if (( with_save )) && command -v "$ENCORE_UI" >/dev/null; then
+    rows+=("$ICON_UI"$'\t'"$OPEN_UI_ROW")
+  fi
   if (( ${#rows[@]} == 0 )); then
     notify "Encore" "No layouts saved yet."
     exit 0
@@ -119,6 +142,8 @@ pick() {
   name=${selection%%$'\t'*}
   if [[ $name == "$SAVE_ROW" ]]; then
     save
+  elif [[ $name == "$OPEN_UI_ROW" ]]; then
+    setsid -f "$ENCORE_UI" </dev/null >/dev/null 2>&1
   elif valid_name "$name"; then
     restore "$name"
   fi

@@ -1,22 +1,28 @@
 import QtQuick
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 // Encore on the bar: icon-only button so long layout names never crowd the
-// bar. Hovering shows the active layout (from `encore restored`), latest
-// autosave (`last`), and saved/backup counts (from `encore list`). Click runs
-// encore-menu; right-click opens the Encore window.
+// bar. Hover shows active layout, autosave, watcher status, and layout counts.
+// Left-click opens a PopupCard (or runs encore-menu if clickBehavior is "menu");
+// right-click opens encore-ui.
 BarWidget {
   id: root
   moduleName: "cgranier.encore"
 
   readonly property string encoreCommand: String(setting("encoreCommand", "encore"))
   readonly property string menuCommand: String(setting("menuCommand", "encore-menu"))
-  readonly property int refreshSeconds: Math.max(1, Number(setting("refreshIntervalSec", 5)) || 5)
+  readonly property string uiCommand: String(setting("uiCommand", "encore-ui"))
+  readonly property string clickBehavior: String(setting("clickBehavior", "popup"))
+  readonly property int refreshSeconds: Math.max(5, Number(setting("refreshIntervalSec", 15)) || 15)
 
-  // Empty until a restore has been recorded (or after that layout is deleted).
+  property bool popupOpen: false
   property string layoutName: ""
+  property bool watcherRunning: false
+  property bool restoreActive: false
+  property bool sessionEnding: false
   property int activeWindows: -1
   property bool hasAutosave: false
   property int autosaveWindows: 0
@@ -24,29 +30,57 @@ BarWidget {
   property int savedCount: 0
   property int backupCount: 0
   property bool hasSkipped: false
+  // Bounded list of `{ name, kind, windows, savedLocal }` for the PopupCard.
+  property var layoutEntries: []
 
-  // encore only prints valid layout names, but the output is still checked
-  // before it reaches the UI: one line, the characters a name may hold.
-  function parseName(text) {
+  Commons.Translations {
+    id: strings
+    directory: Qt.resolvedUrl("i18n")
+  }
+
+  function close() {
+    popupOpen = false
+  }
+
+  function safeName(text) {
     var name = String(text || "").trim()
     return /^[A-Za-z0-9_-]{1,64}$/.test(name) ? name : ""
   }
 
+  // Neutralize markup-shaped text before passing into any Omarchy-owned sink.
+  function plain(text) {
+    return String(text || "").replace(/[<>]/g, "")
+  }
+
   function formatSavedTime(ts) {
-    var m = /^(\d{4})-(\d{2})-(\d{2})\s+(\d{2}:\d{2})$/.exec(ts)
-    if (!m) return ts
+    var m = /^(\d{4})-(\d{2})-(\d{2})\s+(\d{2}:\d{2})$/.exec(String(ts || ""))
+    if (!m) return plain(ts)
     var now = new Date()
     var pad = function(n) { return n < 10 ? "0" + n : String(n) }
     var today = now.getFullYear() + "-" + pad(now.getMonth() + 1) + "-" + pad(now.getDate())
-    return (m[1] + "-" + m[2] + "-" + m[3] === today) ? m[4] : ts
+    return (m[1] + "-" + m[2] + "-" + m[3] === today) ? m[4] : m[0]
   }
 
-  function plural(n, one, other) {
-    return n + " " + (n === 1 ? one : other)
+  function formatWindows(n) {
+    return strings.tn("window", n).arg(Commons.I18n.formatNumber(n))
   }
 
-  function parseList(text) {
-    var lines = String(text || "").split(/\r?\n/)
+  function parseStatusJson(text) {
+    var parsed
+    try {
+      parsed = JSON.parse(String(text || ""))
+    } catch (e) {
+      return
+    }
+    if (!parsed || typeof parsed !== "object") return
+
+    var active = safeName(parsed.restored)
+    root.layoutName = active
+    root.watcherRunning = Boolean(parsed.watcher_running)
+    root.restoreActive = Boolean(parsed.restore_active)
+    root.sessionEnding = Boolean(parsed.session_ending)
+
+    var items = Array.isArray(parsed.layouts) ? parsed.layouts : []
     var activeWin = -1
     var foundAuto = false
     var autoWin = 0
@@ -54,25 +88,33 @@ BarWidget {
     var saved = 0
     var backups = 0
     var skipped = false
+    var savedRows = []
+    var autoRows = []
 
-    for (var i = 0; i < lines.length; i++) {
-      var m = /^([A-Za-z0-9_-]{1,64})\s+(\d+)\s+windows\s+(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2})$/.exec(lines[i].trim())
-      if (!m) continue
-      var name = m[1]
-      var count = Number(m[2])
-      var when = m[3]
+    for (var i = 0; i < items.length && i < 64; i++) {
+      var it = items[i]
+      if (!it || typeof it !== "object") continue
+      var name = safeName(it.name)
+      if (!name) continue
+      var count = Math.max(0, Math.min(9999, Math.floor(Number(it.windows) || 0)))
+      var kind = String(it.kind || "saved")
+      if (kind !== "saved" && kind !== "auto" && kind !== "backup" && kind !== "skipped")
+        kind = "saved"
+      var when = String(it.saved_local || "").slice(0, 32)
 
-      if (root.layoutName !== "" && name === root.layoutName) activeWin = count
-      if (name === "last") {
+      if (active !== "" && name === active) activeWin = count
+      if (kind === "auto") {
         foundAuto = true
         autoWin = count
         autoTime = when
-      } else if (/^last-[1-3]$/.test(name)) {
+        autoRows.push({ name: name, kind: kind, windows: count, savedLocal: when })
+      } else if (kind === "backup") {
         backups++
-      } else if (name === "last-skipped") {
+      } else if (kind === "skipped") {
         skipped = true
       } else {
         saved++
+        savedRows.push({ name: name, kind: kind, windows: count, savedLocal: when })
       }
     }
 
@@ -83,60 +125,73 @@ BarWidget {
     root.savedCount = saved
     root.backupCount = backups
     root.hasSkipped = skipped
+    // Show user-saved layouts first, then `last`, capped for compact display.
+    root.layoutEntries = savedRows.concat(autoRows).slice(0, 12)
+  }
+
+  function statusLabel() {
+    if (root.restoreActive) return strings.t("status.restoring")
+    if (root.sessionEnding) return strings.t("status.ending")
+    if (root.watcherRunning) return strings.t("status.watching")
+    return strings.t("status.stopped")
   }
 
   function buildTooltip() {
     var lines = []
     if (root.layoutName !== "") {
-      var activeLine = "Active: " + root.layoutName
-      if (root.activeWindows >= 0) activeLine += " (" + plural(root.activeWindows, "window", "windows") + ")"
-      lines.push(activeLine)
+      if (root.activeWindows >= 0) {
+        lines.push(strings.t("active.label").arg(root.layoutName).arg(formatWindows(root.activeWindows)))
+      } else {
+        lines.push(strings.t("active.labelNoCount").arg(root.layoutName))
+      }
     } else {
-      lines.push("Encore · no active layout")
+      lines.push(strings.t("title") + " · " + strings.t("active.none"))
     }
 
     if (root.hasAutosave) {
-      lines.push("Autosave: " + plural(root.autosaveWindows, "window", "windows") + " · " + formatSavedTime(root.autosaveTime))
+      lines.push(strings.t("autosave.label").arg(formatWindows(root.autosaveWindows)).arg(formatSavedTime(root.autosaveTime)))
     } else if (root.savedCount === 0 && root.backupCount === 0) {
-      lines.push("No layouts saved yet")
+      lines.push(strings.t("autosave.none"))
     }
 
     var counts = []
-    if (root.savedCount > 0) counts.push(root.savedCount + " saved")
-    if (root.backupCount > 0) counts.push(plural(root.backupCount, "backup", "backups"))
-    if (root.hasSkipped) counts.push("last-skipped")
-    if (counts.length > 0) lines.push("Layouts: " + counts.join(" · "))
+    if (root.savedCount > 0) counts.push(strings.t("counts.saved").arg(Commons.I18n.formatNumber(root.savedCount)))
+    if (root.backupCount > 0) counts.push(strings.tn("counts.backup", root.backupCount).arg(Commons.I18n.formatNumber(root.backupCount)))
+    if (root.hasSkipped) counts.push(strings.t("counts.skipped"))
+    counts.push(statusLabel())
+    lines.push(counts.join(" · "))
 
-    lines.push("Click: layouts · Right-click: Encore")
-    return lines.join("\n")
+    lines.push(root.clickBehavior === "menu" ? strings.t("tooltip.actionsMenu") : strings.t("tooltip.actions"))
+    return plain(lines.join("\n"))
+  }
+
+  function shellQuote(arg) {
+    return "'" + String(arg).replace(/'/g, "'\\''") + "'"
+  }
+
+  function runRestore(name) {
+    var valid = safeName(name)
+    if (!valid || !root.bar) return
+    root.popupOpen = false
+    root.bar.run(shellQuote(root.encoreCommand) + " restore " + valid)
+    refreshTimer.restart()
   }
 
   function refresh() {
-    if (!restoredProc.running) restoredProc.running = true
+    if (!statusProc.running) statusProc.running = true
   }
 
   Process {
-    id: restoredProc
-    command: [root.encoreCommand, "restored"]
+    id: statusProc
+    command: [root.encoreCommand, "status", "--json"]
     stdout: StdioCollector {
       waitForEnd: true
-      onStreamFinished: {
-        root.layoutName = root.parseName(text)
-        if (!listProc.running) listProc.running = true
-      }
-    }
-  }
-
-  Process {
-    id: listProc
-    command: [root.encoreCommand, "list"]
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: root.parseList(text)
+      onStreamFinished: root.parseStatusJson(text)
     }
   }
 
   Timer {
+    id: refreshTimer
     interval: root.refreshSeconds * 1000
     running: true
     repeat: true
@@ -153,13 +208,304 @@ BarWidget {
     bar: root.bar
     text: "󰕮"
     fontSize: Style.bar.iconFont
+    active: root.hasSkipped || root.restoreActive
     tooltipText: root.buildTooltip()
     onTooltipHoveredChanged: if (tooltipHovered) root.refresh()
     onTooltipTextChanged: if (tooltipHovered && root.bar) root.bar.showTooltip(button, tooltipText)
     onPressed: function(mouseButton) {
       if (!root.bar) return
-      if (mouseButton === Qt.RightButton) root.bar.run("encore-ui")
-      else root.bar.run(root.menuCommand)
+      if (mouseButton === Qt.RightButton) {
+        root.popupOpen = false
+        root.bar.run(root.uiCommand)
+      } else if (root.clickBehavior === "menu") {
+        root.bar.run(root.menuCommand)
+      } else {
+        root.popupOpen = !root.popupOpen
+        if (root.popupOpen) root.refresh()
+      }
+    }
+  }
+
+  PopupCard {
+    id: popup
+    anchorItem: root
+    bar: root.bar
+    owner: root
+    open: root.popupOpen
+    contentWidth: popup.fittedContentWidth(Style.space(300))
+    contentHeight: popup.fittedContentHeight(column.implicitHeight)
+
+    Column {
+      id: column
+      width: parent.width
+      spacing: Style.space(8)
+
+      // Header: title + live watcher/restore status pill
+      Row {
+        width: parent.width
+        spacing: Style.space(8)
+
+        Text {
+          textFormat: Text.PlainText
+          text: strings.t("title")
+          color: Commons.Color.popups.text
+          font.family: Style.font.family
+          font.pixelSize: Style.font.subtitle
+          font.bold: true
+          width: parent.width - statusBadge.implicitWidth - Style.space(8)
+          elide: Text.ElideRight
+          anchors.verticalCenter: parent.verticalCenter
+        }
+
+        Rectangle {
+          id: statusBadge
+          radius: Style.space(4)
+          color: root.restoreActive
+            ? Qt.alpha(Commons.Color.accent, 0.22)
+            : (root.watcherRunning ? Qt.alpha(Commons.Color.popups.text, 0.1) : Qt.alpha(Commons.Color.urgent, 0.18))
+          implicitWidth: statusText.implicitWidth + Style.space(12)
+          implicitHeight: statusText.implicitHeight + Style.space(4)
+          anchors.verticalCenter: parent.verticalCenter
+
+          Text {
+            id: statusText
+            anchors.centerIn: parent
+            textFormat: Text.PlainText
+            text: root.statusLabel()
+            color: root.restoreActive
+              ? Commons.Color.accent
+              : (root.watcherRunning ? Commons.Color.popups.text : Commons.Color.urgent)
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption
+          }
+        }
+      }
+
+      // Active & autosave summary
+      Column {
+        width: parent.width
+        spacing: Style.space(2)
+
+        Text {
+          width: parent.width
+          textFormat: Text.PlainText
+          text: root.layoutName !== ""
+            ? (root.activeWindows >= 0
+                ? strings.t("active.label").arg(root.layoutName).arg(root.formatWindows(root.activeWindows))
+                : strings.t("active.labelNoCount").arg(root.layoutName))
+            : strings.t("active.none")
+          color: Commons.Color.popups.text
+          font.family: Style.font.family
+          font.pixelSize: Style.font.body
+          elide: Text.ElideRight
+        }
+
+        Text {
+          width: parent.width
+          textFormat: Text.PlainText
+          visible: root.hasAutosave || (root.savedCount === 0 && root.backupCount === 0)
+          text: root.hasAutosave
+            ? strings.t("autosave.label").arg(root.formatWindows(root.autosaveWindows)).arg(root.formatSavedTime(root.autosaveTime))
+            : strings.t("autosave.none")
+          color: Qt.alpha(Commons.Color.popups.text, 0.72)
+          font.family: Style.font.family
+          font.pixelSize: Style.font.caption
+          elide: Text.ElideRight
+        }
+      }
+
+      // Crash-recovery banner when `last-skipped` exists
+      Rectangle {
+        visible: root.hasSkipped
+        width: parent.width
+        radius: Style.space(6)
+        color: Qt.alpha(Commons.Color.urgent, 0.16)
+        border.color: Qt.alpha(Commons.Color.urgent, 0.45)
+        border.width: 1
+        implicitHeight: skippedCol.implicitHeight + Style.space(12)
+
+        Column {
+          id: skippedCol
+          anchors {
+            left: parent.left
+            right: parent.right
+            verticalCenter: parent.verticalCenter
+            margins: Style.space(8)
+          }
+          spacing: Style.space(4)
+
+          Text {
+            width: parent.width
+            textFormat: Text.PlainText
+            text: strings.t("skipped.banner")
+            color: Commons.Color.popups.text
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption
+            wrapMode: Text.WordWrap
+          }
+
+          Rectangle {
+            radius: Style.space(4)
+            color: skippedHover.containsMouse ? Qt.alpha(Commons.Color.urgent, 0.35) : Qt.alpha(Commons.Color.urgent, 0.22)
+            implicitWidth: skippedBtnText.implicitWidth + Style.space(12)
+            implicitHeight: skippedBtnText.implicitHeight + Style.space(6)
+
+            Text {
+              id: skippedBtnText
+              anchors.centerIn: parent
+              textFormat: Text.PlainText
+              text: strings.t("skipped.restore")
+              color: Commons.Color.popups.text
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+              font.bold: true
+            }
+
+            MouseArea {
+              id: skippedHover
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: root.runRestore("last-skipped")
+            }
+          }
+        }
+      }
+
+      // Divider
+      Rectangle {
+        visible: root.layoutEntries.length > 0
+        width: parent.width
+        height: 1
+        color: Qt.alpha(Commons.Color.popups.text, 0.14)
+      }
+
+      // Quick-switch layout list
+      Column {
+        visible: root.layoutEntries.length > 0
+        width: parent.width
+        spacing: Style.space(2)
+
+        Repeater {
+          model: root.layoutEntries
+
+          Rectangle {
+            required property var modelData
+            readonly property bool isActive: modelData.name === root.layoutName
+            width: parent.width
+            radius: Style.space(5)
+            color: rowMouse.containsMouse
+              ? Qt.alpha(Commons.Color.accent, 0.18)
+              : (isActive ? Qt.alpha(Commons.Color.popups.text, 0.08) : "transparent")
+            implicitHeight: rowContent.implicitHeight + Style.space(10)
+
+            Row {
+              id: rowContent
+              anchors {
+                left: parent.left
+                right: parent.right
+                verticalCenter: parent.verticalCenter
+                leftMargin: Style.space(8)
+                rightMargin: Style.space(8)
+              }
+              spacing: Style.space(6)
+
+              Text {
+                textFormat: Text.PlainText
+                text: isActive ? "✓" : (modelData.kind === "auto" ? "󰁯" : "󰕮")
+                color: isActive ? Commons.Color.accent : Qt.alpha(Commons.Color.popups.text, 0.72)
+                font.family: Style.font.family
+                font.pixelSize: Style.font.body
+                anchors.verticalCenter: parent.verticalCenter
+              }
+
+              Text {
+                textFormat: Text.PlainText
+                text: modelData.name
+                color: Commons.Color.popups.text
+                font.family: Style.font.family
+                font.pixelSize: Style.font.body
+                font.bold: isActive
+                width: parent.width - metaText.implicitWidth - Style.space(24)
+                elide: Text.ElideRight
+                anchors.verticalCenter: parent.verticalCenter
+              }
+
+              Text {
+                id: metaText
+                textFormat: Text.PlainText
+                text: Commons.I18n.formatNumber(modelData.windows) + "w · " + root.formatSavedTime(modelData.savedLocal)
+                color: Qt.alpha(Commons.Color.popups.text, 0.65)
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+                anchors.verticalCenter: parent.verticalCenter
+              }
+            }
+
+            MouseArea {
+              id: rowMouse
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: root.runRestore(modelData.name)
+            }
+          }
+        }
+      }
+
+      // Footer divider
+      Rectangle {
+        width: parent.width
+        height: 1
+        color: Qt.alpha(Commons.Color.popups.text, 0.14)
+      }
+
+      // Action buttons
+      Row {
+        width: parent.width
+        spacing: Style.space(6)
+
+        Repeater {
+          model: [
+            { label: strings.t("action.save"), action: "save" },
+            { label: strings.t("action.openUi"), action: "ui" }
+          ]
+
+          Rectangle {
+            required property var modelData
+            width: (parent.width - Style.space(6)) / 2
+            radius: Style.space(5)
+            color: actionMouse.containsMouse
+              ? Qt.alpha(Commons.Color.accent, 0.22)
+              : Qt.alpha(Commons.Color.popups.text, 0.08)
+            implicitHeight: actionText.implicitHeight + Style.space(10)
+
+            Text {
+              id: actionText
+              anchors.centerIn: parent
+              textFormat: Text.PlainText
+              text: modelData.label
+              color: Commons.Color.popups.text
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+              font.bold: true
+            }
+
+            MouseArea {
+              id: actionMouse
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: {
+                root.popupOpen = false
+                if (!root.bar) return
+                if (modelData.action === "save") root.bar.run(root.menuCommand + " save")
+                else root.bar.run(root.uiCommand)
+              }
+            }
+          }
+        }
+      }
     }
   }
 }

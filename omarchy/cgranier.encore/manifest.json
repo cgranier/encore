@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "cgranier.encore",
   "name": "Encore",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "author": "Carlos Granier",
   "license": "MIT",
-  "description": "Encore session indicator on the bar; hover for active layout and autosave details, click to switch or save.",
+  "description": "Encore session indicator on the bar; hover for active layout and autosave details, click for quick switcher popup.",
   "kinds": [
     "bar-widget"
   ],
@@ -14,7 +14,7 @@
   },
   "barWidget": {
     "displayName": "Encore",
-    "description": "Encore icon on the bar; hover shows active layout, autosave status, and saved layout counts. Click: pick or save a layout. Right-click: Encore window.",
+    "description": "Encore icon on the bar; hover shows active layout, autosave, and watcher status. Click: popup switcher (or encore-menu). Right-click: Encore window.",
     "category": "Compositor",
     "aliases": ["encore", "layouts", "session"],
     "allowMultiple": false,
@@ -22,12 +22,16 @@
     "defaults": {
       "encoreCommand": "encore",
       "menuCommand": "encore-menu",
-      "refreshIntervalSec": 5
+      "uiCommand": "encore-ui",
+      "clickBehavior": "popup",
+      "refreshIntervalSec": 15
     },
     "schema": [
-      { "key": "encoreCommand", "type": "string", "label": "Encore command", "defaultValue": "encore", "description": "Run as `<command> restored` to read the layout restored last." },
-      { "key": "menuCommand", "type": "string", "label": "Click runs", "defaultValue": "encore-menu", "description": "Shell command for a left click." },
-      { "key": "refreshIntervalSec", "type": "integer", "label": "Re-read every (seconds)", "defaultValue": 5, "min": 1, "max": 120, "step": 1 }
+      { "key": "encoreCommand", "type": "string", "label": "Encore command", "defaultValue": "encore", "description": "Run as `<command> status --json` to read session state." },
+      { "key": "menuCommand", "type": "string", "label": "Menu command", "defaultValue": "encore-menu", "description": "Shell command for the Omarchy layout menu." },
+      { "key": "uiCommand", "type": "string", "label": "Window command", "defaultValue": "encore-ui", "description": "Shell command for right-click and Open Encore." },
+      { "key": "clickBehavior", "type": "string", "label": "Left-click behavior", "defaultValue": "popup", "options": ["popup", "menu"], "description": "Open the bar popup card (`popup`) or run the menu picker (`menu`)." },
+      { "key": "refreshIntervalSec", "type": "integer", "label": "Re-read every (seconds)", "defaultValue": 15, "min": 5, "max": 300, "step": 1 }
     ]
   }
 }

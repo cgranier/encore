@@ -189,6 +189,25 @@ pub struct WatchLock {
     _file: File,
 }
 
+/// Whether an `encore watch` instance holds `watch.lock` right now.
+pub fn watcher_running() -> bool {
+    watcher_running_in(&store::state_dir())
+}
+
+pub fn watcher_running_in(dir: &Path) -> bool {
+    let Ok(file) = File::open(dir.join(WATCH_LOCK)) else {
+        return false;
+    };
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = file.unlock();
+            false
+        }
+        Err(TryLockError::WouldBlock) => true,
+        Err(TryLockError::Error(_)) => false,
+    }
+}
+
 impl WatchLock {
     pub fn acquire() -> Result<Self> {
         Self::acquire_in(&store::state_dir())

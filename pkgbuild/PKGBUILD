@@ -82,6 +82,8 @@ package() {
   install -Dm644 omarchy/omarchy-menu.jsonc "$pkgdir/usr/share/encore/omarchy/omarchy-menu.jsonc"
   install -Dm644 -t "$pkgdir/usr/share/encore/omarchy/cgranier.encore" \
     omarchy/cgranier.encore/manifest.json omarchy/cgranier.encore/EncoreWidget.qml
+  install -Dm644 -t "$pkgdir/usr/share/encore/omarchy/cgranier.encore/i18n" \
+    omarchy/cgranier.encore/i18n/en.json
   # Shipped, not enabled: `systemctl --user enable --now encore-watch.service`.
   install -Dm644 omarchy/encore-watch.service "$pkgdir/usr/lib/systemd/user/encore-watch.service"
 

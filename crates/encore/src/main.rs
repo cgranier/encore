@@ -55,7 +55,17 @@ enum Cmd {
         no_arrange_on_screen: bool,
     },
     /// List saved layouts
-    List,
+    List {
+        /// Output structured JSON instead of a table
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show watcher, restore, and saved-layout status (for scripts and bar widgets)
+    Status {
+        /// Output structured JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Print the name of the layout restored last (nothing if none was, or
     /// it has been deleted since)
     Restored,
@@ -153,20 +163,65 @@ fn main() -> Result<()> {
                 std::process::exit(1);
             }
         }
-        Cmd::List => {
+        Cmd::List { json } => {
             let layouts = store::list()?;
-            if layouts.is_empty() {
-                println!("no layouts saved in {}", store::layouts_dir().display());
+            if json {
+                let items: Vec<serde_json::Value> = layouts
+                    .iter()
+                    .map(layout_summary_json)
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&items)?);
+            } else {
+                if layouts.is_empty() {
+                    println!("no layouts saved in {}", store::layouts_dir().display());
+                }
+                for l in layouts {
+                    println!(
+                        "{:<20} {:>3} windows  {}",
+                        l.name,
+                        l.windows.len(),
+                        l.saved_at
+                            .with_timezone(&chrono::Local)
+                            .format("%Y-%m-%d %H:%M")
+                    );
+                }
             }
-            for l in layouts {
+        }
+        Cmd::Status { json } => {
+            let layouts = store::list()?;
+            let restored = store::restored();
+            let watcher_running = guard::watcher_running();
+            let restore_active = guard::restore_status() == guard::RestoreStatus::Active;
+            let instance = guard::hyprland_instance();
+            let session_ending = matches!(
+                guard::ending_status(instance.as_deref()),
+                guard::Ending::Active(_)
+            );
+            if json {
+                let payload = serde_json::json!({
+                    "restored": restored,
+                    "watcher_running": watcher_running,
+                    "restore_active": restore_active,
+                    "session_ending": session_ending,
+                    "layouts": layouts.iter().map(layout_summary_json).collect::<Vec<_>>(),
+                });
+                println!("{}", serde_json::to_string(&payload)?);
+            } else {
                 println!(
-                    "{:<20} {:>3} windows  {}",
-                    l.name,
-                    l.windows.len(),
-                    l.saved_at
-                        .with_timezone(&chrono::Local)
-                        .format("%Y-%m-%d %H:%M")
+                    "active: {}",
+                    restored.as_deref().unwrap_or("none")
                 );
+                println!(
+                    "watcher: {}",
+                    if watcher_running { "running" } else { "stopped" }
+                );
+                if restore_active {
+                    println!("restore: active");
+                }
+                if session_ending {
+                    println!("session: ending");
+                }
+                println!("layouts: {}", layouts.len());
             }
         }
         Cmd::Restored => {
@@ -196,6 +251,31 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn layout_kind(name: &str) -> &'static str {
+    if name == store::AUTO {
+        "auto"
+    } else if name == "last-skipped" {
+        "skipped"
+    } else if (1..=store::BACKUPS).any(|n| name == format!("{}-{n}", store::AUTO)) {
+        "backup"
+    } else {
+        "saved"
+    }
+}
+
+fn layout_summary_json(l: &encore::model::Layout) -> serde_json::Value {
+    serde_json::json!({
+        "name": l.name,
+        "kind": layout_kind(&l.name),
+        "windows": l.windows.len(),
+        "saved_at": l.saved_at.to_rfc3339(),
+        "saved_local": l.saved_at
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M")
+            .to_string(),
+    })
 }
 
 /// `encore prepare-exit`. Returns false when a step failed (the caller's
