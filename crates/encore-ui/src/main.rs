@@ -1240,9 +1240,13 @@ impl Manager {
                     .child(
                         div()
                             .flex_1()
+                            .flex()
+                            .items_center()
+                            .gap_2()
                             .text_color(t.fg_bright)
                             .font_weight(FontWeight::BOLD)
-                            .child("󰕮 Encore"),
+                            .child("󰕮")
+                            .child("Encore"),
                     )
                     .child(
                         div()
@@ -1336,33 +1340,40 @@ impl Manager {
                 div()
                     .id("layout-list")
                     .flex_1()
+                    .min_h_0()
                     .overflow_y_scroll()
-                    .when(!saved_rows.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .px_4()
-                                .pt_3()
-                                .pb_1()
-                                .text_xs()
-                                .text_color(t.fg_dim)
-                                .font_weight(FontWeight::BOLD)
-                                .child("SAVED LAYOUTS"),
-                        )
-                        .children(saved_rows.into_iter().map(|r| render_row(r, cx)))
-                    })
-                    .when(!auto_rows.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .px_4()
-                                .pt_3()
-                                .pb_1()
-                                .text_xs()
-                                .text_color(t.fg_dim)
-                                .font_weight(FontWeight::BOLD)
-                                .child("AUTOSAVE & BACKUPS"),
-                        )
-                        .children(auto_rows.into_iter().map(|r| render_row(r, cx)))
-                    }),
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .when(!saved_rows.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .px_4()
+                                        .pt_3()
+                                        .pb_1()
+                                        .text_xs()
+                                        .text_color(t.fg_dim)
+                                        .font_weight(FontWeight::BOLD)
+                                        .child("SAVED LAYOUTS"),
+                                )
+                                .children(saved_rows.into_iter().map(|r| render_row(r, cx)))
+                            })
+                            .when(!auto_rows.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .px_4()
+                                        .pt_3()
+                                        .pb_1()
+                                        .text_xs()
+                                        .text_color(t.fg_dim)
+                                        .font_weight(FontWeight::BOLD)
+                                        .child("AUTOSAVE & BACKUPS"),
+                                )
+                                .children(auto_rows.into_iter().map(|r| render_row(r, cx)))
+                            }),
+                    ),
             )
             .child(self.sidebar_actions(cx))
     }
@@ -1684,16 +1695,20 @@ impl Manager {
             .id("detail")
             .flex_1()
             .min_w_0()
+            .min_h_0()
             .overflow_y_scroll()
-            .overflow_x_hidden()
-            .p_4()
-            .flex()
-            .flex_col()
-            .gap_4()
             .child(
                 div()
                     .w_full()
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(
+                div()
+                    .w_full()
                     .min_w_0()
+                    .flex_shrink_0()
                     .flex()
                     .flex_col()
                     .gap_1()
@@ -1965,7 +1980,8 @@ impl Manager {
                                 })
                         })),
                 )
-            })
+            }),
+            )
             .into_any_element()
     }
 
@@ -2195,13 +2211,16 @@ impl Manager {
             .id("settings-detail")
             .flex_1()
             .min_w_0()
+            .min_h_0()
             .overflow_y_scroll()
-            .overflow_x_hidden()
-            .p_4()
-            .flex()
-            .flex_col()
-            .gap_3()
             .child(
+                div()
+                    .w_full()
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
                 div()
                     .w_full()
                     .min_w_0()
@@ -2411,6 +2430,7 @@ impl Manager {
                             .text_color(t.fg)
                             .child(format!("{cls}  →  {}", argv.join(" ")))
                     })),
+            ),
             )
             .into_any_element()
     }
