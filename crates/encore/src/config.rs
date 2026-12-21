@@ -60,6 +60,8 @@ pub const DEFAULT_IGNORE_CLASSES: &[&str] = &[
     // Fullscreen screensaver (omarchy-launch-screensaver / omarchy-arcade-screensavers).
     "org.omarchy.screensaver",
     "omarchy-screensaver",
+    // Quickshell / Omarchy shell overlays and plugin preview windows.
+    "org.quickshell",
     // The fastfetch "About" popup (omarchy-launch-about).
     "org.omarchy.about",
     // Floating terminal for package install/remove and other one-off menu actions.
