@@ -500,6 +500,7 @@ pub fn snapshot_with(name: &str, cfg: &Config) -> Result<Layout> {
     let mut desktop_urls: Option<Vec<String>> = None;
     let mut desktop_entries: Option<Vec<DesktopEntry>> = None;
     let mut tmux_cache: Option<Vec<(i32, String)>> = None;
+    let mut herdr_captured = false;
     let mut envs: HashMap<i32, Vec<u8>> = HashMap::new();
     let mut exes: HashMap<i32, Option<String>> = HashMap::new();
     let mut argvs: HashMap<i32, Vec<String>> = HashMap::new();
@@ -572,6 +573,14 @@ pub fn snapshot_with(name: &str, cfg: &Config) -> Result<Layout> {
             };
             let entries = desktop_entries.get_or_insert_with(desktop::load_entries);
             launch.desktop = desktop::resolve(&facts, entries);
+        }
+        if !herdr_captured
+            && cfg.restore_herdr_sessions
+            && crate::herdr::is_herdr_window(&c.class, &c.initial_class, &program_names)
+        {
+            launch.herdr =
+                crate::herdr::capture_panes(cfg, &mut tmux_cache, read_tmux_clients, read_zellij_env);
+            herdr_captured = true;
         }
         let tiled_layout = layouts
             .iter()

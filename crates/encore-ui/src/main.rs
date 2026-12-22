@@ -2628,6 +2628,19 @@ impl Manager {
                             cx.notify();
                         })),
                     ))
+                    .child(toggle_row(
+                        "toggle-herdr-sessions",
+                        "Restore sessions inside Herdr",
+                        "Capture active local Herdr panes (agy, claude, codex, tmux, zellij), park herdr-core on exit, and resume idle panes after reboot.",
+                        cfg.restore_herdr_sessions,
+                        Box::new(cx.listener(|this, _, _, cx| {
+                            this.config.restore_herdr_sessions =
+                                !this.config.restore_herdr_sessions;
+                            this.config_dirty = true;
+                            this.close_warned = false;
+                            cx.notify();
+                        })),
+                    ))
                     .child(chip_section(
                         "Relaunch foreground terminal programs",
                         "Programs automatically rerun inside their terminal on restore (supports trailing * globs). Click any chip to remove.",
@@ -3030,6 +3043,22 @@ impl Manager {
                                             d.child(tinted_pill(format!("󰆍 {mux}"), t.green, t))
                                         },
                                     )
+                                    .when_some(
+                                        w.launch
+                                            .herdr
+                                            .as_ref()
+                                            .filter(|h| !h.panes.is_empty()),
+                                        |d, h| {
+                                            let active =
+                                                h.panes.iter().filter(|p| !p.disabled).count();
+                                            let lbl = if active == 1 {
+                                                "󰆍 1 session".to_string()
+                                            } else {
+                                                format!("󰆍 {active} sessions")
+                                            };
+                                            d.child(tinted_pill(lbl, t.green, t))
+                                        },
+                                    )
                                     .when_some(live_client, |d, c| {
                                         d.child(tinted_pill(
                                             format!("● Open · ws {}", c.workspace.name),
@@ -3120,6 +3149,76 @@ impl Manager {
                                     }),
                             ),
                     ),
+            )
+            // Captured local Herdr pane sessions
+            .when_some(
+                w.launch.herdr.as_ref().filter(|h| !h.panes.is_empty()),
+                |d, h| {
+                    d.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .bg(t.bg_dark)
+                            .border_1()
+                            .border_color(t.hairline())
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .children(h.panes.iter().enumerate().map(|(pi, pane)| {
+                                let where_text = pane
+                                    .where_label
+                                    .as_deref()
+                                    .filter(|s| !s.is_empty())
+                                    .map(|w| format!("{} · {w}", pane.address))
+                                    .unwrap_or_else(|| pane.address.clone());
+                                let pane_disabled = pane.disabled;
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .when(pane_disabled, |r| r.opacity(0.45))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .text_color(t.fg_dim)
+                                            .child(where_text),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_family("monospace")
+                                            .text_xs()
+                                            .text_color(t.green)
+                                            .child(pane.resume_command.clone()),
+                                    )
+                                    .when(editable, |r| {
+                                        r.child(small_button(
+                                            ElementId::NamedInteger(
+                                                "herdr-pane-toggle".into(),
+                                                ((i as u64) << 16) | (pi as u64),
+                                            ),
+                                            if pane_disabled { "Resume" } else { "Skip" },
+                                            t,
+                                            cx.listener(move |this, _, _, cx| {
+                                                if let Some(d) = this.draft_mut() {
+                                                    if d.toggle_herdr_pane(i, pi) {
+                                                        cx.notify();
+                                                    }
+                                                }
+                                            }),
+                                        ))
+                                    })
+                            })),
+                    )
+                },
             )
             // Expanded monospace command preview strip
             .when(expanded && !editing_cmd, |d| {

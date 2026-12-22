@@ -1590,6 +1590,16 @@ fn restore_inner(
         }
         restore_groups(layout, &assigned, on_progress, report);
     }
+    if crate::config::Config::load()
+        .map(|c| c.restore_herdr_sessions)
+        .unwrap_or(true)
+    {
+        for w in layout.windows.iter().filter(|w| !w.disabled) {
+            if let Some(hint) = &w.launch.herdr {
+                crate::herdr::restore_panes(hint, opts.dry_run, report);
+            }
+        }
+    }
     if (fresh_session || force_focus_workspaces) && !opts.dry_run {
         restore_active_workspaces(layout, &live_monitors);
     }

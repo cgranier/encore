@@ -451,7 +451,18 @@ fn prepare_exit(dry_run: bool, timeout: Duration) -> Result<bool> {
         }
     }
 
-    // 3. Ask the apps to quit.
+    // 3. Cleanly park herdr-core (if running) so kept local panes shut down
+    //    gracefully instead of dying unexpectedly on logout/reboot.
+    if cfg.restore_herdr_sessions {
+        if let Some(res) = encore::herdr::park_server(dry_run) {
+            match res {
+                Ok(msg) => println!("{msg}"),
+                Err(err) => eprintln!("encore: {err}"),
+            }
+        }
+    }
+
+    // 4. Ask the apps to quit.
     let plan = quit::plan_live(&snap.windows, &cfg)?;
     let label = |pid: i32, name: &str, classes: &[String]| {
         format!("pid {pid} {name} ({})", classes.join(", "))

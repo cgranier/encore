@@ -163,6 +163,9 @@ pub struct Config {
     /// Automatically reattach `tmux` and `zellij` sessions running inside
     /// terminals on restore (`tmux new-session -A -s ...` / `zellij attach -c ...`).
     pub reattach_multiplexers: bool,
+    /// Capture and resume interactive sessions inside local Herdr panes via
+    /// `hc` (and cleanly park `herdr-core` on `encore prepare-exit`).
+    pub restore_herdr_sessions: bool,
 }
 
 impl Default for Config {
@@ -186,6 +189,7 @@ impl Default for Config {
             signal_anyway: Vec::new(),
             auto_monitor_profiles: true,
             reattach_multiplexers: true,
+            restore_herdr_sessions: true,
         }
     }
 }

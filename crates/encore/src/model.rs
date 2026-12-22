@@ -186,6 +186,37 @@ pub struct Launch {
     /// this instead of `argv`, after the process's first window is up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_window: Option<NewWindow>,
+    /// Active local Herdr (`herdr-core` / `hc`) pane sessions captured on a
+    /// `herdr-app` window so interactive agents/programs resume inside their
+    /// recovered tabs after reboot or power loss.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub herdr: Option<HerdrHint>,
+}
+
+/// Active local Herdr pane sessions attached to a `herdr-app` window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HerdrHint {
+    pub panes: Vec<HerdrPane>,
+}
+
+/// One local Herdr terminal pane with a resumable interactive session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HerdrPane {
+    /// Stable local Herdr terminal address (e.g. `t12`).
+    pub address: String,
+    /// Human-readable Space / Tab label from Herdr (e.g. `encore / 1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub where_label: Option<String>,
+    /// Working directory of the pane's foreground process at capture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Foreground program name (e.g. `agy`, `claude`, `codex`).
+    pub program: String,
+    /// Idempotent command sent via `hc send` on restore when the pane is idle.
+    pub resume_command: String,
+    /// Skip resuming this specific pane on restore.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disabled: bool,
 }
 
 /// A command that asks an app for one more window.

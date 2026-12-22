@@ -1,0 +1,569 @@
+//! Herdr (`herdr-app` / `herdr-core` `hc`) session capture, clean shutdown
+//! parking, and post-reboot pane resume.
+//!
+//! `herdr-core` keeps local panes (`keep: true`) across restarts, restoring
+//! their tabs, splits, and working directories — but interactive programs
+//! started inside a pane's shell (such as `agy`, `claude`, `codex`, `tmux`,
+//! `zellij`, or allowlisted foreground apps) come back as an idle shell after
+//! a reboot or power loss.
+//!
+//! Encore bridges that gap:
+//! - On **capture**, queries `hc ls --json` / `hc get <addr> --json` for local
+//!   live panes (never touching remote machines) and records an idempotent
+//!   resume command for each active session.
+//! - On **`encore prepare-exit`**, runs `hc server stop` so clean logouts and
+//!   reboots park kept terminals instead of killing the holder unexpectedly.
+//! - On **restore**, once `herdr-core` is up and a saved pane is sitting at an
+//!   idle shell, sends the resume command via `hc send <addr> <cmd>`.
+
+use crate::config::Config;
+use crate::model::{shell_quote, HerdrHint, HerdrPane};
+use crate::terminal;
+use serde::Deserialize;
+use std::path::Path;
+use std::process::Command;
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Whether a Hyprland window belongs to `herdr-app`.
+pub fn is_herdr_window(class: &str, initial_class: &str, programs: &[&str]) -> bool {
+    let matches_name = |s: &str| {
+        let low = s.to_ascii_lowercase();
+        low == "herdr-app" || low == "herdr"
+    };
+    matches_name(class)
+        || matches_name(initial_class)
+        || programs
+            .iter()
+            .any(|p| matches_name(terminal::unwrap_program_name(p)))
+}
+
+/// Interactive shell program names that indicate an idle shell inside a Herdr
+/// pane (safe to send a resume command to, and skipped during capture).
+pub fn is_shell_name(name: &str) -> bool {
+    let base = terminal::unwrap_program_name(name)
+        .trim_start_matches('-')
+        .to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        "bash" | "zsh" | "fish" | "sh" | "dash" | "nu" | "nushell" | "elvish" | "pwsh" | "ksh" | "tcsh" | "csh"
+    )
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct HcListEntry {
+    pub address: String,
+    #[serde(default)]
+    pub agent: String,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub state: String,
+    #[serde(rename = "where", default)]
+    pub where_label: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HcListResponse {
+    #[serde(default)]
+    terminals: Vec<HcListEntry>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct HcForeground {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub argv: Vec<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub pid: i32,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct HcLabels {
+    #[serde(rename = "where", default)]
+    pub where_label: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct HcStatus {
+    #[serde(default)]
+    pub app: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct HcTerminalDetail {
+    pub address: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub labels: HcLabels,
+    #[serde(default)]
+    pub foreground: Option<HcForeground>,
+    #[serde(default)]
+    pub status: Option<HcStatus>,
+}
+
+/// Parse `hc ls --json`, keeping only local (`!address.contains('/')`) live
+/// terminals.
+pub fn parse_hc_ls(json: &str) -> Vec<HcListEntry> {
+    let Ok(resp) = serde_json::from_str::<HcListResponse>(json) else {
+        return Vec::new();
+    };
+    resp.terminals
+        .into_iter()
+        .filter(|t| !t.address.is_empty() && !t.address.contains('/') && t.state == "live")
+        .collect()
+}
+
+/// Parse `hc get <addr> --json`.
+pub fn parse_hc_get(json: &str) -> Option<HcTerminalDetail> {
+    serde_json::from_str(json).ok()
+}
+
+/// Extract a flag's value from `argv` (supports `--flag val`, `--flag=val`, `-f val`).
+fn flag_value(argv: &[String], flags: &[&str]) -> Option<String> {
+    let mut i = 1;
+    while i < argv.len() {
+        let a = argv[i].as_str();
+        for &f in flags {
+            if a == f {
+                return argv
+                    .get(i + 1)
+                    .filter(|v| !v.is_empty() && !v.starts_with('-'))
+                    .cloned();
+            }
+            if f.starts_with("--") {
+                if let Some(rest) = a.strip_prefix(f).and_then(|s| s.strip_prefix('=')) {
+                    if !rest.is_empty() {
+                        return Some(rest.to_string());
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Compute an idempotent shell command to resume `program` inside a Herdr pane,
+/// or `None` if this program should not be automatically resumed.
+pub fn build_resume_command(
+    program: &str,
+    status_app: Option<&str>,
+    argv: &[String],
+    pid: i32,
+    cfg: &Config,
+    tmux_clients: &[(i32, String)],
+    zellij_env: Option<&str>,
+) -> Option<String> {
+    let norm = terminal::unwrap_program_name(program).to_ascii_lowercase();
+    let app = status_app.unwrap_or("").to_ascii_lowercase();
+
+    if norm.is_empty() || is_shell_name(&norm) {
+        return None;
+    }
+
+    // Antigravity CLI (`agy`)
+    if norm == "agy" || app == "antigravity" {
+        if let Some(conv) = flag_value(argv, &["--conversation", "--resume", "-r"]) {
+            return Some(format!("agy --resume {}", shell_quote(&conv)));
+        }
+        return Some("agy --continue".into());
+    }
+
+    // Claude Code (`claude`)
+    if norm == "claude" || app == "claude" || app == "claude-code" {
+        if let Some(sid) = flag_value(argv, &["--resume", "-r"]) {
+            return Some(format!("claude --resume {}", shell_quote(&sid)));
+        }
+        return Some("claude --continue".into());
+    }
+
+    // OpenAI Codex CLI (`codex`)
+    if norm == "codex" || app == "codex" {
+        if let Some(pos) = argv.iter().position(|a| a == "resume") {
+            if let Some(sid) = argv
+                .get(pos + 1)
+                .filter(|v| !v.is_empty() && !v.starts_with('-'))
+            {
+                return Some(format!("codex resume {}", shell_quote(sid)));
+            }
+        }
+        return Some("codex resume --last".into());
+    }
+
+    // OpenCode (`opencode`)
+    if norm == "opencode" || app == "opencode" {
+        return Some("opencode --continue".into());
+    }
+
+    // Terminal multiplexers (`tmux` / `zellij`)
+    if cfg.reattach_multiplexers {
+        let names = [program, norm.as_str()];
+        if let Some((_, mux_argv)) =
+            terminal::multiplexer_reattach(&names, argv, pid, tmux_clients, zellij_env)
+        {
+            return Some(
+                mux_argv
+                    .iter()
+                    .map(|a| shell_quote(a))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            );
+        }
+    }
+
+    // Any other program explicitly allowlisted in `relaunch_foreground`.
+    if !argv.is_empty() && cfg.may_relaunch(&[program, norm.as_str()]) {
+        return Some(
+            argv.iter()
+                .map(|a| shell_quote(a))
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+    }
+
+    None
+}
+
+/// Build the final line to send into a Herdr pane, prepending `cd <cwd> &&`
+/// only when the pane's current working directory differs from the saved one.
+pub fn command_for_pane(pane: &HerdrPane, current_cwd: Option<&str>) -> String {
+    if let Some(want) = pane.cwd.as_deref().filter(|s| !s.is_empty()) {
+        let same = current_cwd
+            .map(|c| c.trim_end_matches('/') == want.trim_end_matches('/'))
+            .unwrap_or(false);
+        if !same && Path::new(want).is_dir() {
+            return format!("cd {} && {}", shell_quote(want), pane.resume_command);
+        }
+    }
+    pane.resume_command.clone()
+}
+
+fn hc_output(args: &[&str]) -> Option<String> {
+    let out = Command::new("hc").args(args).output().ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Capture active local Herdr sessions via `hc`. Returns `None` if `hc` is not
+/// installed, the core is not running, or no local pane has a resumable session.
+pub fn capture_panes(
+    cfg: &Config,
+    tmux_cache: &mut Option<Vec<(i32, String)>>,
+    read_tmux: impl Fn() -> Vec<(i32, String)>,
+    read_zellij_env: impl Fn(i32) -> Option<String>,
+) -> Option<HerdrHint> {
+    if !cfg.restore_herdr_sessions {
+        return None;
+    }
+    let ls_json = hc_output(&["ls", "--json"])?;
+    let locals = parse_hc_ls(&ls_json);
+    let mut panes = Vec::new();
+    for entry in locals {
+        // Fast skip: if `hc ls` already says it's sitting at a plain shell, no
+        // need to spawn `hc get`.
+        if is_shell_name(&entry.agent) {
+            continue;
+        }
+        let Some(detail_json) = hc_output(&["get", &entry.address, "--json"]) else {
+            continue;
+        };
+        let Some(detail) = parse_hc_get(&detail_json) else {
+            continue;
+        };
+        let Some(fg) = detail.foreground else {
+            continue;
+        };
+        let norm = terminal::unwrap_program_name(&fg.name);
+        let tmux_slice: &[(i32, String)] = if norm == "tmux" || fg.name.starts_with("tmux:") {
+            tmux_cache.get_or_insert_with(&read_tmux).as_slice()
+        } else {
+            &[]
+        };
+        let zellij_env = if norm == "zellij" {
+            read_zellij_env(fg.pid)
+        } else {
+            None
+        };
+        let status_app = detail.status.as_ref().and_then(|s| s.app.as_deref());
+        let Some(resume_command) = build_resume_command(
+            &fg.name,
+            status_app,
+            &fg.argv,
+            fg.pid,
+            cfg,
+            tmux_slice,
+            zellij_env.as_deref(),
+        ) else {
+            continue;
+        };
+        panes.push(HerdrPane {
+            address: detail.address,
+            where_label: detail.labels.where_label.or(entry.where_label),
+            cwd: fg.cwd.or(detail.cwd).or(entry.cwd),
+            program: fg.name,
+            resume_command,
+            disabled: false,
+        });
+    }
+    (!panes.is_empty()).then_some(HerdrHint { panes })
+}
+
+/// Wait up to `timeout` for `herdr-core` to report at least one of the saved
+/// local panes as live.
+fn wait_for_herdr_ready(addresses: &[&str], timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Some(ls_json) = hc_output(&["ls", "--json"]) {
+            let locals = parse_hc_ls(&ls_json);
+            if addresses
+                .iter()
+                .any(|a| locals.iter().any(|l| l.address == *a))
+            {
+                return true;
+            }
+        }
+        thread::sleep(Duration::from_millis(300));
+    }
+    false
+}
+
+/// Resume saved local Herdr panes once `herdr-app` / `herdr-core` is up.
+/// Only sends a command into a pane that is currently sitting at an idle shell.
+pub fn restore_panes(hint: &HerdrHint, dry_run: bool, report: &mut crate::restore::Report) {
+    let active: Vec<&HerdrPane> = hint.panes.iter().filter(|p| !p.disabled).collect();
+    if active.is_empty() {
+        return;
+    }
+    if dry_run {
+        for p in active {
+            let cmd = command_for_pane(p, None);
+            println!("# hc send {} {}", p.address, shell_quote(&cmd));
+        }
+        return;
+    }
+    let addrs: Vec<&str> = active.iter().map(|p| p.address.as_str()).collect();
+    if !wait_for_herdr_ready(&addrs, Duration::from_secs(8)) {
+        report.notes.push((
+            "Herdr sessions".into(),
+            "herdr-core did not report saved panes within 8 s; skipped session resume".into(),
+        ));
+        return;
+    }
+    // Brief settle so newly recovered bash prompts finish sourcing rc files.
+    thread::sleep(Duration::from_millis(400));
+
+    for pane in active {
+        let pane_label = match &pane.where_label {
+            Some(w) if !w.is_empty() => format!("herdr {} ({w})", pane.address),
+            _ => format!("herdr {}", pane.address),
+        };
+        let Some(detail_json) = hc_output(&["get", &pane.address, "--json"]) else {
+            report.notes.push((
+                pane_label,
+                "pane not found in herdr-core; skipped resume".into(),
+            ));
+            continue;
+        };
+        let Some(detail) = parse_hc_get(&detail_json) else {
+            continue;
+        };
+        if detail.state != "live" {
+            report.notes.push((
+                pane_label,
+                format!("pane is {}, not live; skipped resume", detail.state),
+            ));
+            continue;
+        }
+        if let Some(fg) = &detail.foreground {
+            if !fg.name.is_empty() && !is_shell_name(&fg.name) {
+                report.skipped.push((
+                    pane_label,
+                    format!("already running {}", fg.name),
+                ));
+                continue;
+            }
+        }
+        let cur_cwd = detail
+            .foreground
+            .as_ref()
+            .and_then(|f| f.cwd.as_deref())
+            .or(detail.cwd.as_deref());
+        let cmd = command_for_pane(pane, cur_cwd);
+        match Command::new("hc")
+            .args(["send", &pane.address, &cmd])
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                report
+                    .arranged
+                    .push((pane_label, format!("resumed `{}`", pane.resume_command)));
+            }
+            Ok(out) => {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                report.notes.push((
+                    pane_label,
+                    format!("hc send failed: {}", if err.is_empty() { "non-zero exit" } else { &err }),
+                ));
+            }
+            Err(e) => {
+                report
+                    .notes
+                    .push((pane_label, format!("could not run hc: {e}")));
+            }
+        }
+    }
+}
+
+/// Cleanly park a running `herdr-core` server before logout/reboot/shutdown
+/// (`hc server stop`). Returns `None` if `hc` is not installed or no core is
+/// running.
+pub fn park_server(dry_run: bool) -> Option<Result<String, String>> {
+    let status = Command::new("hc").args(["server", "status"]).output().ok()?;
+    if !status.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&status.stdout);
+    if !text.contains("running") {
+        return None;
+    }
+    if dry_run {
+        return Some(Ok("would park herdr-core (hc server stop)".into()));
+    }
+    match Command::new("hc").args(["server", "stop"]).output() {
+        Ok(out) if out.status.success() => {
+            Some(Ok("parked herdr-core kept terminals (hc server stop)".into()))
+        }
+        Ok(out) => {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            Some(Err(format!("hc server stop failed: {err}")))
+        }
+        Err(e) => Some(Err(format!("could not run hc server stop: {e}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v(args: &[&str]) -> Vec<String> {
+        args.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parses_local_live_terminals_only() {
+        let json = r#"{
+            "hidden_finished": 1,
+            "machines": [],
+            "terminals": [
+                {"address": "t12", "agent": "antigravity", "cwd": "/home/u/encore", "state": "live", "where": "encore / 1"},
+                {"address": "t2", "agent": "bash", "cwd": "/home/u", "state": "live", "where": "arcade / 1"},
+                {"address": "cortex/t4", "agent": "claude", "cwd": "/srv", "state": "live", "where": "rctv / 1"},
+                {"address": "t99", "agent": "claude", "cwd": "/tmp", "state": "finished", "where": "old"}
+            ]
+        }"#;
+        let locals = parse_hc_ls(json);
+        let addrs: Vec<&str> = locals.iter().map(|t| t.address.as_str()).collect();
+        assert_eq!(addrs, vec!["t12", "t2"]);
+    }
+
+    #[test]
+    fn builds_idempotent_resume_commands_for_agents_and_mux() {
+        let cfg = Config::default();
+        assert_eq!(
+            build_resume_command("bash", None, &v(&["/usr/bin/bash"]), 1, &cfg, &[], None),
+            None
+        );
+        assert_eq!(
+            build_resume_command("agy", Some("antigravity"), &v(&["agy", "-c"]), 1, &cfg, &[], None)
+                .as_deref(),
+            Some("agy --continue")
+        );
+        assert_eq!(
+            build_resume_command(
+                "agy",
+                Some("antigravity"),
+                &v(&["agy", "--conversation", "abc-123"]),
+                1,
+                &cfg,
+                &[],
+                None
+            )
+            .as_deref(),
+            Some("agy --resume abc-123")
+        );
+        assert_eq!(
+            build_resume_command("claude", None, &v(&["claude"]), 1, &cfg, &[], None).as_deref(),
+            Some("claude --continue")
+        );
+        assert_eq!(
+            build_resume_command(
+                "claude",
+                None,
+                &v(&["claude", "--resume", "sess_9"]),
+                1,
+                &cfg,
+                &[],
+                None
+            )
+            .as_deref(),
+            Some("claude --resume sess_9")
+        );
+        assert_eq!(
+            build_resume_command("codex", None, &v(&["codex"]), 1, &cfg, &[], None).as_deref(),
+            Some("codex resume --last")
+        );
+        assert_eq!(
+            build_resume_command(
+                "tmux: client",
+                None,
+                &v(&["tmux"]),
+                42,
+                &cfg,
+                &[(42, "ops".into())],
+                None
+            )
+            .as_deref(),
+            Some("tmux new-session -A -s ops")
+        );
+        // Non-allowlisted arbitrary program is skipped unless in relaunch_foreground.
+        assert_eq!(
+            build_resume_command("nvim", None, &v(&["nvim", "main.rs"]), 1, &cfg, &[], None),
+            None
+        );
+        let cfg_allow = Config {
+            relaunch_foreground: v(&["nvim"]),
+            ..Config::default()
+        };
+        assert_eq!(
+            build_resume_command("nvim", None, &v(&["nvim", "main.rs"]), 1, &cfg_allow, &[], None)
+                .as_deref(),
+            Some("nvim main.rs")
+        );
+    }
+
+    #[test]
+    fn command_for_pane_cds_only_when_cwd_differs() {
+        let p = HerdrPane {
+            address: "t12".into(),
+            where_label: Some("encore / 1".into()),
+            cwd: Some("/tmp".into()),
+            program: "agy".into(),
+            resume_command: "agy --continue".into(),
+            disabled: false,
+        };
+        assert_eq!(command_for_pane(&p, Some("/tmp")), "agy --continue");
+        assert_eq!(command_for_pane(&p, Some("/tmp/")), "agy --continue");
+        assert_eq!(
+            command_for_pane(&p, Some("/")),
+            "cd /tmp && agy --continue"
+        );
+    }
+}

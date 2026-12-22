@@ -8,6 +8,7 @@ pub mod capture;
 pub mod config;
 pub mod desktop;
 pub mod guard;
+pub mod herdr;
 pub mod hypr;
 pub mod model;
 pub mod new_window;

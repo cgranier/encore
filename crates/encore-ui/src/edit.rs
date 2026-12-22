@@ -169,6 +169,20 @@ impl Draft {
         true
     }
 
+    pub fn toggle_herdr_pane(&mut self, window_idx: usize, pane_idx: usize) -> bool {
+        let Some(pane) = self
+            .edited
+            .windows
+            .get_mut(window_idx)
+            .and_then(|w| w.launch.herdr.as_mut())
+            .and_then(|h| h.panes.get_mut(pane_idx))
+        else {
+            return false;
+        };
+        pane.disabled = !pane.disabled;
+        true
+    }
+
     pub fn remove_window(&mut self, i: usize) -> bool {
         if i >= self.edited.windows.len() {
             return false;
