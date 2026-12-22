@@ -2610,36 +2610,111 @@ impl Manager {
                                                         )),
                                                 ),
                                         )
-                                        .when(mon_ws.is_empty(), |d| {
-                                            d.child(
-                                                div()
-                                                    .px_1()
-                                                    .py_1()
-                                                    .text_xs()
-                                                    .text_color(t.fg_dim)
-                                                    .child("No saved windows on this monitor"),
-                                            )
-                                        })
-                                        .when(!mon_ws.is_empty(), |d| {
-                                            d.child(
-                                                div()
-                                                    .w_full()
-                                                    .flex()
-                                                    .flex_wrap()
-                                                    .gap_2()
-                                                    .children(mon_ws.into_iter().map(
-                                                        |(ws, wins)| {
-                                                            self.hero_workspace_card(
-                                                                ws,
-                                                                mon_info,
-                                                                wins,
-                                                                &live_match,
-                                                                cx,
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap_2()
+                                                .when(mon_ws.is_empty() && auto.is_some(), |d| {
+                                                    d.child(
+                                                        div()
+                                                            .px_1()
+                                                            .py_1()
+                                                            .text_xs()
+                                                            .text_color(t.fg_dim)
+                                                            .child("No saved windows on this monitor"),
+                                                    )
+                                                })
+                                                .children(mon_ws.iter().map(|&(ws, wins)| {
+                                                    self.hero_workspace_card(
+                                                        ws,
+                                                        mon_info,
+                                                        wins,
+                                                        &live_match,
+                                                        cx,
+                                                    )
+                                                }))
+                                                // "+ New WS" drop target on editable layouts so
+                                                // users can drag any tile onto a fresh workspace
+                                                // on this monitor.
+                                                .when(auto.is_none(), |d| {
+                                                    let used_ws: HashSet<i32> =
+                                                        all_by_ws.keys().copied().collect();
+                                                    let base_ws = mon_ws
+                                                        .iter()
+                                                        .map(|(ws, _)| *ws)
+                                                        .filter(|ws| *ws > 0)
+                                                        .min()
+                                                        .or_else(|| {
+                                                            mon_info.and_then(|m| {
+                                                                m.active_workspace_id
+                                                                    .filter(|id| *id > 0)
+                                                            })
+                                                        })
+                                                        .unwrap_or(1);
+                                                    let mut next_ws = base_ws;
+                                                    while used_ws.contains(&next_ws) {
+                                                        next_ws += 1;
+                                                    }
+                                                    let next_ws_name = next_ws.to_string();
+                                                    let target_mon = (!mon_name.is_empty())
+                                                        .then(|| mon_name.clone());
+                                                    let drop_id = (next_ws as i64 + 50_000) as u64;
+                                                    d.child(
+                                                        div()
+                                                            .id(ElementId::NamedInteger(
+                                                                "hero-new-ws".into(),
+                                                                drop_id,
+                                                            ))
+                                                            .flex_shrink_0()
+                                                            .w(px(120.))
+                                                            .min_h(px(110.))
+                                                            .p(px(8.))
+                                                            .rounded_md()
+                                                            .bg(t.tint(mon_col, 0.04))
+                                                            .border_1()
+                                                            .border_color(t.tint(mon_col, 0.30))
+                                                            .flex()
+                                                            .flex_col()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .gap_1()
+                                                            .drag_over::<DraggedTile>(
+                                                                move |style, _, _, _| {
+                                                                    style
+                                                                        .border_color(t.yellow)
+                                                                        .bg(t.tint(t.yellow, 0.16))
+                                                                },
                                                             )
-                                                        },
-                                                    )),
-                                            )
-                                        })
+                                                            .on_drop::<DraggedTile>(cx.listener(
+                                                                move |this, drag, _, cx| {
+                                                                    this.move_tile_to_workspace(
+                                                                        drag,
+                                                                        next_ws,
+                                                                        &next_ws_name,
+                                                                        target_mon.as_deref(),
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .text_base()
+                                                                    .font_weight(FontWeight::BOLD)
+                                                                    .text_color(mon_col)
+                                                                    .child(format!("+ WS {next_ws}")),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(10.))
+                                                                    .text_center()
+                                                                    .text_color(t.fg_dim)
+                                                                    .child("Drop tile here"),
+                                                            ),
+                                                    )
+                                                }),
+                                        )
                                 })),
                         )
                     })

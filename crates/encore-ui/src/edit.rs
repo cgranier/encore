@@ -114,7 +114,9 @@ impl Draft {
 
     /// Move window `i` directly onto `ws_id` / `ws_name` (and optionally
     /// update its target monitor when dragged onto a workspace on another
-    /// display).
+    /// display), retiling the target workspace's non-floating windows cleanly
+    /// within the target monitor's logical bounds so cross-monitor drags never
+    /// clip to an edge sliver.
     pub fn move_to_workspace(
         &mut self,
         i: usize,
@@ -125,6 +127,8 @@ impl Draft {
         let Some(w) = self.edited.windows.get_mut(i) else {
             return false;
         };
+        let prev_ws = w.workspace_id;
+        let prev_mon = w.monitor.clone();
         let mon_changed = monitor.is_some_and(|m| !m.is_empty() && w.monitor != m);
         if w.workspace_id == ws_id && w.workspace_name == ws_name && !mon_changed {
             return false;
@@ -134,7 +138,101 @@ impl Draft {
         if let Some(m) = monitor.filter(|m| !m.is_empty()) {
             w.monitor = m.to_string();
         }
+        let target_mon = w.monitor.clone();
+        let is_floating = w.floating;
+
+        let bounds_for =
+            |monitors: &[encore::model::MonitorInfo], name: &str| -> (i32, i32, i32, i32) {
+                if let Some(m) = monitors
+                    .iter()
+                    .find(|m| m.name == name && m.width > 0 && m.height > 0)
+                {
+                    let s = if m.scale > 0.0 { m.scale } else { 1.0 };
+                    let (lw, lh) = if m.transform % 2 == 1 {
+                        (
+                            (m.height as f32 / s).round() as i32,
+                            (m.width as f32 / s).round() as i32,
+                        )
+                    } else {
+                        (
+                            (m.width as f32 / s).round() as i32,
+                            (m.height as f32 / s).round() as i32,
+                        )
+                    };
+                    (m.x, m.y, lw.max(320), lh.max(240))
+                } else {
+                    (0, 0, 1920, 1080)
+                }
+            };
+
+        if is_floating {
+            let (mx, my, mw, mh) = bounds_for(&self.edited.monitors, &target_mon);
+            if let Some(w) = self.edited.windows.get_mut(i) {
+                let sw = w.size[0].clamp(120, (mw - 24).max(120));
+                let sh = w.size[1].clamp(100, (mh - 48).max(100));
+                w.size = [sw, sh];
+                w.at = [mx + (mw - sw) / 2, my + (mh - sh) / 2];
+            }
+        } else {
+            self.retile_workspace(ws_id, &target_mon, &bounds_for);
+            if prev_ws != ws_id {
+                self.retile_workspace(prev_ws, &prev_mon, &bounds_for);
+            }
+        }
         true
+    }
+
+    /// Recompute clean dwindle-like preview rectangles for tiled windows on
+    /// `ws_id` inside `mon_name`'s logical bounds so minimap cards stay balanced
+    /// after drag-and-drop moves.
+    fn retile_workspace(
+        &mut self,
+        ws_id: i32,
+        mon_name: &str,
+        bounds_for: &impl Fn(&[encore::model::MonitorInfo], &str) -> (i32, i32, i32, i32),
+    ) {
+        let idxs: Vec<usize> = self
+            .edited
+            .windows
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| w.workspace_id == ws_id && !w.floating && !w.disabled)
+            .map(|(idx, _)| idx)
+            .collect();
+        if idxs.is_empty() {
+            return;
+        }
+        let (mx, my, mw, mh) = bounds_for(&self.edited.monitors, mon_name);
+        let pad = 8;
+        let gap = 8;
+        let mut rx = mx + pad;
+        let mut ry = my + 32;
+        let mut rw = (mw - 2 * pad).max(100);
+        let mut rh = (mh - 32 - pad).max(100);
+
+        let n = idxs.len();
+        for (pos, &win_idx) in idxs.iter().enumerate() {
+            let last = pos + 1 == n;
+            let (wx, wy, ww, wh) = if last {
+                (rx, ry, rw, rh)
+            } else if rw >= rh {
+                let half = (rw - gap) / 2;
+                let rect = (rx, ry, half.max(40), rh);
+                rx += half + gap;
+                rw = (rw - half - gap).max(40);
+                rect
+            } else {
+                let half = (rh - gap) / 2;
+                let rect = (rx, ry, rw, half.max(40));
+                ry += half + gap;
+                rh = (rh - half - gap).max(40);
+                rect
+            };
+            if let Some(w) = self.edited.windows.get_mut(win_idx) {
+                w.at = [wx, wy];
+                w.size = [ww, wh];
+            }
+        }
     }
 
     pub fn set_on_enter(&mut self, text: &str) -> bool {
@@ -466,5 +564,58 @@ mod tests {
         let long = copy_name(&"x".repeat(64), "20261113-101500");
         assert_eq!(long.len(), 64);
         assert!(store::validate(&long).is_ok());
+    }
+
+    #[test]
+    fn move_to_workspace_retiles_cross_monitor_drag_without_sliver() {
+        let mut l = layout("work");
+        l.monitors = vec![
+            encore::model::MonitorInfo {
+                id: 0,
+                name: "eDP-1".into(),
+                width: 2400,
+                height: 1600,
+                x: 0,
+                y: 0,
+                scale: 1.6,
+                transform: 0,
+                active_workspace_id: Some(6),
+                active_workspace_name: Some("6".into()),
+                focused: true,
+            },
+            encore::model::MonitorInfo {
+                id: 1,
+                name: "DP-2".into(),
+                width: 3840,
+                height: 2160,
+                x: 1500,
+                y: 0,
+                scale: 1.5,
+                transform: 0,
+                active_workspace_id: Some(11),
+                active_workspace_name: Some("11".into()),
+                focused: false,
+            },
+        ];
+        l.windows[0].workspace_id = 6;
+        l.windows[0].workspace_name = "6".into();
+        l.windows[0].monitor = "eDP-1".into();
+        l.windows[0].at = [8, 32];
+        l.windows[0].size = [1484, 960];
+
+        l.windows[1].workspace_id = 11;
+        l.windows[1].workspace_name = "11".into();
+        l.windows[1].monitor = "DP-2".into();
+        l.windows[1].at = [2784, 33];
+        l.windows[1].size = [1269, 1400];
+
+        let mut d = Draft::new(l);
+        assert!(d.move_to_workspace(1, 6, "6", Some("eDP-1")));
+        let left = &d.edited.windows[0];
+        let right = &d.edited.windows[1];
+        assert_eq!(right.workspace_id, 6);
+        assert_eq!(right.monitor, "eDP-1");
+        assert!(left.size[0] >= 700 && right.size[0] >= 700);
+        assert!(right.at[0] > left.at[0] && right.at[0] + right.size[0] <= 1500);
     }
 }
