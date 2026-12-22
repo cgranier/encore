@@ -1,7 +1,5 @@
 # Builds Encore from the checkout this file sits in (like Omarchy's own
-# apps), not from a downloaded tarball: the repository is private, so there
-# is nothing public to fetch, and building the working tree means what you
-# test is what you package. Build and install with:
+# apps), so what you test is what you package. Build and install with:
 #
 #   cd pkgbuild && makepkg -fi
 #
@@ -16,7 +14,7 @@ pkgver=0.1.0
 pkgrel=1
 pkgdesc='Session save and restore for Hyprland on Omarchy'
 arch=('x86_64' 'aarch64')
-url='http://gitex:3000/carlos/encore'
+url='https://github.com/cgranier/encore'
 license=('MIT')
 # encore-ui links libxcb and libxkbcommon(-x11) and loads libwayland-client
 # at run time; both binaries need glibc and libgcc. encore drives Hyprland

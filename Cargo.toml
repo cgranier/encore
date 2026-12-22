@@ -6,7 +6,7 @@ members = ["crates/encore", "crates/encore-ui"]
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-repository = "http://gitex:3000/carlos/encore"
+repository = "https://github.com/cgranier/encore"
 
 [workspace.dependencies]
 anyhow = "1"

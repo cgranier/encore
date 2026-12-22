@@ -638,14 +638,14 @@ mod tests {
         fs::create_dir_all(icons.join("hicolor/256x256/apps")).unwrap();
         fs::create_dir_all(icons.join("hicolor/scalable/apps")).unwrap();
 
-        let hub_png = icons.join("hicolor/256x256/apps/mnotes-hub.png");
+        let hub_png = icons.join("hicolor/256x256/apps/notes-hub.png");
         fs::write(&hub_png, b"png").unwrap();
         let x_svg = icons.join("hicolor/scalable/apps/x.svg");
         fs::write(&x_svg, b"<svg/>").unwrap();
 
         fs::write(
-            apps.join("mNotes Hub.desktop"),
-            "[Desktop Entry]\nName=mNotes Hub\nExec=omarchy-launch-webapp \"https://cortex.tail5bb8b.ts.net:8443/hub/\"\nIcon=mnotes-hub\nStartupWMClass=chrome-cortex.tail5bb8b.ts.net__hub_-Default\n",
+            apps.join("Notes Hub.desktop"),
+            "[Desktop Entry]\nName=Notes Hub\nExec=omarchy-launch-webapp \"https://notes.example.com/hub/\"\nIcon=notes-hub\nStartupWMClass=chrome-notes.example.com__hub_-Default\n",
         )
         .unwrap();
         fs::write(
@@ -656,13 +656,13 @@ mod tests {
 
         let catalog = IconCatalog::load_from(&[apps], &[icons]);
         let hub = WindowEntry {
-            class: "chrome-cortex.tail5bb8b.ts.net__hub_-Default".into(),
+            class: "chrome-notes.example.com__hub_-Default".into(),
             ..Default::default()
         };
         let resolved_hub = catalog.resolve_window(&hub);
-        assert_eq!(resolved_hub.display_name.as_deref(), Some("mNotes Hub"));
+        assert_eq!(resolved_hub.display_name.as_deref(), Some("Notes Hub"));
         assert_eq!(resolved_hub.icon_path.as_deref(), Some(hub_png.as_path()));
-        assert_eq!(resolved_hub.short_label(&hub), "mNotes Hub");
+        assert_eq!(resolved_hub.short_label(&hub), "Notes Hub");
 
         let x = WindowEntry {
             class: "chrome-x.com__-Default".into(),

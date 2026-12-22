@@ -25,7 +25,7 @@ Hyprland does not persist sessions across reboots, logouts, or compositor crashe
 Encore ships as an Arch package (`encore-session`) built directly from this checkout with `--locked` so `Cargo.lock` stays pinned:
 
 ```bash
-git clone <repo-url> encore
+git clone https://github.com/cgranier/encore.git
 cd encore/pkgbuild
 makepkg -fi          # use `makepkg -fdi` if Rust is installed via rustup
 encore-setup
