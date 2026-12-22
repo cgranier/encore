@@ -1,0 +1,28 @@
+# Maintainer: Carlos Granier <https://github.com/cgranier/encore>
+# Prebuilt binary AUR package for Encore (zero local Rust compile).
+# Downloads the official Arch package artifact from GitHub Releases.
+
+pkgname=encore-session-bin
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Session save and restore for Hyprland on Omarchy (prebuilt binary)'
+arch=('x86_64')
+url='https://github.com/cgranier/encore'
+license=('MIT')
+depends=('glibc' 'libgcc' 'hyprland' 'libxcb' 'libxkbcommon' 'libxkbcommon-x11'
+         'wayland' 'vulkan-icd-loader')
+provides=('encore-session')
+conflicts=('encore' 'encore-session')
+optdepends=('libnotify: notification when login restore is skipped, and encore-menu results')
+options=('!strip' '!debug')
+source=("https://github.com/cgranier/encore/releases/download/v${pkgver}/encore-session-${pkgver}-${pkgrel}-x86_64.pkg.tar.zst")
+noextract=("encore-session-${pkgver}-${pkgrel}-x86_64.pkg.tar.zst")
+sha256sums=('SKIP')
+
+package() {
+  bsdtar -xf "${srcdir}/encore-session-${pkgver}-${pkgrel}-x86_64.pkg.tar.zst" \
+    --exclude='.BUILDINFO' \
+    --exclude='.MTREE' \
+    --exclude='.PKGINFO' \
+    -C "${pkgdir}"
+}

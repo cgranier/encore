@@ -80,6 +80,7 @@ encore switch <name> [flags]      # Context-switch: save "previous", close unrel
 
 encore list [--json]              # List saved layouts (human table or JSON)
 encore status [--json]            # Watcher, restore, monitor profile & layout status
+encore doctor [--json]            # Self-check Hyprland, watcher, sleep monitor, hooks & logs
 encore restored                   # Print the name of the last restored layout
 encore show [name]                # Print layout JSON (or a fresh live snapshot)
 encore delete <name>              # Delete a saved layout
@@ -146,7 +147,9 @@ Layouts are stored in `~/.local/state/encore/layouts/<name>.json` with mode `060
 - **Capture** reads Hyprland's IPC command socket (`j/clients`, `j/monitors`, `j/workspaces`) and pairs each window with `/proc/<pid>/cmdline`, `exe`, `cwd`, and allowlisted environment variables (including Chromium's crashpad handler env and space-joined cmdline splitting). Screensavers (`--screensaver`) and shell overlays (`org.quickshell`) are filtered automatically.
 - **Placement & hand-off** launches apps via Hyprland 0.56+ Lua `exec` rules (`[workspace 3 silent; float; size …; move …]`). For apps that hand off to an existing process (browsers, web apps, secondary windows), Encore installs a temporary named `hl.window_rule` with a self-expiring `hl.timer` and event-driven `WindowWaiter` on `.socket2.sock`, falling back to full window-state fixup (`apply_window_state`) if needed.
 - **Tiling & grouping** infers saved `dwindle` binary split trees and rebuilds them atomically inside a single Hyprland Lua `eval` (restoring every runtime `dwindle:*` option on every exit path), restores `master` primary windows, restores `scrolling` column widths, and re-stacks Hyprland tab groups via `hl.dsp.group`.
-- **Safe autosave** (`encore watch`) sleeps dynamically until its next deadline, ignores title-only churn, never writes an empty session, holds shrinking snapshots for a 2-minute grace period, pauses during restores and `prepare-exit`, and rotates JSON-validated backups (`last-1` .. `last-3` spaced at 15 min, 4 h, and 24 h).
+- **Safe autosave & sleep/wake reflow** (`encore watch`) sleeps dynamically until its next deadline, ignores title-only churn, never writes an empty session, holds shrinking snapshots for a 2-minute grace period, pauses during restores and `prepare-exit`, subscribes to systemd-logind `PrepareForSleep` (pausing across sleep and reflowing workspaces/monitors on wake), and rotates JSON-validated backups (`last-1` .. `last-3` spaced at 15 min, 4 h, and 24 h).
+- **Multi-window Chromium/Chrome**: enable *"Continue where you left off"* in browser settings so reopened windows restore their tab sets while Encore routes each window and workspace back to its saved monitor after tab titles settle.
+- **Herdr & coding agents**: local Herdr (`hc`) panes capture exact per-pane session IDs for `agy` (via `/proc/<pid>/fd` presence locks) and Claude Code (`~/.claude/sessions/<pid>.json`) so each pane resumes with `--resume <id>`, alongside `codex`, `opencode`, `tmux`, and `zellij`.
 
 ## Project Layout
 

@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use encore::{capture, config, guard, hypr, quit, restore, store, watch};
+use encore::{capture, config, doctor, guard, hypr, quit, restore, store, watch};
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -93,6 +93,13 @@ enum Cmd {
     },
     /// Show watcher, restore, and saved-layout status (for scripts and bar widgets)
     Status {
+        /// Output structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run a self-check of Hyprland IPC, watcher, sleep monitor, Omarchy hooks,
+    /// Herdr integration, and recent restore logs
+    Doctor {
         /// Output structured JSON
         #[arg(long)]
         json: bool,
@@ -261,6 +268,23 @@ fn main() -> Result<()> {
                     println!("session: ending");
                 }
                 println!("layouts: {}", layouts.len());
+            }
+        }
+        Cmd::Doctor { json } => {
+            let rep = doctor::run();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                println!("Encore v{} diagnostics", rep.version);
+                for c in &rep.checks {
+                    println!("  [{}] {}: {}", c.status.symbol(), c.name, c.detail);
+                    if let Some(hint) = &c.hint {
+                        println!("      -> {hint}");
+                    }
+                }
+            }
+            if rep.has_failures() {
+                std::process::exit(1);
             }
         }
         Cmd::Restored => {

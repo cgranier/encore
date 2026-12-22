@@ -1,0 +1,68 @@
+name: Release Arch Package
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to build and attach packages to (e.g. v0.2.0)'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-arch-x86_64:
+    name: Build Arch x86_64 Package
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+    steps:
+      - name: Configure pacman & install build dependencies
+        run: |
+          pacman -Syu --noconfirm \
+            git \
+            rust \
+            cargo \
+            pkgconf \
+            libxcb \
+            libxkbcommon \
+            libxkbcommon-x11 \
+            wayland \
+            vulkan-icd-loader \
+            fontconfig
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Verify PKGBUILD version matches tag
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          TAG_VER="${TAG#v}"
+          PKG_VER=$(sed -n 's/^pkgver=//p' pkgbuild/PKGBUILD | head -n1)
+          if [[ "$TAG_VER" != "$PKG_VER" ]]; then
+            echo "Tag version ($TAG_VER) does not match pkgbuild/PKGBUILD pkgver ($PKG_VER)" >&2
+            exit 1
+          fi
+
+      - name: Build Arch package as non-root user
+        run: |
+          useradd -m builder
+          chown -R builder:builder .
+          su - builder -c "cd '$PWD/pkgbuild' && makepkg -fd --noconfirm"
+          mkdir -p release-assets
+          cp pkgbuild/encore-session-*.pkg.tar.zst release-assets/
+          (cd release-assets && sha256sum encore-session-*.pkg.tar.zst > SHA256SUMS)
+          ls -lh release-assets
+
+      - name: Publish GitHub Release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: |
+            release-assets/encore-session-*.pkg.tar.zst
+            release-assets/SHA256SUMS

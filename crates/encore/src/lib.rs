@@ -7,6 +7,7 @@ pub mod browser;
 pub mod capture;
 pub mod config;
 pub mod desktop;
+pub mod doctor;
 pub mod guard;
 pub mod herdr;
 pub mod hypr;
