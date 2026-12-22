@@ -22,7 +22,19 @@ Hyprland does not persist sessions across reboots, logouts, or compositor crashe
 
 ## Quick Install (Arch Linux / Omarchy)
 
-Encore ships as an Arch package (`encore-session`) built directly from this checkout with `--locked` so `Cargo.lock` stays pinned:
+### Prebuilt package (`x86_64`, ~3 seconds, no Rust needed)
+
+Download the latest `.pkg.tar.zst` from [Releases](https://github.com/cgranier/encore/releases/latest), install it with `pacman`, and run `encore-setup`:
+
+```bash
+curl -LO https://github.com/cgranier/encore/releases/latest/download/encore-session-0.1.0-1-x86_64.pkg.tar.zst
+sudo pacman -U encore-session-0.1.0-1-x86_64.pkg.tar.zst
+encore-setup
+```
+
+### Build from source
+
+Encore builds directly from this checkout with `--locked` so `Cargo.lock` stays pinned:
 
 ```bash
 git clone https://github.com/cgranier/encore.git
