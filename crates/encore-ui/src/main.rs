@@ -287,7 +287,7 @@ impl Manager {
                     format!(
                         "{} layout(s) in {}",
                         self.layouts.len(),
-                        store::layouts_dir().display()
+                        shorten_home(&store::layouts_dir().display().to_string())
                     ),
                     true,
                 );
@@ -4255,8 +4255,35 @@ impl Render for Manager {
     }
 }
 
+pub(crate) fn shorten_home(s: &str) -> String {
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            return s.replace(&home, "~");
+        }
+    }
+    s.to_string()
+}
+
+fn parse_initial_settings() -> Option<SettingsTab> {
+    for arg in std::env::args().skip(1) {
+        if arg == "--settings" {
+            return Some(SettingsTab::Health);
+        }
+        if let Some(tab) = arg.strip_prefix("--settings=") {
+            return Some(match tab.to_ascii_lowercase().as_str() {
+                "behavior" => SettingsTab::Behavior,
+                "apps" | "safety" => SettingsTab::Apps,
+                "advanced" => SettingsTab::Advanced,
+                _ => SettingsTab::Health,
+            });
+        }
+    }
+    None
+}
+
 fn main() {
-    Application::new().run(|cx: &mut App| {
+    let initial_settings = parse_initial_settings();
+    Application::new().run(move |cx: &mut App| {
         text_input::bind_keys(cx);
         bind_manager_keys(cx);
         let bounds = Bounds::centered(None, size(px(1080.), px(720.)), cx);
@@ -4271,9 +4298,19 @@ fn main() {
                 window_min_size: Some(size(px(680.), px(420.))),
                 ..Default::default()
             },
-            |window, cx| {
+            move |window, cx| {
                 window.set_window_title("Encore");
-                let manager = cx.new(|cx| Manager::new(window, cx));
+                let manager = cx.new(|cx| {
+                    let mut m = Manager::new(window, cx);
+                    if let Some(tab) = initial_settings {
+                        m.view = ViewMode::Settings;
+                        m.settings_tab = tab;
+                        if tab == SettingsTab::Health {
+                            m.refresh_diagnostics(cx);
+                        }
+                    }
+                    m
+                });
                 let weak = manager.downgrade();
                 window.on_window_should_close(cx, move |_, cx| {
                     weak.update(cx, |m, cx| m.may_close(cx)).unwrap_or(true)

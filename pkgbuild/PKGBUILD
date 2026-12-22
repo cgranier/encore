@@ -10,7 +10,7 @@
 # player, also /usr/bin/encore), and an AUR helper "upgrades" a local package
 # of the same name to it. The binaries keep their names, hence the conflict.
 pkgname=encore-session
-pkgver=0.3.1
+pkgver=0.4.0
 pkgrel=1
 pkgdesc='Session save and restore for Hyprland on Omarchy'
 arch=('x86_64' 'aarch64')

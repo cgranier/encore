@@ -163,13 +163,10 @@ impl Manager {
                                     )
                                     .child(
                                         div()
-                                            .w_full()
-                                            .min_w_0()
-                                            .truncate()
                                             .font_family("monospace")
                                             .text_xs()
                                             .text_color(t.fg_dim)
-                                            .child(format!("{}", cfg_path.display())),
+                                            .child(shorten_home(&cfg_path.display().to_string())),
                                     ),
                             )
                             .child(
@@ -258,7 +255,7 @@ impl Manager {
                             .child(tab_btn(
                                 SettingsTab::Health,
                                 "tab-health",
-                                "󰓙 Health & Updates",
+                                "󰓙  Health & Updates",
                                 health_badge,
                                 cx,
                             ))
@@ -272,14 +269,14 @@ impl Manager {
                             .child(tab_btn(
                                 SettingsTab::Apps,
                                 "tab-apps",
-                                "󰣆 Apps & Safety",
+                                "󰣆  Apps & Safety",
                                 None,
                                 cx,
                             ))
                             .child(tab_btn(
                                 SettingsTab::Advanced,
                                 "tab-advanced",
-                                "⚙ Advanced",
+                                "⚙  Advanced",
                                 None,
                                 cx,
                             )),
@@ -503,7 +500,7 @@ impl Manager {
                                             .min_w_0()
                                             .text_xs()
                                             .text_color(t.fg_dim)
-                                            .child(c.detail.clone()),
+                                            .child(shorten_home(&c.detail)),
                                     ),
                             )
                             .when_some(c.hint.as_ref(), |d, hint| {
@@ -512,7 +509,7 @@ impl Manager {
                                         .pl(px(24.))
                                         .text_xs()
                                         .text_color(col)
-                                        .child(format!("→ {hint}")),
+                                        .child(format!("→ {}", shorten_home(hint))),
                                 )
                             })
                     }))

@@ -10,8 +10,8 @@ Hyprland does not persist sessions across reboots, logouts, or compositor crashe
 
 - **Automatic crash & reboot recovery** — `encore watch` tracks window events over Hyprland's event socket, keeps `last` current without ever overwriting a good session with a half-closed shutdown, and maintains time-spaced rolling backups (`last-1` .. `last-3`).
 - **True context switching (`encore switch`)** — Snapshot your current session to `previous`, gracefully close windows not in the target layout, keep shared apps running in place, launch what's missing, and toggle back in one click (`encore switch previous`).
-- **Mission-Control UI (`encore-ui`)** — Native GPUI window that follows your active Omarchy theme automatically, featuring proportional workspace previews with real XDG `.desktop` app icons (SVG/PNG), click-to-filter workspaces, live open/missing status, collapsible per-window Edit drawers, streaming restore progress, and a visual **Settings** panel (`Ctrl+,`).
-- **Omarchy top-bar widget & menu** — Icon-only bar widget (`󰕮`) with hover status, left-click `PopupCard` (mini app-icon strips, inline 1-click **Switch**, `Switch back`, collapsible backups), right-click `encore-ui`, and `encore-menu` integration.
+- **Mission-Control UI (`encore-ui`)** — Native GPUI window that follows your active Omarchy theme automatically, featuring per-monitor proportional workspace previews with real XDG `.desktop` app icons (SVG/PNG), drag-and-drop workspace editing, live open/missing status, docked pre-switch diff preview, collapsible per-window Edit drawers, streaming restore progress, a quick **`✦` Ask Agent** launcher, and a 4-tab **Settings** workspace (`Ctrl+,`: *Health & Updates*, *Behavior*, *Apps & Safety*, *Advanced*).
+- **Omarchy top-bar widget & menu** — Icon-only bar widget (`󰕮`) with hover status, keyboard-first left-click `PopupCard` (mini app-icon strips, inline 1-click **Switch**, `Switch back`, `✦ Agent`, collapsible backups, and a cached GitHub update footer), right-click `encore-ui`, and `encore-menu` integration.
 - **Monitor-topology profiles** — Automatically maintains `profile-<monitors>` layouts (e.g. `profile-eDP-1` vs `profile-DP-1_eDP-1`) and smoothly reflows open windows back to their saved monitors, workspaces, and tiling on dock/undock.
 - **Deep app & layout fidelity**:
   - **Tiling & tabs**: Rebuilds `dwindle` split trees atomically, restores `master` primary windows, restores `scrolling` column widths, and re-stacks Hyprland tabbed window groups (`Client.grouped`).
@@ -27,9 +27,15 @@ Hyprland does not persist sessions across reboots, logouts, or compositor crashe
 Download the latest `.pkg.tar.zst` from [Releases](https://github.com/cgranier/encore/releases/latest), install it with `pacman`, and run `encore-setup`:
 
 ```bash
-curl -LO https://github.com/cgranier/encore/releases/latest/download/encore-session-0.1.0-1-x86_64.pkg.tar.zst
-sudo pacman -U encore-session-0.1.0-1-x86_64.pkg.tar.zst
+curl -LO https://github.com/cgranier/encore/releases/latest/download/encore-session-0.4.0-1-x86_64.pkg.tar.zst
+sudo pacman -U encore-session-0.4.0-1-x86_64.pkg.tar.zst
 encore-setup
+```
+
+Once installed, upgrade anytime with a single command (or from the top-bar popup / Settings):
+
+```bash
+encore update
 ```
 
 ### Build from source
@@ -98,7 +104,9 @@ encore prepare-exit [flags]       # Pre-logout/reboot: save "last", pause autosa
 
 ## Configuration
 
-Settings live in `~/.config/encore/config.toml` (every key is optional) and can also be edited visually inside `encore-ui` under **Settings (`Ctrl+,`)**.
+Settings live in `~/.config/encore/config.toml` (every key is optional) and can be configured visually inside `encore-ui` under **Settings (`Ctrl+,`)** — complete with embedded `encore doctor` diagnostics, tactile switches, a live desktop app Capture/Ignore checklist, and a live `config.toml` preview:
+
+![Encore Settings workspace](docs/images/encore-settings.png)
 
 ```toml
 # Window classes (exact or trailing `*`) never captured.
