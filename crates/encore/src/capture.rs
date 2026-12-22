@@ -213,6 +213,7 @@ fn terminal_hint(
         .and_then(|i| foregrounds[i]);
     let mut tmux_slice: &[(i32, String)] = &[];
     let mut zellij_env: Option<String> = None;
+    let mut agent_session: Option<String> = None;
     if let Some(fg) = foreground {
         let names = fg.names();
         if names
@@ -225,9 +226,24 @@ fn terminal_hint(
             .any(|n| terminal::unwrap_program_name(n) == "zellij")
         {
             zellij_env = read_zellij_env(fg.stat.pid);
+        } else if cfg.may_relaunch(&names) {
+            agent_session = names
+                .iter()
+                .find_map(|n| crate::herdr::detect_agent_session_id(n, None, fg.stat.pid));
         }
     }
-    build_hint_with_mux(kind, shell, foreground, cfg, tmux_slice, zellij_env.as_deref())
+    let mut hint = build_hint_with_mux(kind, shell, foreground, cfg, tmux_slice, zellij_env.as_deref());
+    if let (Some(sid), Some(fg)) = (agent_session, hint.foreground.as_mut()) {
+        if hint.relaunch_foreground {
+            let norm = terminal::unwrap_program_name(&fg.name).to_ascii_lowercase();
+            if norm == "agy" {
+                fg.argv = vec!["agy".into(), "--resume".into(), sid];
+            } else if norm == "claude" {
+                fg.argv = vec!["claude".into(), "--resume".into(), sid];
+            }
+        }
+    }
+    hint
 }
 
 /// Pure part of `terminal_hint`.

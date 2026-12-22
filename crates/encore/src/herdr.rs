@@ -150,6 +150,109 @@ fn flag_value(argv: &[String], flags: &[&str]) -> Option<String> {
     None
 }
 
+/// Validate an agent conversation/session ID extracted from a file path or JSON
+/// so we never inject weird path characters into a resume command.
+fn valid_session_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Extract the active Antigravity CLI (`agy`) conversation ID from the symlink
+/// targets of `/proc/<pid>/fd/*`.
+///
+/// Every live `agy` process (embedded or attached to the shared server) holds
+/// an open file descriptor to `.../antigravity-cli/presence/<uuid>.lock` for
+/// its current conversation, and embedded processes also hold
+/// `.../antigravity-cli/conversations/<uuid>.db`. Prefer the presence lock
+/// because it always reflects the active conversation for that process.
+pub fn agy_session_id_from_fd_targets<'a>(
+    targets: impl IntoIterator<Item = &'a str>,
+) -> Option<String> {
+    let mut from_db: Option<String> = None;
+    for target in targets {
+        if let Some(rest) = target.rsplit_once("/antigravity-cli/presence/").map(|(_, r)| r) {
+            if let Some(id) = rest.strip_suffix(".lock") {
+                if valid_session_id(id) {
+                    return Some(id.to_string());
+                }
+            }
+        }
+        if from_db.is_none() {
+            if let Some(rest) = target
+                .rsplit_once("/antigravity-cli/conversations/")
+                .map(|(_, r)| r)
+            {
+                if let Some(id) = rest.strip_suffix(".db") {
+                    if valid_session_id(id) {
+                        from_db = Some(id.to_string());
+                    }
+                }
+            }
+        }
+    }
+    from_db
+}
+
+/// Inspect `/proc/<pid>/fd` of a running `agy` process to find its exact
+/// active conversation ID.
+pub fn detect_agy_session_id(pid: i32) -> Option<String> {
+    if pid <= 0 {
+        return None;
+    }
+    let dir = std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
+    let targets: Vec<String> = dir
+        .flatten()
+        .filter_map(|e| std::fs::read_link(e.path()).ok())
+        .filter_map(|p| p.into_os_string().into_string().ok())
+        .collect();
+    agy_session_id_from_fd_targets(targets.iter().map(String::as_str))
+}
+
+/// Parse a Claude Code `~/.claude/sessions/<pid>.json` file for its session ID.
+pub fn parse_claude_session_file(json: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct ClaudeSession {
+        #[serde(rename = "sessionId", alias = "session_id", default)]
+        session_id: String,
+    }
+    let parsed: ClaudeSession = serde_json::from_str(json).ok()?;
+    valid_session_id(&parsed.session_id).then_some(parsed.session_id)
+}
+
+/// Inspect `~/.claude/sessions/<pid>.json` for a running `claude` process.
+pub fn detect_claude_session_id(pid: i32) -> Option<String> {
+    if pid <= 0 {
+        return None;
+    }
+    let home = std::env::var("HOME").ok()?;
+    let path = Path::new(&home)
+        .join(".claude")
+        .join("sessions")
+        .join(format!("{pid}.json"));
+    let text = std::fs::read_to_string(path).ok()?;
+    parse_claude_session_file(&text)
+}
+
+/// Best-effort live session ID lookup for supported CLI coding agents (`agy`,
+/// `claude`) by inspecting the running process's open state.
+pub fn detect_agent_session_id(
+    program: &str,
+    status_app: Option<&str>,
+    pid: i32,
+) -> Option<String> {
+    let norm = terminal::unwrap_program_name(program).to_ascii_lowercase();
+    let app = status_app.unwrap_or("").to_ascii_lowercase();
+    if norm == "agy" || app == "antigravity" {
+        detect_agy_session_id(pid)
+    } else if norm == "claude" || app == "claude" || app == "claude-code" {
+        detect_claude_session_id(pid)
+    } else {
+        None
+    }
+}
+
 /// Compute an idempotent shell command to resume `program` inside a Herdr pane,
 /// or `None` if this program should not be automatically resumed.
 pub fn build_resume_command(
@@ -161,6 +264,33 @@ pub fn build_resume_command(
     tmux_clients: &[(i32, String)],
     zellij_env: Option<&str>,
 ) -> Option<String> {
+    build_resume_command_with_session(
+        program,
+        status_app,
+        argv,
+        pid,
+        cfg,
+        tmux_clients,
+        zellij_env,
+        None,
+    )
+}
+
+/// Like [`build_resume_command`], accepting a live session/conversation ID
+/// detected from the running agent process (taking precedence over `argv` so
+/// sessions started with `-c` or switched via `/resume` resume the exact
+/// conversation from that pane).
+#[allow(clippy::too_many_arguments)]
+pub fn build_resume_command_with_session(
+    program: &str,
+    status_app: Option<&str>,
+    argv: &[String],
+    pid: i32,
+    cfg: &Config,
+    tmux_clients: &[(i32, String)],
+    zellij_env: Option<&str>,
+    detected_session: Option<&str>,
+) -> Option<String> {
     let norm = terminal::unwrap_program_name(program).to_ascii_lowercase();
     let app = status_app.unwrap_or("").to_ascii_lowercase();
 
@@ -168,9 +298,14 @@ pub fn build_resume_command(
         return None;
     }
 
+    let live_id = detected_session.filter(|s| valid_session_id(s));
+
     // Antigravity CLI (`agy`)
     if norm == "agy" || app == "antigravity" {
-        if let Some(conv) = flag_value(argv, &["--conversation", "--resume", "-r"]) {
+        if let Some(conv) = live_id
+            .map(str::to_string)
+            .or_else(|| flag_value(argv, &["--conversation", "--resume", "-r"]))
+        {
             return Some(format!("agy --resume {}", shell_quote(&conv)));
         }
         return Some("agy --continue".into());
@@ -178,7 +313,10 @@ pub fn build_resume_command(
 
     // Claude Code (`claude`)
     if norm == "claude" || app == "claude" || app == "claude-code" {
-        if let Some(sid) = flag_value(argv, &["--resume", "-r"]) {
+        if let Some(sid) = live_id
+            .map(str::to_string)
+            .or_else(|| flag_value(argv, &["--resume", "-r"]))
+        {
             return Some(format!("claude --resume {}", shell_quote(&sid)));
         }
         return Some("claude --continue".into());
@@ -199,6 +337,9 @@ pub fn build_resume_command(
 
     // OpenCode (`opencode`)
     if norm == "opencode" || app == "opencode" {
+        if let Some(sid) = flag_value(argv, &["--session", "-s"]) {
+            return Some(format!("opencode --session {}", shell_quote(&sid)));
+        }
         return Some("opencode --continue".into());
     }
 
@@ -293,7 +434,8 @@ pub fn capture_panes(
             None
         };
         let status_app = detail.status.as_ref().and_then(|s| s.app.as_deref());
-        let Some(resume_command) = build_resume_command(
+        let detected_session = detect_agent_session_id(&fg.name, status_app, fg.pid);
+        let Some(resume_command) = build_resume_command_with_session(
             &fg.name,
             status_app,
             &fg.argv,
@@ -301,6 +443,7 @@ pub fn capture_panes(
             cfg,
             tmux_slice,
             zellij_env.as_deref(),
+            detected_session.as_deref(),
         ) else {
             continue;
         };
@@ -564,6 +707,75 @@ mod tests {
         assert_eq!(
             command_for_pane(&p, Some("/")),
             "cd /tmp && agy --continue"
+        );
+    }
+
+    #[test]
+    fn extracts_agy_and_claude_session_ids_and_prefers_live_id() {
+        let fds = [
+            "/home/u/.gemini/antigravity-cli/conversations/old-db-id.db",
+            "/home/u/.gemini/antigravity-cli/presence/bf8c8514-586f-458f-a09c-675f25ac920b.lock",
+        ];
+        assert_eq!(
+            agy_session_id_from_fd_targets(fds).as_deref(),
+            Some("bf8c8514-586f-458f-a09c-675f25ac920b")
+        );
+        // Falls back to conversations/<id>.db if no presence lock is open.
+        assert_eq!(
+            agy_session_id_from_fd_targets([
+                "/home/u/.gemini/antigravity-cli/conversations/conv-42.db",
+            ])
+            .as_deref(),
+            Some("conv-42")
+        );
+        assert_eq!(
+            parse_claude_session_file(r#"{"pid":123,"sessionId":"sess-abc-99","cwd":"/tmp"}"#)
+                .as_deref(),
+            Some("sess-abc-99")
+        );
+
+        let cfg = Config::default();
+        // Live session ID overrides `agy -c` AND stale `--resume` flags in argv.
+        assert_eq!(
+            build_resume_command_with_session(
+                "agy",
+                Some("antigravity"),
+                &v(&["agy", "-c"]),
+                1,
+                &cfg,
+                &[],
+                None,
+                Some("bf8c8514-586f-458f-a09c-675f25ac920b"),
+            )
+            .as_deref(),
+            Some("agy --resume bf8c8514-586f-458f-a09c-675f25ac920b")
+        );
+        assert_eq!(
+            build_resume_command_with_session(
+                "claude",
+                None,
+                &v(&["claude", "--continue"]),
+                1,
+                &cfg,
+                &[],
+                None,
+                Some("sess-abc-99"),
+            )
+            .as_deref(),
+            Some("claude --resume sess-abc-99")
+        );
+        assert_eq!(
+            build_resume_command(
+                "opencode",
+                None,
+                &v(&["opencode", "-s", "oc-7"]),
+                1,
+                &cfg,
+                &[],
+                None,
+            )
+            .as_deref(),
+            Some("opencode --session oc-7")
         );
     }
 }

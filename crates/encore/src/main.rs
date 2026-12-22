@@ -714,7 +714,7 @@ fn reflow_for_profile_key(key: &str, reason: &str) {
             rep.moved.len(),
             rep.arranged.len()
         ),
-        Ok(_) => {}
+        Ok(_) => eprintln!("encore: {reason} (`{key}`); layout already in place"),
         Err(e) => eprintln!("encore: reflow after {reason} (`{key}`) failed: {e:#}"),
     }
 }

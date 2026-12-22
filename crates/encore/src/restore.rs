@@ -1283,6 +1283,13 @@ pub fn reflow_to_layout(layout: &Layout) -> Result<Report> {
     if !touched.is_empty() || !report.arranged.is_empty() {
         let mut noop = |_| {};
         if !touched.is_empty() {
+            // Re-check workspace monitors in case moving windows recreated an
+            // empty workspace on the wrong output.
+            for (ws, mon) in ensure_workspace_monitors(layout, &live_monitors) {
+                report
+                    .arranged
+                    .push((format!("workspace {ws}"), format!("moved back to {mon}")));
+            }
             arrange(layout, &touched, &assigned, true, &mut noop, &mut report);
             restore_groups(layout, &assigned, &mut noop, &mut report);
         }
