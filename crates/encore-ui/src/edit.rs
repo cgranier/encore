@@ -188,21 +188,25 @@ impl Draft {
                 w.at = [mx + (mw - sw) / 2, my + (mh - sh) / 2];
             }
         } else {
-            self.retile_workspace(ws_id, &target_mon, &bounds_for);
+            self.retile_workspace(ws_id, &target_mon, Some(i), &bounds_for);
             if prev_ws != ws_id {
-                self.retile_workspace(prev_ws, &prev_mon, &bounds_for);
+                self.retile_workspace(prev_ws, &prev_mon, None, &bounds_for);
             }
         }
         true
     }
 
-    /// Recompute clean dwindle-like preview rectangles for tiled windows on
-    /// `ws_id` inside `mon_name`'s logical bounds so minimap cards stay balanced
-    /// after drag-and-drop moves.
+    /// Recompute clean preview rectangles for tiled windows on `ws_id` inside
+    /// `mon_name`'s logical bounds after drag-and-drop moves.
+    ///
+    /// For `scrolling` workspaces, preserve existing columns' widths (and give
+    /// a newly dropped window the workspace's column width or half the monitor)
+    /// so `restore_scrolling_widths` never squishes 3+ columns into 1/N width.
     fn retile_workspace(
         &mut self,
         ws_id: i32,
         mon_name: &str,
+        moved_idx: Option<usize>,
         bounds_for: &impl Fn(&[encore::model::MonitorInfo], &str) -> (i32, i32, i32, i32),
     ) {
         let idxs: Vec<usize> = self
@@ -234,12 +238,27 @@ impl Draft {
 
         let n = idxs.len();
         if is_scrolling {
-            // Horizontal column strip: every window is full-height side-by-side.
-            let col_w = ((rw0 - gap * (n as i32 - 1).max(0)) / (n as i32).max(1)).max(120);
-            for (pos, &win_idx) in idxs.iter().enumerate() {
+            let default_col_w = ((rw0 - gap) / 2).max(200);
+            let peer_col_w = idxs
+                .iter()
+                .copied()
+                .filter(|&idx| Some(idx) != moved_idx)
+                .find_map(|idx| {
+                    let w = self.edited.windows.get(idx)?.size[0];
+                    (w >= 160 && w <= rw0).then_some(w)
+                })
+                .unwrap_or(default_col_w);
+            let mut cur_x = rx0;
+            for &win_idx in &idxs {
                 if let Some(w) = self.edited.windows.get_mut(win_idx) {
-                    w.at = [rx0 + pos as i32 * (col_w + gap), ry0];
-                    w.size = [col_w, rh0];
+                    let cw = if Some(win_idx) == moved_idx || w.size[0] < 160 || w.size[0] > rw0 {
+                        peer_col_w
+                    } else {
+                        w.size[0]
+                    };
+                    w.at = [cur_x, ry0];
+                    w.size = [cw, rh0];
+                    cur_x += cw + gap;
                 }
             }
             return;
@@ -671,11 +690,17 @@ mod tests {
         let mut sd = Draft::new(sl);
         assert!(sd.move_to_workspace(1, 12, "12", None));
         assert_eq!(sd.edited.windows[1].tiled_layout.as_deref(), Some("scrolling"));
-        // All 3 windows share the same y & full height, laid out left-to-right.
+        // All 3 windows share the same y & full height, laid out left-to-right,
+        // preserving scrolling column width (~50% of monitor) rather than squishing to 1/3.
         assert_eq!(sd.edited.windows[0].at[1], sd.edited.windows[1].at[1]);
         assert_eq!(sd.edited.windows[1].at[1], sd.edited.windows[2].at[1]);
         assert_eq!(sd.edited.windows[0].size[1], sd.edited.windows[2].size[1]);
         assert!(sd.edited.windows[0].at[0] < sd.edited.windows[1].at[0]);
         assert!(sd.edited.windows[1].at[0] < sd.edited.windows[2].at[0]);
+        assert!(
+            sd.edited.windows[0].size[0] >= 900 && sd.edited.windows[1].size[0] >= 900,
+            "scrolling columns should keep ~half-screen width, got {:?}",
+            sd.edited.windows.iter().map(|w| w.size[0]).collect::<Vec<_>>()
+        );
     }
 }
