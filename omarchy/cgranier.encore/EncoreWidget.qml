@@ -36,6 +36,11 @@ BarWidget {
   property int selectedIndex: 0
   property string filterText: ""
   property bool filtering: false
+  property string currentVersion: ""
+  property string latestVersion: ""
+  property bool updateAvailable: false
+  property bool updateChecking: false
+  property bool updateCheckedThisOpen: false
   // Bounded list of `{ name, kind, windows, workspaces, icons, savedLocal }` for the PopupCard.
   property var layoutEntries: []
   property var backupEntries: []
@@ -64,6 +69,12 @@ BarWidget {
       root.filtering = false
       root.selectedIndex = 0
       keyScope.forceActiveFocus()
+      if (!root.updateCheckedThisOpen) {
+        root.updateCheckedThisOpen = true
+        root.checkUpdate(false)
+      }
+    } else {
+      root.updateCheckedThisOpen = false
     }
   }
 
@@ -145,6 +156,11 @@ BarWidget {
     root.sessionEnding = Boolean(parsed.session_ending)
     root.hasPrevious = Boolean(parsed.has_previous)
     root.monitorProfile = safeName(parsed.monitor_profile)
+    if (typeof parsed.version === "string" && parsed.version.length > 0)
+      root.currentVersion = plain(parsed.version).slice(0, 24)
+    if (parsed.update && typeof parsed.update === "object") {
+      root.applyUpdateJson(parsed.update)
+    }
 
     var items = Array.isArray(parsed.layouts) ? parsed.layouts : []
     var activeWin = -1
@@ -266,6 +282,47 @@ BarWidget {
     refreshTimer.restart()
   }
 
+  function applyUpdateJson(obj) {
+    if (!obj || typeof obj !== "object") return
+    if (typeof obj.current === "string" && obj.current.length > 0)
+      root.currentVersion = plain(obj.current).slice(0, 24)
+    if (typeof obj.latest === "string" && obj.latest.length > 0)
+      root.latestVersion = plain(obj.latest).slice(0, 24)
+    root.updateAvailable = Boolean(obj.update_available)
+  }
+
+  function parseUpdateText(text) {
+    root.updateChecking = false
+    try {
+      var parsed = JSON.parse(String(text || ""))
+      root.applyUpdateJson(parsed)
+    } catch (e) {}
+  }
+
+  function checkUpdate(force) {
+    if (updateProc.running) return
+    root.updateChecking = true
+    updateProc.command = force
+      ? [root.encoreCommand, "check-update", "--force", "--json"]
+      : [root.encoreCommand, "check-update", "--json"]
+    updateProc.running = true
+  }
+
+  function runAgent() {
+    if (!root.bar) return
+    root.popupOpen = false
+    root.bar.run(shellQuote(root.encoreCommand) + " agent")
+  }
+
+  function runSelfUpdate() {
+    if (!root.bar) return
+    root.popupOpen = false
+    var cmd = shellQuote(root.encoreCommand) + " update; echo; read -n1 -r -p 'Press any key to close…'"
+    root.bar.run("if command -v omarchy-launch-floating-terminal-with-presentation >/dev/null; then "
+      + "omarchy-launch-floating-terminal-with-presentation " + shellQuote("bash -lc " + shellQuote(cmd))
+      + "; else xdg-terminal-exec bash -lc " + shellQuote(cmd) + "; fi")
+  }
+
   function refresh() {
     if (!statusProc.running) statusProc.running = true
   }
@@ -276,6 +333,15 @@ BarWidget {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: root.parseStatusJson(text)
+    }
+  }
+
+  Process {
+    id: updateProc
+    command: [root.encoreCommand, "check-update", "--json"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.parseUpdateText(text)
     }
   }
 
@@ -389,6 +455,9 @@ BarWidget {
             event.accepted = true
           } else if (event.key === Qt.Key_B && root.hasPrevious) {
             root.runSwitch("previous")
+            event.accepted = true
+          } else if (event.key === Qt.Key_A) {
+            root.runAgent()
             event.accepted = true
           }
         }
@@ -880,28 +949,29 @@ BarWidget {
         color: Qt.alpha(Commons.Color.popups.text, 0.14)
       }
 
-      // Action buttons
+      // Action buttons (Save, Agent, Open Encore)
       Row {
         width: parent.width
         spacing: Style.space(6)
 
         Repeater {
           model: [
-            { label: strings.t("action.save"), action: "save" },
-            { label: strings.t("action.openUi"), action: "ui" }
+            { label: strings.t("action.save"), action: "save", accent: false },
+            { label: strings.t("action.agent"), action: "agent", accent: true },
+            { label: strings.t("action.openUi"), action: "ui", accent: false }
           ]
 
           Rectangle {
             required property var modelData
-            width: (parent.width - Style.space(6)) / 2
+            width: (parent.width - Style.space(12)) / 3
             radius: Style.space(6)
             color: actionMouse.containsMouse
-              ? Qt.alpha(Commons.Color.accent, 0.22)
-              : Qt.alpha(Commons.Color.popups.text, 0.08)
+              ? Qt.alpha(Commons.Color.accent, 0.26)
+              : (modelData.accent ? Qt.alpha(Commons.Color.accent, 0.14) : Qt.alpha(Commons.Color.popups.text, 0.08))
             border.width: 1
             border.color: actionMouse.containsMouse
-              ? Qt.alpha(Commons.Color.accent, 0.45)
-              : Qt.alpha(Commons.Color.popups.text, 0.12)
+              ? Qt.alpha(Commons.Color.accent, 0.55)
+              : (modelData.accent ? Qt.alpha(Commons.Color.accent, 0.35) : Qt.alpha(Commons.Color.popups.text, 0.12))
             implicitHeight: actionText.implicitHeight + Style.space(10)
 
             Behavior on color {
@@ -913,7 +983,7 @@ BarWidget {
               anchors.centerIn: parent
               textFormat: Text.PlainText
               text: modelData.label
-              color: Commons.Color.popups.text
+              color: modelData.accent ? Commons.Color.accent : Commons.Color.popups.text
               font.family: Style.font.family
               font.pixelSize: Style.font.caption
               font.bold: true
@@ -925,6 +995,10 @@ BarWidget {
               hoverEnabled: true
               cursorShape: Qt.PointingHandCursor
               onClicked: {
+                if (modelData.action === "agent") {
+                  root.runAgent()
+                  return
+                }
                 root.popupOpen = false
                 if (!root.bar) return
                 if (modelData.action === "save") root.bar.run(root.menuCommand + " save")
@@ -934,18 +1008,82 @@ BarWidget {
           }
         }
       }
+
       // Keyboard shortcut hint
       Text {
         width: parent.width
         textFormat: Text.PlainText
         text: root.hasPrevious
-          ? "↑↓ nav · ↵ restore · s switch · b back · / filter"
-          : "↑↓ nav · ↵ restore · s switch · / filter"
+          ? "↑↓ nav · ↵ restore · s switch · b back · a agent · / filter"
+          : "↑↓ nav · ↵ restore · s switch · a agent · / filter"
         color: Qt.alpha(Commons.Color.popups.text, 0.45)
         font.family: Style.font.family
         font.pixelSize: Style.font.caption
         horizontalAlignment: Text.AlignHCenter
         elide: Text.ElideRight
+      }
+
+      // Version & update status footer (ScreenLens-style)
+      Rectangle {
+        width: parent.width
+        radius: Style.space(5)
+        color: root.updateAvailable
+          ? (updMouse.containsMouse ? Qt.alpha(Commons.Color.accent, 0.28) : Qt.alpha(Commons.Color.accent, 0.16))
+          : (updMouse.containsMouse ? Qt.alpha(Commons.Color.popups.text, 0.08) : "transparent")
+        border.width: root.updateAvailable ? 1 : 0
+        border.color: Qt.alpha(Commons.Color.accent, 0.45)
+        implicitHeight: updRow.implicitHeight + Style.space(6)
+
+        Row {
+          id: updRow
+          anchors {
+            left: parent.left
+            right: parent.right
+            verticalCenter: parent.verticalCenter
+            leftMargin: Style.space(6)
+            rightMargin: Style.space(6)
+          }
+          spacing: Style.space(6)
+
+          Text {
+            textFormat: Text.PlainText
+            text: root.currentVersion !== "" ? ("Encore v" + root.currentVersion) : "Encore"
+            color: Qt.alpha(Commons.Color.popups.text, 0.55)
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption
+            width: parent.width - updStatusText.implicitWidth - Style.space(6)
+            elide: Text.ElideRight
+            anchors.verticalCenter: parent.verticalCenter
+          }
+
+          Text {
+            id: updStatusText
+            textFormat: Text.PlainText
+            text: root.updateChecking
+              ? strings.t("update.checking")
+              : (root.updateAvailable && root.latestVersion !== ""
+                  ? strings.t("update.available").arg(root.latestVersion)
+                  : strings.t("update.upToDate"))
+            color: root.updateAvailable
+              ? Commons.Color.accent
+              : Qt.alpha(Commons.Color.popups.text, 0.50)
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption
+            font.bold: root.updateAvailable
+            anchors.verticalCenter: parent.verticalCenter
+          }
+        }
+
+        MouseArea {
+          id: updMouse
+          anchors.fill: parent
+          hoverEnabled: true
+          cursorShape: Qt.PointingHandCursor
+          onClicked: {
+            if (root.updateAvailable) root.runSelfUpdate()
+            else root.checkUpdate(true)
+          }
+        }
       }
     }
   }

@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use encore::{capture, config, doctor, guard, hypr, quit, restore, store, watch};
+use encore::{capture, config, doctor, guard, hypr, quit, restore, store, update, watch};
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -117,6 +117,24 @@ enum Cmd {
         /// Output structured JSON
         #[arg(long)]
         json: bool,
+    },
+    /// Check GitHub Releases for a newer version of Encore (cached for 6 hours)
+    CheckUpdate {
+        /// Bypass the 6-hour cache and query GitHub now
+        #[arg(long)]
+        force: bool,
+        /// Output structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Download, verify, and install the latest Arch package release of Encore
+    Update,
+    /// Launch your default coding agent with the Encore skill to inspect,
+    /// configure, or troubleshoot layouts
+    Agent {
+        /// Optional custom prompt (defaults to an interactive Encore checkup)
+        #[arg(trailing_var_arg = true)]
+        prompt: Vec<String>,
     },
     /// Print the name of the layout restored last (nothing if none was, or
     /// it has been deleted since)
@@ -298,7 +316,10 @@ fn main() -> Result<()> {
             });
             let has_previous = layouts.iter().any(|l| l.name == store::PREVIOUS);
             if json {
+                let upd = update::cached_status();
                 let payload = serde_json::json!({
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "update": upd,
                     "restored": restored,
                     "watcher_running": watcher_running,
                     "restore_active": restore_active,
@@ -345,6 +366,29 @@ fn main() -> Result<()> {
             if rep.has_failures() {
                 std::process::exit(1);
             }
+        }
+        Cmd::CheckUpdate { force, json } => {
+            let info = update::check_update(force);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&info)?);
+            } else if let Some(err) = &info.error {
+                eprintln!("encore v{}: update check failed ({err})", info.current);
+            } else if info.update_available {
+                println!(
+                    "encore v{}: update v{} available ({})",
+                    info.current,
+                    info.latest.as_deref().unwrap_or("?"),
+                    info.release_url
+                );
+            } else {
+                println!("encore v{} is up to date", info.current);
+            }
+        }
+        Cmd::Update => update::run_self_update()?,
+        Cmd::Agent { prompt } => {
+            let joined = prompt.join(" ");
+            let custom = (!joined.trim().is_empty()).then_some(joined.as_str());
+            update::launch_agent(custom)?;
         }
         Cmd::Restored => {
             if let Some(name) = store::restored() {

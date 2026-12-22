@@ -7,6 +7,7 @@ mod describe;
 mod edit;
 mod icons;
 mod report;
+mod settings;
 mod text_input;
 mod theme;
 
@@ -69,6 +70,14 @@ fn bind_manager_keys(cx: &mut App) {
 enum ViewMode {
     Layouts,
     Settings,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsTab {
+    Health,
+    Behavior,
+    Apps,
+    Advanced,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -158,7 +167,11 @@ struct Manager {
     config: Config,
     config_dirty: bool,
     config_error: Option<String>,
-    settings_advanced_open: bool,
+    settings_tab: SettingsTab,
+    doctor_report: Option<encore::doctor::DoctorReport>,
+    doctor_loading: bool,
+    update_info: Option<encore::update::UpdateInfo>,
+    update_checking: bool,
     drafts: HashMap<String, Draft>,
     input: Entity<TextInput>,
     editing: Option<Editing>,
@@ -219,7 +232,11 @@ impl Manager {
             config,
             config_dirty: false,
             config_error,
-            settings_advanced_open: false,
+            settings_tab: SettingsTab::Health,
+            doctor_report: None,
+            doctor_loading: false,
+            update_info: Some(encore::update::cached_status()),
+            update_checking: false,
             drafts: HashMap::new(),
             input,
             editing: None,
@@ -831,6 +848,154 @@ impl Manager {
         cx.notify();
     }
 
+    fn discard_config_changes(&mut self, cx: &mut Context<Self>) {
+        match Config::load() {
+            Ok(c) => {
+                self.config = c;
+                self.config_dirty = false;
+                self.config_error = None;
+                self.set_status("discarded unsaved settings changes", true);
+            }
+            Err(e) => {
+                self.config = Config::default();
+                self.config_dirty = false;
+                self.config_error = Some(format!("{e:#}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn toggle_ignore_class(&mut self, class_name: String, cx: &mut Context<Self>) {
+        if let Some(pos) = self
+            .config
+            .ignore_classes
+            .iter()
+            .position(|c| c == &class_name)
+        {
+            self.config.ignore_classes.remove(pos);
+        } else {
+            self.config.ignore_classes.push(class_name);
+        }
+        self.config_dirty = true;
+        self.close_warned = false;
+        cx.notify();
+    }
+
+    fn refresh_diagnostics(&mut self, cx: &mut Context<Self>) {
+        if self.doctor_loading {
+            return;
+        }
+        self.doctor_loading = true;
+        cx.notify();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(encore::doctor::run());
+        });
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(80))
+                .await;
+            if let Ok(rep) = rx.try_recv() {
+                let _ = this.update(cx, |m, cx| {
+                    m.doctor_report = Some(rep);
+                    m.doctor_loading = false;
+                    cx.notify();
+                });
+                break;
+            }
+        })
+        .detach();
+    }
+
+    fn check_updates_async(&mut self, force: bool, cx: &mut Context<Self>) {
+        if self.update_checking {
+            return;
+        }
+        self.update_checking = true;
+        cx.notify();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(encore::update::check_update(force));
+        });
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(80))
+                .await;
+            if let Ok(info) = rx.try_recv() {
+                let _ = this.update(cx, |m, cx| {
+                    m.update_info = Some(info);
+                    m.update_checking = false;
+                    cx.notify();
+                });
+                break;
+            }
+        })
+        .detach();
+    }
+
+    fn launch_agent_helper(&mut self, custom_prompt: Option<&str>, cx: &mut Context<Self>) {
+        match encore::update::launch_agent(custom_prompt) {
+            Ok(()) => self.set_status("launched your default coding agent with the Encore skill", true),
+            Err(e) => self.set_status(format!("could not launch agent: {e:#}"), false),
+        }
+        cx.notify();
+    }
+
+    fn restart_watcher_service(&mut self, cx: &mut Context<Self>) {
+        self.set_status("restarting encore-watch.service…", true);
+        cx.notify();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let ok = std::process::Command::new("systemctl")
+                .args(["--user", "restart", "encore-watch.service"])
+                .status()
+                .is_ok_and(|s| s.success());
+            let _ = tx.send(ok);
+        });
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(120))
+                .await;
+            if let Ok(ok) = rx.try_recv() {
+                let _ = this.update(cx, |m, cx| {
+                    m.refresh_live_state();
+                    m.refresh_diagnostics(cx);
+                    m.set_status(
+                        if ok {
+                            "restarted encore-watch.service"
+                        } else {
+                            "could not restart encore-watch.service"
+                        },
+                        ok,
+                    );
+                    cx.notify();
+                });
+                break;
+            }
+        })
+        .detach();
+    }
+
+    fn run_self_update_terminal(&mut self, cx: &mut Context<Self>) {
+        let cmd = "encore update; echo; read -n1 -r -p 'Press any key to close…'";
+        let sh = format!(
+            "if command -v omarchy-launch-floating-terminal-with-presentation >/dev/null; then \
+             omarchy-launch-floating-terminal-with-presentation \"bash -lc '{cmd}'\"; \
+             else xdg-terminal-exec bash -lc \"{cmd}\"; fi"
+        );
+        match std::process::Command::new("sh")
+            .args(["-c", &sh])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(_) => self.set_status("opened updater terminal for `encore update`", true),
+            Err(e) => self.set_status(format!("could not open updater terminal: {e}"), false),
+        }
+        cx.notify();
+    }
+
     fn clear_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(Editing::Command { layout, index }) = self.editing.clone() {
             if let Some(d) = self.drafts.get_mut(&layout) {
@@ -1316,6 +1481,10 @@ impl Manager {
         self.view = if self.view == ViewMode::Settings {
             ViewMode::Layouts
         } else {
+            if self.doctor_report.is_none() {
+                self.refresh_diagnostics(cx);
+            }
+            self.check_updates_async(false, cx);
             ViewMode::Settings
         };
         cx.notify();
@@ -1553,6 +1722,24 @@ impl Manager {
                             .font_weight(FontWeight::BOLD)
                             .child(div().text_color(t.accent).child("󰕮"))
                             .child("Encore"),
+                    )
+                    .child(
+                        div()
+                            .id("open-agent")
+                            .text_xs()
+                            .px_2()
+                            .py(px(3.))
+                            .rounded_md()
+                            .cursor_pointer()
+                            .bg(t.tint(t.accent, 0.14))
+                            .border_1()
+                            .border_color(t.tint(t.accent, 0.35))
+                            .text_color(t.accent)
+                            .hover(move |s| s.bg(t.accent).text_color(t.bg))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.launch_agent_helper(None, cx)
+                            }))
+                            .child("✦"),
                     )
                     .child(
                         div()
@@ -2955,682 +3142,7 @@ impl Manager {
     }
 
     fn settings_view(&self, cx: &mut Context<Self>) -> AnyElement {
-        let t = self.theme;
-        let cfg = &self.config;
-        let cfg_path = encore::config::config_path();
-
-        let toggle_row = |id: &'static str,
-                          title: &'static str,
-                          desc: &'static str,
-                          on: bool,
-                          on_click: Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>| {
-            div()
-                .w_full()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .gap_3()
-                .px_3()
-                .py_3()
-                .rounded_md()
-                .bg(t.bg_light)
-                .border_1()
-                .border_color(t.hairline())
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .child(
-                            div()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(t.fg_bright)
-                                .child(title),
-                        )
-                        .child(div().text_xs().text_color(t.fg_dim).child(desc)),
-                )
-                .child(
-                    div()
-                        .id(id)
-                        .flex_shrink_0()
-                        .px_3()
-                        .py_1()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .bg(if on {
-                            t.tint(t.green, 0.20)
-                        } else {
-                            t.bg_dark
-                        })
-                        .border_1()
-                        .border_color(if on {
-                            t.tint(t.green, 0.55)
-                        } else {
-                            t.hairline()
-                        })
-                        .text_color(if on { t.green } else { t.fg_dim })
-                        .text_xs()
-                        .font_weight(FontWeight::BOLD)
-                        .hover(|s| s.opacity(0.85))
-                        .on_click(move |ev, w, cx| on_click(ev, w, cx))
-                        .child(if on { "ON" } else { "OFF" }),
-                )
-        };
-
-        let mut live_classes: Vec<String> = Vec::new();
-        for c in &self.live_clients {
-            if !c.class.is_empty()
-                && !live_classes.contains(&c.class)
-                && !cfg.ignore_classes.contains(&c.class)
-            {
-                live_classes.push(c.class.clone());
-            }
-        }
-        live_classes.sort();
-
-        let chip_section = |title: &'static str,
-                            desc: &'static str,
-                            list: ConfigList,
-                            items: &[String],
-                            presets: &[String],
-                            cx: &mut Context<Self>| {
-            let adding = self.editing == Some(Editing::ConfigAdd(list));
-            let base_id: usize = match list {
-                ConfigList::RelaunchForeground => 1000,
-                ConfigList::IgnoreClasses => 2000,
-                ConfigList::IgnoreTitles => 3000,
-                ConfigList::TerminalClasses => 4000,
-                ConfigList::CaptureEnv => 5000,
-                ConfigList::NeverSignal => 6000,
-            };
-            div()
-                .w_full()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .px_3()
-                .py_3()
-                .rounded_md()
-                .bg(t.bg_light)
-                .border_1()
-                .border_color(t.hairline())
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.))
-                                .child(
-                                    div()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(t.fg_bright)
-                                        .child(title),
-                                )
-                                .child(div().text_xs().text_color(t.fg_dim).child(desc)),
-                        )
-                        .child(small_button(
-                            ElementId::NamedInteger("cfg-add".into(), base_id as u64),
-                            "+ Add",
-                            t,
-                            cx.listener(move |this, _, window, cx| {
-                                this.start_config_add(list, window, cx)
-                            }),
-                        )),
-                )
-                .when(adding, |d| {
-                    d.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(input_box(t, self.input.clone()))
-                            .child(small_button(
-                                "cfg-add-apply",
-                                "Add",
-                                t,
-                                cx.listener(|this, _, window, cx| this.submit_input(window, cx)),
-                            ))
-                            .child(small_button(
-                                "cfg-add-cancel",
-                                "Cancel",
-                                t,
-                                cx.listener(|this, _, window, cx| this.cancel_edit(window, cx)),
-                            )),
-                    )
-                })
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_size(px(10.))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(t.fg_dim)
-                                .mr_1()
-                                .child("ACTIVE:"),
-                        )
-                        .when(items.is_empty(), |d| {
-                            d.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(t.fg_dim)
-                                    .child("None configured"),
-                            )
-                        })
-                        .children(items.iter().enumerate().map(|(idx, val)| {
-                            div()
-                                .id(ElementId::NamedInteger(
-                                    "cfg-chip".into(),
-                                    (base_id + idx) as u64,
-                                ))
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .px_2()
-                                .py(px(2.))
-                                .rounded_sm()
-                                .bg(t.tint(t.green, 0.14))
-                                .border_1()
-                                .border_color(t.tint(t.green, 0.40))
-                                .text_xs()
-                                .text_color(t.fg_bright)
-                                .cursor_pointer()
-                                .hover(move |s| {
-                                    s.bg(t.tint(t.red, 0.16)).border_color(t.red)
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.remove_config_list_item(list, idx, cx)
-                                }))
-                                .child(div().text_color(t.green).child("✓"))
-                                .child(val.clone())
-                                .child(div().text_color(t.fg_dim).child("×"))
-                        })),
-                )
-                .when(!presets.is_empty(), |d| {
-                    let missing: Vec<String> = presets
-                        .iter()
-                        .filter(|p| !items.contains(p))
-                        .cloned()
-                        .collect();
-                    d.when(!missing.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap_1()
-                                .pt(px(2.))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(t.fg_dim)
-                                        .child("Suggestions (click to add):"),
-                                )
-                                .children(missing.into_iter().enumerate().map(|(pi, val)| {
-                                    let val_clone = val.clone();
-                                    div()
-                                        .id(ElementId::NamedInteger(
-                                            "cfg-preset".into(),
-                                            (base_id + 500 + pi) as u64,
-                                        ))
-                                        .px_2()
-                                        .py(px(1.))
-                                        .rounded_sm()
-                                        .bg(t.bg_dark)
-                                        .border_1()
-                                        .border_color(t.hairline())
-                                        .text_xs()
-                                        .text_color(t.fg_dim)
-                                        .cursor_pointer()
-                                        .hover(move |s| {
-                                            s.bg(t.tint(t.accent, 0.18))
-                                                .border_color(t.accent)
-                                                .text_color(t.fg_bright)
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.add_config_list_item(list, val_clone.clone());
-                                            cx.notify();
-                                        }))
-                                        .child(format!("+ {val}"))
-                                })),
-                        )
-                    })
-                })
-        };
-
-        let fg_presets: Vec<String> = ["nvim", "btop", "htop", "lazygit"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        let title_presets: Vec<String> = ["Picture-in-Picture", "Open Files", "Save As"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        let env_presets: Vec<String> = [
-            "MOZ_ENABLE_WAYLAND",
-            "GDK_BACKEND",
-            "QT_QPA_PLATFORM",
-            "NVIM_APPNAME",
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-
-        let has_custom_file = cfg_path.exists();
-        let protected_count = DEFAULT_NEVER_SIGNAL
-            .iter()
-            .filter(|pat| !cfg.signal_anyway.iter().any(|p| p == *pat))
-            .count()
-            + cfg.never_signal.len();
-        let adv_open = self.settings_advanced_open;
-        let adv_summary = format!(
-            "{} terminals · {} exit-protected · {} fg relaunch",
-            cfg.terminal_classes.len(),
-            protected_count,
-            cfg.relaunch_foreground.len()
-        );
-
-        div()
-            .id("settings-detail")
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .overflow_y_scroll()
-            .child(
-                div()
-                    .w_full()
-                    .p_4()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .child(
-                                        div()
-                                            .text_xl()
-                                            .text_color(t.fg_bright)
-                                            .font_weight(FontWeight::BOLD)
-                                            .child("Settings"),
-                                    )
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .min_w_0()
-                                            .font_family("monospace")
-                                            .text_xs()
-                                            .text_color(t.fg_dim)
-                                            .child(format!("{}", cfg_path.display())),
-                                    ),
-                            )
-                            .child(button(
-                                "cfg-reset",
-                                "Reset defaults",
-                                t,
-                                false,
-                                false,
-                                cx.listener(|this, _, _, cx| this.reset_config_defaults(cx)),
-                            ))
-                            .child(button(
-                                "cfg-save",
-                                "Save settings",
-                                t,
-                                true,
-                                !self.config_dirty,
-                                cx.listener(|this, _, _, cx| this.save_config(cx)),
-                            )),
-                    )
-                    // Clear status banner explaining what is active & wired
-                    .child(
-                        div()
-                            .px_3()
-                            .py_2()
-                            .rounded_md()
-                            .bg(if self.config_dirty {
-                                t.tint(t.yellow, 0.12)
-                            } else {
-                                t.tint(t.green, 0.10)
-                            })
-                            .border_1()
-                            .border_color(if self.config_dirty {
-                                t.tint(t.yellow, 0.45)
-                            } else {
-                                t.tint(t.green, 0.35)
-                            })
-                            .text_xs()
-                            .text_color(t.fg)
-                            .child(if self.config_dirty {
-                                "● Unsaved changes — click Save settings above to write config.toml. Changes apply automatically on the next save, restore, or monitor reflow."
-                            } else if has_custom_file {
-                                "✓ Active custom settings loaded from config.toml. Everything shown as ON or ✓ below is currently wired and active."
-                            } else {
-                                "✓ Using Encore's safe defaults — everything shown as ON or ✓ below is already wired and active out of the box. You only need to edit anything if you want custom behavior."
-                            }),
-                    )
-                    .when_some(self.config_error.as_ref(), |d, err| {
-                        d.child(
-                            div()
-                                .px_3()
-                                .py_2()
-                                .rounded_md()
-                                .bg(t.tint(t.red, 0.12))
-                                .border_1()
-                                .border_color(t.tint(t.red, 0.5))
-                                .text_xs()
-                                .text_color(t.red)
-                                .child(format!("Config parse error (showing defaults): {err}")),
-                        )
-                    })
-                    // Section 1: Core Behavior
-                    .child(
-                        div()
-                            .pt_1()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(t.fg_dim)
-                            .child("CORE BEHAVIOR"),
-                    )
-                    .child(toggle_row(
-                        "toggle-monitor-profiles",
-                        "Monitor profiles & sleep/wake reflow",
-                        "Automatically maintains profile-<monitors> layouts and moves workspaces & windows back to their saved displays when docking, undocking, or waking from sleep.",
-                        cfg.auto_monitor_profiles,
-                        Box::new(cx.listener(|this, _, _, cx| {
-                            this.config.auto_monitor_profiles =
-                                !this.config.auto_monitor_profiles;
-                            this.config_dirty = true;
-                            this.close_warned = false;
-                            cx.notify();
-                        })),
-                    ))
-                    .child(toggle_row(
-                        "toggle-herdr-sessions",
-                        "Herdr session resume",
-                        "Captures active local Herdr panes with exact per-pane session IDs (agy --resume, claude --resume, codex, opencode, tmux, zellij), parks herdr-core on exit, and resumes idle panes after reboot.",
-                        cfg.restore_herdr_sessions,
-                        Box::new(cx.listener(|this, _, _, cx| {
-                            this.config.restore_herdr_sessions =
-                                !this.config.restore_herdr_sessions;
-                            this.config_dirty = true;
-                            this.close_warned = false;
-                            cx.notify();
-                        })),
-                    ))
-                    .child(toggle_row(
-                        "toggle-clean-exit",
-                        "Clean browser restore (no 'Restore pages?' popup)",
-                        "Marks Chromium-family profiles cleanly exited before restore so multi-window tabs reopen smoothly. Enable 'Continue where you left off' in your browser for full tab restore.",
-                        cfg.mark_browser_clean_exit,
-                        Box::new(cx.listener(|this, _, _, cx| {
-                            this.config.mark_browser_clean_exit =
-                                !this.config.mark_browser_clean_exit;
-                            this.config_dirty = true;
-                            this.close_warned = false;
-                            cx.notify();
-                        })),
-                    ))
-                    .child(toggle_row(
-                        "toggle-mux-reattach",
-                        "Auto-reattach tmux & zellij in standalone terminals",
-                        "Reopens Foot, Ghostty, Kitty, or Alacritty windows running tmux or zellij directly back into their saved session on restore.",
-                        cfg.reattach_multiplexers,
-                        Box::new(cx.listener(|this, _, _, cx| {
-                            this.config.reattach_multiplexers =
-                                !this.config.reattach_multiplexers;
-                            this.config_dirty = true;
-                            this.close_warned = false;
-                            cx.notify();
-                        })),
-                    ))
-                    .child(toggle_row(
-                        "toggle-special-ws",
-                        "Include special (scratchpad) workspaces",
-                        "Saves and restores windows open on Hyprland special:* scratchpad workspaces alongside regular workspaces.",
-                        cfg.capture_special_workspaces,
-                        Box::new(cx.listener(|this, _, _, cx| {
-                            this.config.capture_special_workspaces =
-                                !this.config.capture_special_workspaces;
-                            this.config_dirty = true;
-                            this.close_warned = false;
-                            cx.notify();
-                        })),
-                    ))
-                    // Section 2: Ignored Windows
-                    .child(
-                        div()
-                            .pt_2()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(t.fg_dim)
-                            .child("IGNORED WINDOWS"),
-                    )
-                    .child(chip_section(
-                        "Ignored window classes",
-                        "Apps listed under ACTIVE are skipped when saving layouts (click an active ✓ chip to remove it). Suggestions show apps currently open on your desktop.",
-                        ConfigList::IgnoreClasses,
-                        &cfg.ignore_classes,
-                        &live_classes,
-                        cx,
-                    ))
-                    .child(chip_section(
-                        "Ignored window titles",
-                        "Transient dialogs or popups matched by title (supports trailing * wildcard). Click any ✓ chip to remove.",
-                        ConfigList::IgnoreTitles,
-                        &cfg.ignore_titles,
-                        &title_presets,
-                        cx,
-                    ))
-                    // Section 3: Collapsible Advanced Rules
-                    .child(
-                        div()
-                            .id("toggle-advanced-settings")
-                            .mt_2()
-                            .px_3()
-                            .py_2()
-                            .rounded_md()
-                            .bg(t.bg_light)
-                            .border_1()
-                            .border_color(if adv_open {
-                                t.tint(t.accent, 0.45)
-                            } else {
-                                t.hairline()
-                            })
-                            .cursor_pointer()
-                            .hover(move |s| s.border_color(t.accent))
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.settings_advanced_open = !this.settings_advanced_open;
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(t.fg_bright)
-                                    .child(if adv_open {
-                                        "▾ Advanced rules"
-                                    } else {
-                                        "▸ Advanced rules"
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_xs()
-                                    .text_color(t.fg_dim)
-                                    .child(adv_summary),
-                            )
-                            .child(tinted_pill(
-                                if adv_open { "Hide" } else { "Configure" },
-                                t.fg_dim,
-                                t,
-                            )),
-                    )
-                    .when(adv_open, |d| {
-                        d.child(chip_section(
-                            "Relaunch foreground terminal programs",
-                            "Optional: rerun specific CLI apps inside standalone terminals on restore. Most users don't need this — tmux, zellij, and Herdr panes are already handled by the Core toggles above.",
-                            ConfigList::RelaunchForeground,
-                            &cfg.relaunch_foreground,
-                            &fg_presets,
-                            cx,
-                        ))
-                        .child(chip_section(
-                            "Terminal emulator classes",
-                            "Built-in defaults already cover Ghostty, Foot, Kitty, Alacritty, WezTerm, Rio, Contour, and Konsole. Only add custom terminal classes here if yours isn't listed.",
-                            ConfigList::TerminalClasses,
-                            &cfg.terminal_classes,
-                            &[],
-                            cx,
-                        ))
-                        .child(chip_section(
-                            "Extra captured environment variables",
-                            "Optional: extra env vars copied from running apps and re-applied on relaunch (standard browser & Wayland desktop vars are already captured automatically).",
-                            ConfigList::CaptureEnv,
-                            &cfg.capture_env,
-                            &env_presets,
-                            cx,
-                        ))
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .px_3()
-                                .py_3()
-                                .rounded_md()
-                                .bg(t.bg_light)
-                                .border_1()
-                                .border_color(t.hairline())
-                                .child(
-                                    div()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(t.fg_bright)
-                                        .child("Protected from SIGTERM on logout/reboot (built-in)"),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(t.fg_dim)
-                                        .child("Creative/document apps that might hold unsaved work. Checked (✓) apps are NOT signalled by `encore prepare-exit`; click any chip to toggle."),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_wrap()
-                                        .gap_1()
-                                        .children(DEFAULT_NEVER_SIGNAL.iter().enumerate().map(
-                                            |(i, &pat)| {
-                                                let protected =
-                                                    !cfg.signal_anyway.iter().any(|p| p == pat);
-                                                div()
-                                                    .id(ElementId::NamedInteger(
-                                                        "sig-builtin".into(),
-                                                        i as u64,
-                                                    ))
-                                                    .px_2()
-                                                    .py(px(2.))
-                                                    .rounded_sm()
-                                                    .cursor_pointer()
-                                                    .text_xs()
-                                                    .bg(if protected {
-                                                        t.tint(t.green, 0.14)
-                                                    } else {
-                                                        t.bg_dark
-                                                    })
-                                                    .border_1()
-                                                    .border_color(if protected {
-                                                        t.tint(t.green, 0.40)
-                                                    } else {
-                                                        t.hairline()
-                                                    })
-                                                    .text_color(if protected {
-                                                        t.fg_bright
-                                                    } else {
-                                                        t.fg_dim
-                                                    })
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.toggle_builtin_never_signal(pat, cx)
-                                                    }))
-                                                    .child(if protected {
-                                                        format!("✓ {pat}")
-                                                    } else {
-                                                        format!("○ {pat}")
-                                                    })
-                                            },
-                                        )),
-                                ),
-                        )
-                        .child(chip_section(
-                            "Additional exit-protected apps (never_signal)",
-                            "Extra window classes that `encore prepare-exit` will not send SIGTERM to.",
-                            ConfigList::NeverSignal,
-                            &cfg.never_signal,
-                            &[],
-                            cx,
-                        ))
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .px_3()
-                                .py_3()
-                                .rounded_md()
-                                .bg(t.bg_light)
-                                .border_1()
-                                .border_color(t.hairline())
-                                .child(
-                                    div()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(t.fg_bright)
-                                        .child("Built-in multi-window app commands (read-only reference)"),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(t.fg_dim)
-                                        .child("Used automatically when restoring multiple windows of these apps; override under [new_window_commands] in config.toml."),
-                                )
-                                .children(new_window::BUILTIN.iter().map(|(cls, argv)| {
-                                    div()
-                                        .font_family("monospace")
-                                        .text_xs()
-                                        .text_color(t.fg)
-                                        .child(format!("{cls}  →  {}", argv.join(" ")))
-                                })),
-                        )
-                    }),
-            )
-            .into_any_element()
+        self.render_settings(cx)
     }
 
     fn restore_panel(&self, lr: &LastRestore, cx: &mut Context<Self>) -> AnyElement {

@@ -38,6 +38,17 @@ jobs:
         with:
           ref: ${{ inputs.tag || github.ref }}
 
+      - name: Cache Cargo registry and release target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            pkgbuild/src/target
+          key: arch-release-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            arch-release-${{ runner.os }}-
+
       - name: Verify PKGBUILD version matches tag
         run: |
           TAG="${{ inputs.tag || github.ref_name }}"
@@ -51,8 +62,14 @@ jobs:
       - name: Build Arch package as non-root user
         run: |
           useradd -m builder
-          chown -R builder:builder .
+          mkdir -p /home/builder/.cargo pkgbuild/src/target
+          if [[ -d /root/.cargo/registry ]]; then mv /root/.cargo/registry /home/builder/.cargo/; fi
+          if [[ -d /root/.cargo/git ]]; then mv /root/.cargo/git /home/builder/.cargo/; fi
+          chown -R builder:builder . /home/builder/.cargo
           su - builder -c "cd '$PWD/pkgbuild' && makepkg -fd --noconfirm"
+          mkdir -p /root/.cargo
+          if [[ -d /home/builder/.cargo/registry ]]; then mv /home/builder/.cargo/registry /root/.cargo/; fi
+          if [[ -d /home/builder/.cargo/git ]]; then mv /home/builder/.cargo/git /root/.cargo/; fi
           mkdir -p release-assets
           cp pkgbuild/encore-session-*.pkg.tar.zst release-assets/
           (cd release-assets && sha256sum encore-session-*.pkg.tar.zst > SHA256SUMS)

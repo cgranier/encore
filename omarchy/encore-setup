@@ -193,6 +193,9 @@ if [[ -n "$SKILL_SRC" ]]; then
   if [[ -d "$HOME/.gemini/config/skills" ]]; then
     ln -sfn "$SKILL_SRC" "$HOME/.gemini/config/skills/encore"
   fi
+  if command -v omarchy-agent-skills-link >/dev/null 2>&1; then
+    omarchy-agent-skills-link >/dev/null 2>&1 || true
+  fi
 fi
 
 echo "==> Restarting Omarchy shell so the updated bar widget loads"

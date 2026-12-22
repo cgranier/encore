@@ -28,5 +28,9 @@
   "action.switch": "Switch",
   "action.switchBack": "Switch back",
   "action.restoreLast": "Restore last",
-  "action.openUi": "Open Encore"
+  "action.openUi": "Open Encore",
+  "action.agent": "✦ Agent",
+  "update.upToDate": "Up to date",
+  "update.checking": "Checking…",
+  "update.available": "Update v%1 ↗"
 }

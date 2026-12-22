@@ -84,6 +84,9 @@ encore switch <name> [flags]      # Context-switch: save "previous", close unrel
 encore list [--json]              # List saved layouts (human table or JSON)
 encore status [--json]            # Watcher, restore, monitor profile & layout status
 encore doctor [--json]            # Self-check Hyprland, watcher, sleep monitor, hooks & logs
+encore check-update [--force]     # Check GitHub Releases for updates (cached 6h)
+encore update                     # Download, verify SHA256, and install latest Arch release
+encore agent [prompt...]          # Launch your default coding agent with the Encore skill
 encore restored                   # Print the name of the last restored layout
 encore show [name]                # Print layout JSON (or a fresh live snapshot)
 encore delete <name>              # Delete a saved layout
