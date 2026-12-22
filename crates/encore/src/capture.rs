@@ -526,6 +526,7 @@ pub fn snapshot_with(name: &str, cfg: &Config) -> Result<Layout> {
     let mut desktop_urls: Option<Vec<String>> = None;
     let mut desktop_entries: Option<Vec<DesktopEntry>> = None;
     let mut tmux_cache: Option<Vec<(i32, String)>> = None;
+    let mut gecko_profiles: HashMap<i32, Option<std::path::PathBuf>> = HashMap::new();
     let mut herdr_captured = false;
     let mut envs: HashMap<i32, Vec<u8>> = HashMap::new();
     let mut exes: HashMap<i32, Option<String>> = HashMap::new();
@@ -575,6 +576,7 @@ pub fn snapshot_with(name: &str, cfg: &Config) -> Result<Layout> {
             || snap_name.is_some()
             || program_names.iter().any(|p| desktop::in_appimage_mount(p));
 
+        let mut gecko_cleaned: Option<Vec<String>> = None;
         if !is_packaged && (cfg.is_terminal(&c.class) || cfg.is_terminal(&c.initial_class)) {
             let kind = TerminalKind::from_program(&program_names);
             let claimed = claimed_shells.entry(c.pid).or_default();
@@ -590,6 +592,22 @@ pub fn snapshot_with(name: &str, cfg: &Config) -> Result<Layout> {
             let entries = desktop_entries.get_or_insert_with(desktop::load_entries);
             let urls = desktop_urls.get_or_insert_with(|| desktop::webapp_urls(entries));
             launch.browser = Some(browser::classify(&c.class, &launch.argv, urls));
+        } else if !is_packaged && crate::gecko::is_gecko_browser(&program_names) {
+            let profile_dir = gecko_profiles
+                .entry(c.pid)
+                .or_insert_with(|| crate::gecko::detect_profile_dir(c.pid, &launch.argv))
+                .clone();
+            let explicit_profile = crate::gecko::profile_from_argv(&launch.argv);
+            gecko_cleaned = Some(crate::gecko::relaunch_argv(
+                &launch.argv,
+                explicit_profile.as_deref(),
+            ));
+            if profile_dir
+                .as_deref()
+                .is_some_and(crate::gecko::session_restore_enabled)
+            {
+                launch.browser = Some(BrowserWindow::Normal);
+            }
         } else {
             let steam_app_id = vars
                 .get("SteamAppId")
@@ -616,6 +634,9 @@ pub fn snapshot_with(name: &str, cfg: &Config) -> Result<Layout> {
             launch.herdr =
                 crate::herdr::capture_panes(cfg, &mut tmux_cache, read_tmux_clients, read_zellij_env);
             herdr_captured = true;
+        }
+        if let Some(cleaned) = gecko_cleaned {
+            launch.argv = cleaned;
         }
         let tiled_layout = layouts
             .iter()
@@ -646,6 +667,8 @@ pub fn snapshot_with(name: &str, cfg: &Config) -> Result<Layout> {
     }
     assign_groups(&captured_addrs, &captured_groups, &mut windows);
     mark_secondary(&mut windows);
+    enrich_gecko_multi_profiles(&mut windows, &gecko_profiles);
+    enrich_editor_projects(&mut windows);
     crate::new_window::assign(&mut windows, cfg);
     windows.sort_by_key(|w| (w.workspace_id, w.at, w.group_index.unwrap_or(0)));
 
@@ -674,6 +697,132 @@ pub fn snapshot_with(name: &str, cfg: &Config) -> Result<Layout> {
         on_enter: None,
         on_leave: None,
     })
+}
+
+/// When two or more distinct Gecko profile directories are open in the same
+/// session, ensure each Gecko process's launch argv carries `--profile <dir>`
+/// so they reopen into their respective profiles instead of colliding.
+fn enrich_gecko_multi_profiles(
+    windows: &mut [WindowEntry],
+    gecko_profiles: &HashMap<i32, Option<std::path::PathBuf>>,
+) {
+    let distinct: HashSet<&std::path::Path> = gecko_profiles
+        .values()
+        .filter_map(|p| p.as_deref())
+        .collect();
+    if distinct.len() < 2 {
+        return;
+    }
+    for w in windows.iter_mut() {
+        if let Some(Some(prof)) = gecko_profiles.get(&w.pid) {
+            w.launch.argv = crate::gecko::relaunch_argv(&w.launch.argv, Some(prof));
+        }
+    }
+}
+
+/// Enrich IDE / editor windows (Zed, VS Code, Cursor, VSCodium, Windsurf,
+/// Neovide) with their open project folder so multi-window editor sessions
+/// reopen each project on its saved workspace.
+fn enrich_editor_projects(windows: &mut [WindowEntry]) {
+    let mut zed_paths: Option<Vec<String>> = None;
+    let mut vscode_cache: HashMap<&'static str, Vec<String>> = HashMap::new();
+    let home = std::env::var("HOME").ok();
+
+    for w in windows.iter_mut() {
+        let prog_slice: Vec<&str> = w.launch.argv.first().map(String::as_str).into_iter().collect();
+        let Some(kind) =
+            crate::editor::EditorKind::detect(&w.class, &w.initial_class, &prog_slice)
+        else {
+            continue;
+        };
+        if kind == crate::editor::EditorKind::Zed {
+            w.launch.argv = crate::editor::clean_zed_argv(&w.launch.argv);
+        }
+        if kind == crate::editor::EditorKind::Neovide {
+            if !w.secondary && !crate::editor::argv_has_path_arg(&w.launch.argv) {
+                if let Some(cwd) = w.launch.cwd.as_deref() {
+                    if home.as_deref() != Some(cwd) && std::path::Path::new(cwd).is_dir() {
+                        w.launch.argv = crate::editor::launch_argv_for_project(
+                            kind,
+                            &w.launch.argv,
+                            cwd,
+                            false,
+                        );
+                    }
+                }
+            }
+            continue;
+        }
+        let candidates: &[String] = match kind {
+            crate::editor::EditorKind::Zed => zed_paths
+                .get_or_insert_with(|| {
+                    crate::editor::zed_recent_paths()
+                        .into_iter()
+                        .filter(|p| std::path::Path::new(p).exists())
+                        .collect()
+                })
+                .as_slice(),
+            crate::editor::EditorKind::VsCode => vscode_cache
+                .entry("Code")
+                .or_insert_with(|| {
+                    crate::editor::vscode_open_paths(kind)
+                        .into_iter()
+                        .filter(|p| std::path::Path::new(p).exists())
+                        .collect()
+                })
+                .as_slice(),
+            crate::editor::EditorKind::VsCodeOss => vscode_cache
+                .entry("Code - OSS")
+                .or_insert_with(|| {
+                    crate::editor::vscode_open_paths(kind)
+                        .into_iter()
+                        .filter(|p| std::path::Path::new(p).exists())
+                        .collect()
+                })
+                .as_slice(),
+            crate::editor::EditorKind::Cursor => vscode_cache
+                .entry("Cursor")
+                .or_insert_with(|| {
+                    crate::editor::vscode_open_paths(kind)
+                        .into_iter()
+                        .filter(|p| std::path::Path::new(p).exists())
+                        .collect()
+                })
+                .as_slice(),
+            crate::editor::EditorKind::VsCodium => vscode_cache
+                .entry("VSCodium")
+                .or_insert_with(|| {
+                    crate::editor::vscode_open_paths(kind)
+                        .into_iter()
+                        .filter(|p| std::path::Path::new(p).exists())
+                        .collect()
+                })
+                .as_slice(),
+            crate::editor::EditorKind::Windsurf => vscode_cache
+                .entry("Windsurf")
+                .or_insert_with(|| {
+                    crate::editor::vscode_open_paths(kind)
+                        .into_iter()
+                        .filter(|p| std::path::Path::new(p).exists())
+                        .collect()
+                })
+                .as_slice(),
+            crate::editor::EditorKind::Neovide => &[],
+        };
+        let Some(project) = crate::editor::match_project_for_title(&w.title, candidates) else {
+            continue;
+        };
+        if !w.secondary {
+            if !crate::editor::argv_has_path_arg(&w.launch.argv) {
+                w.launch.argv =
+                    crate::editor::launch_argv_for_project(kind, &w.launch.argv, &project, false);
+            }
+        } else if w.launch.new_window.is_none() {
+            w.launch.new_window = Some(crate::model::NewWindow {
+                argv: crate::editor::launch_argv_for_project(kind, &w.launch.argv, &project, true),
+            });
+        }
+    }
 }
 
 /// Filter a full session snapshot down to a single workspace (a "workspace

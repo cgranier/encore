@@ -571,6 +571,11 @@ pub fn is_transient_title(title: &str) -> bool {
                 | "Mozilla Firefox"
                 | "Firefox"
                 | "Zen Browser"
+                | "LibreWolf"
+                | "Floorp"
+                | "Waterfox"
+                | "Loading..."
+                | "Loading…"
         )
 }
 

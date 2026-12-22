@@ -36,6 +36,15 @@ pub const BUILTIN: &[(&str, &[&str])] = &[
     ("nemo", &["nemo"]),
     ("org.gnome.TextEditor", &["gnome-text-editor", "--new-window"]),
     ("dev.zed.Zed", &["zeditor", "--new"]),
+    ("code", &["code", "--new-window"]),
+    ("Code", &["code", "--new-window"]),
+    ("code-oss", &["code-oss", "--new-window"]),
+    ("cursor", &["cursor", "--new-window"]),
+    ("Cursor", &["cursor", "--new-window"]),
+    ("codium", &["codium", "--new-window"]),
+    ("VSCodium", &["codium", "--new-window"]),
+    ("windsurf", &["windsurf", "--new-window"]),
+    ("Windsurf", &["windsurf", "--new-window"]),
     ("sublime_text", &["subl", "-n"]),
     ("firefox", &["firefox", "--browser"]),
     ("zen", &["zen-browser", "--new-window"]),
@@ -94,7 +103,11 @@ pub fn command_for(cfg: &Config, class: &str, initial_class: &str) -> Option<Vec
 /// session restore (a browser's normal windows).
 pub fn assign(windows: &mut [WindowEntry], cfg: &Config) {
     for w in windows.iter_mut() {
-        if !w.secondary || w.launch.terminal.is_some() || w.launch.browser.is_some() {
+        if !w.secondary
+            || w.launch.terminal.is_some()
+            || w.launch.browser.is_some()
+            || w.launch.new_window.is_some()
+        {
             continue;
         }
         w.launch.new_window =
