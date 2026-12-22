@@ -1688,12 +1688,17 @@ impl Manager {
         };
         let box_w: f32 = 160.0;
         let box_h: f32 = (box_w * (mh / mw)).clamp(76.0, 106.0);
-        let sx = box_w / mw;
-        let sy = box_h / mh;
+        // Inside `.border_1()` on the preview box, usable interior is (box - 2px).
+        let inner_w = box_w - 2.0;
+        let inner_h = box_h - 2.0;
+        let pad: f32 = 2.0;
+        let sx = (inner_w - 2.0 * pad) / mw;
+        let sy = (inner_h - 2.0 * pad) / mh;
 
         div()
             .flex_shrink_0()
-            .w(px(box_w + 12.0))
+            // 160px preview + 2*6px padding + 2*1px border = box_w + 14.0
+            .w(px(box_w + 14.0))
             .p(px(6.))
             .rounded_md()
             .bg(if is_filtered {
@@ -1717,10 +1722,12 @@ impl Manager {
                     .border_color(t.hairline())
                     .overflow_hidden()
                     .children(windows.iter().map(|&(i, w)| {
-                        let rx = ((w.at[0] as f32 - mx) * sx).clamp(1.0, box_w - 8.0);
-                        let ry = ((w.at[1] as f32 - my) * sy).clamp(1.0, box_h - 8.0);
-                        let rw = ((w.size[0] as f32) * sx).clamp(8.0, box_w - rx - 1.0);
-                        let rh = ((w.size[1] as f32) * sy).clamp(8.0, box_h - ry - 1.0);
+                        let rx = (pad + (w.at[0] as f32 - mx) * sx)
+                            .clamp(pad, inner_w - pad - 8.0);
+                        let ry = (pad + (w.at[1] as f32 - my) * sy)
+                            .clamp(pad, inner_h - pad - 8.0);
+                        let rw = ((w.size[0] as f32) * sx).clamp(8.0, inner_w - pad - rx);
+                        let rh = ((w.size[1] as f32) * sy).clamp(8.0, inner_h - pad - ry);
                         let resolved = self.icon_catalog.resolve_window(w);
                         let cat_color = resolved.visual.color(t);
                         let is_open = live_match.get(i).copied().flatten().is_some();
