@@ -184,6 +184,7 @@ fn terminal_hint(
     title: &str,
     cfg: &Config,
     tmux_cache: &mut Option<Vec<(i32, String)>>,
+    claimed: &mut HashSet<i32>,
 ) -> TerminalHint {
     let children = read_children(pid);
     let shells = terminal::shells(&children);
@@ -197,7 +198,16 @@ fn terminal_hint(
         .map(|(s, c)| terminal::pick_foreground(&s.stat, c))
         .collect();
     let home = std::env::var("HOME").ok();
-    let shell = terminal::pick_shell(&shells, title, &foregrounds, home.as_deref());
+    let shell = terminal::pick_shell_excluding(
+        &shells,
+        title,
+        &foregrounds,
+        home.as_deref(),
+        Some(claimed),
+    );
+    if let Some(s) = shell {
+        claimed.insert(s.stat.pid);
+    }
     let foreground = shell
         .and_then(|s| shells.iter().position(|c| c.stat.pid == s.stat.pid))
         .and_then(|i| foregrounds[i]);
@@ -505,6 +515,7 @@ pub fn snapshot_with(name: &str, cfg: &Config) -> Result<Layout> {
     let mut exes: HashMap<i32, Option<String>> = HashMap::new();
     let mut argvs: HashMap<i32, Vec<String>> = HashMap::new();
     let mut cwds: HashMap<i32, Option<String>> = HashMap::new();
+    let mut claimed_shells: HashMap<i32, HashSet<i32>> = HashMap::new();
     let mut windows = Vec::new();
     let mut captured_addrs: Vec<String> = Vec::new();
     let mut captured_groups: Vec<Vec<String>> = Vec::new();
@@ -550,7 +561,15 @@ pub fn snapshot_with(name: &str, cfg: &Config) -> Result<Layout> {
 
         if !is_packaged && (cfg.is_terminal(&c.class) || cfg.is_terminal(&c.initial_class)) {
             let kind = TerminalKind::from_program(&program_names);
-            launch.terminal = Some(terminal_hint(c.pid, kind, &c.title, cfg, &mut tmux_cache));
+            let claimed = claimed_shells.entry(c.pid).or_default();
+            launch.terminal = Some(terminal_hint(
+                c.pid,
+                kind,
+                &c.title,
+                cfg,
+                &mut tmux_cache,
+                claimed,
+            ));
         } else if !is_packaged && browser::is_chromium_browser(&program_names) {
             let entries = desktop_entries.get_or_insert_with(desktop::load_entries);
             let urls = desktop_urls.get_or_insert_with(|| desktop::webapp_urls(entries));

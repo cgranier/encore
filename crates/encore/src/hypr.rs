@@ -226,6 +226,26 @@ pub fn focus_monitor(monitor: &str) -> Result<()> {
     ))
 }
 
+/// Lua that moves `workspace` (e.g. `"11"`, `"name:chat"`) onto `monitor`
+/// (e.g. `"DP-2"`) without stealing focus.
+fn move_workspace_to_monitor_lua(workspace: &str, monitor: &str) -> String {
+    dispatch_lua(&format!(
+        "hl.dsp.workspace.move({{ workspace = {}, monitor = {} }})",
+        lua_string(workspace),
+        lua_string(monitor)
+    ))
+}
+
+/// Move a workspace onto a specific connected monitor (used on multi-monitor
+/// restore, dock/undock, and wake-from-sleep reflow).
+pub fn move_workspace_to_monitor(workspace: &str, monitor: &str) -> Result<()> {
+    if workspace.is_empty() || monitor.is_empty() {
+        return Ok(());
+    }
+    eval(&move_workspace_to_monitor_lua(workspace, monitor))?;
+    Ok(())
+}
+
 /// Set a workspace's tiled layout (e.g. `"dwindle"`, `"scrolling"`, `"master"`).
 /// Uses Omarchy's `o.workspace_mode` when defined on a numbered workspace,
 /// falling back to Hyprland's native `hl.workspace_rule`.
@@ -1142,6 +1162,9 @@ mod tests {
         assert!(g.contains("hl.dsp.group.toggle()"));
         assert!(g.contains("into_group = dir"));
         assert!(g.contains("hl.dsp.group.active({ index = 1 })"));
+
+        let mw = move_workspace_to_monitor_lua("11", "DP-2");
+        assert!(mw.contains("hl.dsp.workspace.move({ workspace = \"11\", monitor = \"DP-2\" })"));
     }
 
     #[test]

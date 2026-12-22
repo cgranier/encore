@@ -545,17 +545,47 @@ pub enum Placement {
     },
 }
 
+/// Whether a browser window title looks like a transient loading placeholder
+/// (before session-restored tabs finish loading their actual titles).
+pub fn is_transient_title(title: &str) -> bool {
+    let t = title.trim();
+    t.is_empty()
+        || t.eq_ignore_ascii_case("New Tab")
+        || t.starts_with("New Tab -")
+        || t.starts_with("New Tab —")
+        || t.eq_ignore_ascii_case("Untitled")
+        || t.starts_with("Untitled -")
+        || t.starts_with("Untitled —")
+        || matches!(
+            t,
+            "Google Chrome"
+                | "Chromium"
+                | "Brave"
+                | "Vivaldi"
+                | "Microsoft Edge"
+                | "Opera"
+                | "Helium"
+                | "Mozilla Firefox"
+                | "Firefox"
+                | "Zen Browser"
+        )
+}
+
 /// Pair windows that appeared since `before` with pending entries.
-///
-/// A new window of a pending entry's class that is already on that entry's
-/// workspace resolves the entry (its rules applied, or it landed right by
-/// chance). Remaining new windows of a pending class are strays to be moved.
-/// Placed windows are claimed first so that a stray never takes the entry
-/// whose own window arrived correctly; an exact title match is preferred
-/// when several entries share a class. New windows that match nothing
-/// (including ones whose class is still empty) are left alone; the caller
-/// keeps them out of `before` so they are looked at again next time.
 pub fn correspond(pending: &[Pending], before: &[Client], now: &[Client]) -> Vec<Placement> {
+    correspond_with_options(pending, before, now, false)
+}
+
+/// Like [`correspond`], optionally deferring the class-only fallback pass for
+/// ambiguous multi-window classes (such as 2+ reopened Chrome windows with
+/// distinct saved titles) while a window still shows a transient/unmatched
+/// title during startup.
+pub fn correspond_with_options(
+    pending: &[Pending],
+    before: &[Client],
+    now: &[Client],
+    defer_ambiguous_fallback: bool,
+) -> Vec<Placement> {
     let old: HashSet<&str> = before.iter().map(|c| c.address.as_str()).collect();
     let fresh: Vec<&Client> = now
         .iter()
@@ -581,6 +611,27 @@ pub fn correspond(pending: &[Pending], before: &[Client], now: &[Client]) -> Vec
         for (k, c) in fresh.iter().enumerate() {
             if handled[k] {
                 continue;
+            }
+            if !in_place && !exact_title && defer_ambiguous_fallback {
+                // Count remaining unmatched pending entries for this class that
+                // carry distinct non-empty saved titles. If 2+ exist and this
+                // window's title is transient or didn't exact-match yet, wait
+                // for tabs to finish loading before falling back to arbitrary order.
+                let matching_titles: HashSet<&str> = pending
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, p)| {
+                        !used[*i]
+                            && same_class(&p.class, &p.initial_class, c)
+                            && !p.title.is_empty()
+                    })
+                    .map(|(_, p)| p.title.as_str())
+                    .collect();
+                if matching_titles.len() >= 2
+                    && (is_transient_title(&c.title) || !matching_titles.contains(c.title.as_str()))
+                {
+                    continue;
+                }
             }
             if let Some(i) = pick_pass(&used, c, in_place, exact_title) {
                 used[i] = true;
@@ -1163,6 +1214,15 @@ pub fn reflow_to_layout(layout: &Layout) -> Result<Report> {
     let connected: Option<Vec<String>> = (!live_monitors.is_empty())
         .then(|| live_monitors.iter().map(|m| m.name.clone()).collect());
 
+    // First move any saved workspaces that migrated onto another monitor (e.g.
+    // after unplug or suspend/resume) back onto their saved connected monitor.
+    let moved_ws = ensure_workspace_monitors(layout, &live_monitors);
+    for (ws, mon) in moved_ws {
+        report
+            .arranged
+            .push((format!("workspace {ws}"), format!("moved back to {mon}")));
+    }
+
     let entries: Vec<(usize, &WindowEntry)> = layout
         .windows
         .iter()
@@ -1220,13 +1280,55 @@ pub fn reflow_to_layout(layout: &Layout) -> Result<Report> {
             }
         }
     }
-    if !touched.is_empty() {
+    if !touched.is_empty() || !report.arranged.is_empty() {
         let mut noop = |_| {};
-        arrange(layout, &touched, &assigned, true, &mut noop, &mut report);
-        restore_groups(layout, &assigned, &mut noop, &mut report);
+        if !touched.is_empty() {
+            arrange(layout, &touched, &assigned, true, &mut noop, &mut report);
+            restore_groups(layout, &assigned, &mut noop, &mut report);
+        }
         restore_active_workspaces(layout, &live_monitors);
     }
     Ok(report)
+}
+
+/// Ensure every non-special workspace referenced in `layout` sits on its saved
+/// monitor whenever that monitor is currently connected. Returns `(ws, monitor)`
+/// pairs that were moved.
+fn ensure_workspace_monitors(
+    layout: &Layout,
+    live_monitors: &[hypr::Monitor],
+) -> Vec<(String, String)> {
+    if live_monitors.len() < 2 {
+        return Vec::new();
+    }
+    let Ok(live_ws) = hypr::workspaces() else {
+        return Vec::new();
+    };
+    let mut want: std::collections::BTreeMap<i32, (String, String)> =
+        std::collections::BTreeMap::new();
+    for w in &layout.windows {
+        if w.disabled || w.monitor.is_empty() || is_special(w) {
+            continue;
+        }
+        if !live_monitors.iter().any(|m| m.name == w.monitor) {
+            continue;
+        }
+        if let Ok(sel) = workspace_selector(w) {
+            want.entry(w.workspace_id)
+                .or_insert_with(|| (sel, w.monitor.clone()));
+        }
+    }
+    let mut moved = Vec::new();
+    for (ws_id, (sel, target_mon)) in want {
+        if let Some(cur) = live_ws.iter().find(|ws| ws.id == ws_id) {
+            if !cur.monitor.is_empty() && cur.monitor != target_mon {
+                if hypr::move_workspace_to_monitor(&sel, &target_mon).is_ok() {
+                    moved.push((sel, target_mon));
+                }
+            }
+        }
+    }
+    moved
 }
 
 fn restore_inner(
@@ -1443,10 +1545,14 @@ fn restore_inner(
         // So is a launch whose program is already running without a window
         // for this entry: placed by exec rules alone, its window would show
         // on the current workspace until the placement fallback moved it.
+        let is_single_instance_terminal = w.launch.terminal.is_some()
+            && (cmd.contains("footclient")
+                || cmd.contains("--single-instance")
+                || cmd.contains("--gtk-single-instance=true"));
         let needs_running_check = leader.is_none()
             && !w.secondary
             && !opts.dry_run
-            && w.launch.terminal.is_none()
+            && (w.launch.terminal.is_none() || is_single_instance_terminal)
             && w.launch.command.is_none()
             && w.launch.argv.first().is_some_and(|a| !a.is_empty());
         let already_running = needs_running_check
@@ -1573,6 +1679,11 @@ fn restore_inner(
             report,
         );
         assigned.extend(resolved);
+        for (ws, mon) in ensure_workspace_monitors(layout, &live_monitors) {
+            report
+                .arranged
+                .push((format!("workspace {ws}"), format!("moved to {mon}")));
+        }
         if opts.arrange && (!launched.is_empty() || force_focus_workspaces) {
             let arrange_entries: Vec<&WindowEntry> = if launched.is_empty() {
                 layout.windows.iter().filter(|w| !w.disabled).collect()
@@ -1901,7 +2012,9 @@ fn fix_placement(
         None
     };
     let mut waiter = waiter.or(fallback_waiter.as_mut());
-    let deadline = Instant::now() + timeout;
+    let start = Instant::now();
+    let title_settle_until = start + Duration::from_secs(6).min(timeout / 2);
+    let deadline = start + timeout;
     let mut first_pass = true;
     while !pending.is_empty() && Instant::now() < deadline {
         if !first_pass {
@@ -1913,7 +2026,8 @@ fn fix_placement(
         }
         first_pass = false;
         let Ok(now) = hypr::clients() else { continue };
-        let placements = correspond(&pending, &seen, &now);
+        let defer = Instant::now() < title_settle_until;
+        let placements = correspond_with_options(&pending, &seen, &now, defer);
         let mut done = vec![false; pending.len()];
         for p in placements {
             match p {
@@ -3463,6 +3577,39 @@ mod tests {
             reposition,
             vec![(0, 0)],
             "foot on ws 1 should be moved to ws 2; firefox already in place"
+        );
+    }
+
+    #[test]
+    fn correspond_defers_ambiguous_transient_chrome_titles() {
+        let p = [
+            pend("google-chrome", "Docs - Google Chrome", 3, "3"),
+            pend("google-chrome", "Mail - Google Chrome", 11, "11"),
+        ];
+        // While tabs are still loading ("New Tab - Google Chrome"), defer
+        // falling back to arbitrary order so we don't swap WS 3 and WS 11.
+        let loading = [client("0xa", "google-chrome", "New Tab - Google Chrome", 1, "1")];
+        assert!(correspond_with_options(&p, &[], &loading, true).is_empty());
+
+        // Once the real title loads, exact title match places it on WS 11.
+        let loaded = [client("0xa", "google-chrome", "Mail - Google Chrome", 1, "1")];
+        assert_eq!(
+            correspond_with_options(&p, &[], &loaded, true),
+            vec![Placement::Move {
+                pending: 1,
+                address: "0xa".into(),
+                workspace: "11".into(),
+            }]
+        );
+
+        // After the settle window expires (defer=false), unmatched titles still place.
+        assert_eq!(
+            correspond_with_options(&p, &[], &loading, false),
+            vec![Placement::Move {
+                pending: 0,
+                address: "0xa".into(),
+                workspace: "3".into(),
+            }]
         );
     }
 }

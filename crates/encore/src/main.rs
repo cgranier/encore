@@ -1,6 +1,9 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use encore::{capture, config, guard, hypr, quit, restore, store, watch};
+use std::io::{BufRead, BufReader};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 #[derive(Parser)]
@@ -557,39 +560,54 @@ fn watch(debounce: Duration) -> Result<()> {
         encore::model::monitor_profile_key_from_names(ms.iter().map(|m| m.name.as_str()))
     });
     let mut mon_tracker = watch::MonitorTracker::new(initial_mon_key, Duration::from_secs(3));
+    let sleep_rx = spawn_sleep_monitor();
+    let mut sleeping = false;
+    let mut wake_reflow_at: Option<Instant> = None;
     let mut events = hypr::Events::connect(w.next_deadline(now))
         .context("subscribing to Hyprland events")?;
     while let Some(ev) = events.next() {
         let ev = ev?;
         let now = Instant::now();
-        w.event(now, &ev.name);
-        mon_tracker.on_event(now, &ev.name);
-        if mon_tracker.due(now) && !ending() && guard::restore_status() != guard::RestoreStatus::Active {
+        while let Ok(entering_sleep) = sleep_rx.try_recv() {
+            if entering_sleep {
+                sleeping = true;
+                wake_reflow_at = None;
+                eprintln!("encore: system suspending; pausing autosave until wake");
+                if !ending() && guard::restore_status() != guard::RestoreStatus::Active {
+                    autosave(&mut w, &ending);
+                }
+            } else {
+                sleeping = false;
+                wake_reflow_at = Some(now + Duration::from_secs(4));
+                eprintln!("encore: system resumed from sleep; scheduling workspace reflow");
+            }
+        }
+        if !sleeping {
+            w.event(now, &ev.name);
+            mon_tracker.on_event(now, &ev.name);
+        }
+        if !sleeping
+            && wake_reflow_at.is_some_and(|t| now >= t)
+            && !ending()
+            && guard::restore_status() != guard::RestoreStatus::Active
+        {
+            wake_reflow_at = None;
+            reflow_for_current_monitors("wake from sleep");
+        }
+        if !sleeping
+            && mon_tracker.due(now)
+            && !ending()
+            && guard::restore_status() != guard::RestoreStatus::Active
+        {
             let new_key = hypr::monitors().ok().and_then(|ms| {
                 encore::model::monitor_profile_key_from_names(ms.iter().map(|m| m.name.as_str()))
             });
             if let Some(key) = mon_tracker.settle_key(new_key) {
-                let cfg = config::Config::load().unwrap_or_default();
-                if cfg.auto_monitor_profiles {
-                    if let Some(prof_name) = store::profile_layout_name(&key) {
-                        if let Ok(prof_layout) = store::load(&prof_name) {
-                            match restore::reflow_to_layout(&prof_layout) {
-                                Ok(rep) if !rep.moved.is_empty() => eprintln!(
-                                    "encore: monitor profile `{key}` active; reflowed {} window(s)",
-                                    rep.moved.len()
-                                ),
-                                Ok(_) => {}
-                                Err(e) => eprintln!(
-                                    "encore: monitor profile reflow for `{key}` failed: {e:#}"
-                                ),
-                            }
-                        }
-                    }
-                }
+                reflow_for_profile_key(&key, "monitor topology change");
             }
         }
         let was_ending = w.ending();
-        let due = w.poll_session(now, ending, guard::restore_status);
+        let due = !sleeping && w.poll_session(now, ending, guard::restore_status);
         if w.ending() != was_ending {
             if w.ending() {
                 eprintln!("encore: the session is ending (prepare-exit); not saving");
@@ -605,11 +623,100 @@ fn watch(debounce: Duration) -> Result<()> {
         if let Some(md) = mon_tracker.next_deadline(now2) {
             next = next.min(md.max(Duration::from_millis(100)));
         }
+        if let Some(wt) = wake_reflow_at {
+            next = next.min(wt.saturating_duration_since(now2).max(Duration::from_millis(100)));
+        }
+        if sleeping {
+            next = next.min(Duration::from_secs(2));
+        }
         let _ = events.set_timeout(next);
     }
     // The socket closed: Hyprland is exiting (logout, crash). Windows may be
     // half closed by now, so deliberately do not write.
     Ok(())
+}
+
+/// Spawn a lightweight background thread monitoring systemd-logind's
+/// `PrepareForSleep(bool)` signal via `gdbus` (falling back to `dbus-monitor`).
+/// Sends `true` on suspend and `false` on wake; silently idles if neither
+/// tool is installed.
+fn spawn_sleep_monitor() -> mpsc::Receiver<bool> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let child = Command::new("gdbus")
+            .args([
+                "monitor",
+                "--system",
+                "--dest",
+                "org.freedesktop.login1",
+                "--object-path",
+                "/org/freedesktop/login1",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .or_else(|_| {
+                Command::new("dbus-monitor")
+                    .args([
+                        "--system",
+                        "type='signal',interface='org.freedesktop.login1.Manager',member='PrepareForSleep'",
+                    ])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+            });
+        let Ok(mut child) = child else { return };
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            return;
+        };
+        let reader = BufReader::new(stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            if let Some(entering_sleep) = watch::parse_prepare_for_sleep(&line) {
+                if tx.send(entering_sleep).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    });
+    rx
+}
+
+fn reflow_for_current_monitors(reason: &str) {
+    let Some(key) = hypr::monitors().ok().and_then(|ms| {
+        encore::model::monitor_profile_key_from_names(ms.iter().map(|m| m.name.as_str()))
+    }) else {
+        return;
+    };
+    reflow_for_profile_key(&key, reason);
+}
+
+fn reflow_for_profile_key(key: &str, reason: &str) {
+    let cfg = config::Config::load().unwrap_or_default();
+    if !cfg.auto_monitor_profiles {
+        return;
+    }
+    let layout = store::profile_layout_name(key)
+        .and_then(|name| store::load(&name).ok())
+        .or_else(|| {
+            store::load(store::AUTO).ok().filter(|l| {
+                encore::model::monitor_profile_key(&l.monitors).as_deref() == Some(key)
+            })
+        });
+    let Some(prof_layout) = layout else {
+        return;
+    };
+    match restore::reflow_to_layout(&prof_layout) {
+        Ok(rep) if !rep.moved.is_empty() || !rep.arranged.is_empty() => eprintln!(
+            "encore: {reason} (`{key}`); moved {} window(s), arranged {} item(s)",
+            rep.moved.len(),
+            rep.arranged.len()
+        ),
+        Ok(_) => {}
+        Err(e) => eprintln!("encore: reflow after {reason} (`{key}`) failed: {e:#}"),
+    }
 }
 
 /// Take a snapshot and write it to `last` if the watch rules allow.

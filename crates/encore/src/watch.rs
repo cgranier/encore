@@ -68,6 +68,28 @@ pub fn is_monitor_event(event: &str) -> bool {
     )
 }
 
+/// Parse a line from `gdbus monitor` or `dbus-monitor` watching
+/// `org.freedesktop.login1.Manager.PrepareForSleep`.
+/// Returns `Some(true)` when entering sleep, `Some(false)` when waking up.
+pub fn parse_prepare_for_sleep(line: &str) -> Option<bool> {
+    if line.contains("PrepareForSleep") {
+        if line.contains("(true") || line.contains("true,") {
+            return Some(true);
+        }
+        if line.contains("(false") || line.contains("false,") {
+            return Some(false);
+        }
+    }
+    let trimmed = line.trim();
+    if trimmed == "boolean true" {
+        return Some(true);
+    }
+    if trimmed == "boolean false" {
+        return Some(false);
+    }
+    None
+}
+
 /// Debounced monitor-topology tracker used by `encore watch` so docking or
 /// undocking a multi-monitor setup settles before checking for a saved
 /// `profile-<monitors>` layout to reflow into.
@@ -859,5 +881,24 @@ mod tests {
             mt.settle_key(Some("DP-1_eDP-1".into())).as_deref(),
             Some("DP-1_eDP-1")
         );
+    }
+
+    #[test]
+    fn parses_prepare_for_sleep_signals() {
+        assert_eq!(
+            parse_prepare_for_sleep(
+                "/org/freedesktop/login1: org.freedesktop.login1.Manager.PrepareForSleep (true,)"
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            parse_prepare_for_sleep(
+                "/org/freedesktop/login1: org.freedesktop.login1.Manager.PrepareForSleep (false,)"
+            ),
+            Some(false)
+        );
+        assert_eq!(parse_prepare_for_sleep("   boolean true"), Some(true));
+        assert_eq!(parse_prepare_for_sleep("   boolean false"), Some(false));
+        assert_eq!(parse_prepare_for_sleep("Monitoring signals..."), None);
     }
 }

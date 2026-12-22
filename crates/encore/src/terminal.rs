@@ -250,6 +250,30 @@ pub fn relaunch_argv(
         };
         options.clear();
     }
+    // Ghostty's `gtk-single-instance=true` (whether passed on CLI or set in
+    // `~/.config/ghostty/config`) hands off over D-Bus, ignoring per-window
+    // `--working-directory` and bypassing Hyprland's inline exec workspace rules.
+    // Force a dedicated instance on restore so every window honors its saved
+    // cwd, command, and target workspace/monitor.
+    if kind == TerminalKind::Ghostty {
+        let mut stripped = Vec::with_capacity(options.len());
+        let mut i = 0;
+        while i < options.len() {
+            let o = options[i].as_str();
+            if o == "--gtk-single-instance" {
+                i += 2;
+                continue;
+            }
+            if o.starts_with("--gtk-single-instance=") {
+                i += 1;
+                continue;
+            }
+            stripped.push(options[i].clone());
+            i += 1;
+        }
+        options = stripped;
+        options.push("--gtk-single-instance=false".into());
+    }
     let mut out = vec![program];
     if kind == TerminalKind::WezTerm
         && !options.iter().any(|o| o == "start")
@@ -474,26 +498,57 @@ fn tilde(path: &str, home: Option<&str>) -> Option<String> {
     }
 }
 
+fn title_matches_home(title: &str) -> bool {
+    let t = title.trim();
+    t == "~"
+        || t.ends_with(":~")
+        || t.ends_with(": ~")
+        || t.ends_with(" ~")
+        || t.ends_with(" — ~")
+}
+
 /// Pick the shell that belongs to a window. A terminal process with a single
 /// shell is unambiguous. When one process hosts several windows (kitty
-/// `--single-instance`, ghostty, a foot server), fall back to the window title:
-/// the one shell whose directory or foreground program name appears in it.
+/// `--single-instance`, ghostty `gtk-single-instance=true`, a foot server),
+/// fall back to the window title: the one shell whose directory or foreground
+/// program name appears in it.
 pub fn pick_shell<'a>(
     shells: &[&'a Proc],
     title: &str,
     foregrounds: &[Option<&Proc>],
     home: Option<&str>,
 ) -> Option<&'a Proc> {
+    pick_shell_excluding(shells, title, foregrounds, home, None)
+}
+
+/// Like [`pick_shell`], skipping shell PIDs already claimed by earlier windows
+/// of the same shared-PID terminal process, and falling back to the next
+/// unclaimed shell when custom/pathless titles prevent title disambiguation.
+pub fn pick_shell_excluding<'a>(
+    shells: &[&'a Proc],
+    title: &str,
+    foregrounds: &[Option<&Proc>],
+    home: Option<&str>,
+    claimed: Option<&std::collections::HashSet<i32>>,
+) -> Option<&'a Proc> {
     if shells.len() == 1 {
         return Some(shells[0]);
     }
+    let is_claimed = |p: &Proc| claimed.is_some_and(|set| set.contains(&p.stat.pid));
     let matches: Vec<&Proc> = shells
         .iter()
         .zip(foregrounds.iter().chain(std::iter::repeat(&None)))
+        .filter(|(shell, _)| !is_claimed(shell))
         .filter(|(shell, fg)| {
             let by_dir = shell.cwd.as_deref().is_some_and(|cwd| {
                 title.contains(cwd)
-                    || tilde(cwd, home).is_some_and(|t| t != "~" && title.contains(&t))
+                    || tilde(cwd, home).is_some_and(|t| {
+                        if t == "~" {
+                            title_matches_home(title)
+                        } else {
+                            title.contains(&t)
+                        }
+                    })
             });
             let by_fg = fg.is_some_and(|fg| {
                 let name = fg.name();
@@ -514,6 +569,14 @@ pub fn pick_shell<'a>(
         [first, rest @ ..] if first.cwd.is_some() && rest.iter().all(|s| s.cwd == first.cwd) => {
             Some(first)
         }
+        // When tracking claimed shells across windows of a single-instance
+        // terminal and custom titles hide paths, assign the next unclaimed
+        // shell in PID order rather than dropping every window's cwd.
+        [] if claimed.is_some() => shells
+            .iter()
+            .copied()
+            .filter(|s| !is_claimed(s))
+            .min_by_key(|s| s.stat.pid),
         _ => None,
     }
 }
@@ -713,13 +776,19 @@ mod tests {
         assert_eq!(
             relaunch_argv(
                 TerminalKind::Ghostty,
-                &v(&["ghostty", "--working-directory=/old", "--font-size=12"]),
+                &v(&[
+                    "ghostty",
+                    "--gtk-single-instance=true",
+                    "--working-directory=/old",
+                    "--font-size=12"
+                ]),
                 Some("/w"),
                 Some(&v(&["nvim"])),
             ),
             v(&[
                 "ghostty",
                 "--font-size=12",
+                "--gtk-single-instance=false",
                 "--working-directory=/w",
                 "-e",
                 "nvim"
@@ -732,7 +801,13 @@ mod tests {
                 Some("/w"),
                 Some(&v(&["nvim"]))
             ),
-            v(&["ghostty", "--working-directory=/w", "-e", "top"])
+            v(&[
+                "ghostty",
+                "--gtk-single-instance=false",
+                "--working-directory=/w",
+                "-e",
+                "top"
+            ])
         );
     }
 
@@ -920,6 +995,57 @@ mod tests {
         assert_eq!(
             pick_shell(&[&a], "whatever", &[], home).map(|p| p.stat.pid),
             Some(10)
+        );
+    }
+
+    #[test]
+    fn shared_terminal_home_matching_and_claimed_dedup() {
+        assert!(title_matches_home("~"));
+        assert!(title_matches_home("u@host:~"));
+        assert!(title_matches_home("u@host: ~"));
+        assert!(title_matches_home("zsh ~"));
+        assert!(title_matches_home("Ghostty — ~"));
+        assert!(!title_matches_home("~/Projects/encore"));
+        assert!(!title_matches_home("u@host:~/Projects/encore"));
+
+        let s_home = proc(10, "bash", &["bash"], "/home/u", 1, 10, 10, 10);
+        let s_work = proc(
+            11,
+            "bash",
+            &["bash"],
+            "/home/u/Projects/encore",
+            2,
+            11,
+            11,
+            11,
+        );
+        let all = vec![&s_home, &s_work];
+        let fgs = vec![None, None];
+        let home = Some("/home/u");
+
+        // Home `~` must not falsely match `~/Projects/encore`.
+        assert_eq!(
+            pick_shell(&all, "~/Projects/encore", &fgs, home).map(|p| p.stat.pid),
+            Some(11)
+        );
+        assert_eq!(
+            pick_shell(&all, "u@host:~", &fgs, home).map(|p| p.stat.pid),
+            Some(10)
+        );
+
+        // Claimed-shell tracking disambiguates pathless/custom titles across windows.
+        let mut claimed = std::collections::HashSet::new();
+        let first = pick_shell_excluding(&all, "Ghostty", &fgs, home, Some(&claimed))
+            .map(|p| p.stat.pid);
+        assert_eq!(first, Some(10));
+        claimed.insert(first.unwrap());
+        let second = pick_shell_excluding(&all, "Ghostty", &fgs, home, Some(&claimed))
+            .map(|p| p.stat.pid);
+        assert_eq!(second, Some(11));
+        claimed.insert(second.unwrap());
+        assert_eq!(
+            pick_shell_excluding(&all, "Ghostty", &fgs, home, Some(&claimed)),
+            None
         );
     }
 }
