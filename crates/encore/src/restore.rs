@@ -1018,6 +1018,16 @@ pub fn restore_with_progress(
 /// into `live` to close gracefully, and `reposition_pairs` are
 /// `(entry_index, live_index)` pairs of kept windows that should be moved to
 /// their saved workspace/state.
+fn floating_geometry_differs(w: &WindowEntry, c: &Client) -> bool {
+    if !w.floating || !c.floating {
+        return false;
+    }
+    (c.at[0] - w.at[0]).abs() > 4
+        || (c.at[1] - w.at[1]).abs() > 4
+        || (c.size[0] - w.size[0]).abs() > 4
+        || (c.size[1] - w.size[1]).abs() > 4
+}
+
 pub fn plan_switch_actions(
     layout: &Layout,
     live: &[Client],
@@ -1040,7 +1050,7 @@ pub fn plan_switch_actions(
             let wrong_ws = !same_workspace(w, c.workspace.id, &c.workspace.name);
             let wrong_state =
                 c.floating != w.floating || c.pinned != w.pinned || c.fullscreen != w.fullscreen;
-            if wrong_ws || wrong_state {
+            if wrong_ws || wrong_state || floating_geometry_differs(w, c) {
                 reposition.push((entry_idx, live_idx));
             }
         }
@@ -1461,7 +1471,7 @@ pub fn reflow_to_layout(layout: &Layout) -> Result<Report> {
         let wrong_mon = !w.monitor.is_empty() && cur_mon != w.monitor;
         let wrong_state =
             c.floating != w.floating || c.pinned != w.pinned || c.fullscreen != w.fullscreen;
-        if wrong_ws || wrong_mon || wrong_state {
+        if wrong_ws || wrong_mon || wrong_state || floating_geometry_differs(w, c) {
             let mut effects =
                 effects_for(w, &layout.monitors, connected.as_deref()).unwrap_or_default();
             clamp_floating_effects(&mut effects, w, &live_monitors);

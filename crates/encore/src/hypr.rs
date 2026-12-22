@@ -150,12 +150,26 @@ fn apply_window_state_lua(
     let sel = lua_string(&format!("address:{address}"));
     let missing = lua_string(&format!("window {address} is gone"));
     let mut lua = format!(
-        "local w = hl.get_window({sel}) if w == nil then error({missing}, 0) end {}",
-        dispatch_lua(&format!(
-            "hl.dsp.window.move({{ workspace = {}, follow = false, window = w }})",
-            lua_string(workspace)
-        ))
+        "local w = hl.get_window({sel}) if w == nil then error({missing}, 0) end"
     );
+    // Clear active fullscreen/maximize before changing float/workspace state so
+    // Hyprland accepts the geometry and tiling transitions cleanly.
+    if fullscreen == 0 {
+        lua.push_str(
+            " if (w.fullscreen or 0) == 1 then pcall(function() hl.dispatch(hl.dsp.window.fullscreen({ mode = \"maximized\", action = \"unset\", window = w })) end) elseif (w.fullscreen or 0) ~= 0 then pcall(function() hl.dispatch(hl.dsp.window.fullscreen({ mode = \"fullscreen\", action = \"unset\", window = w })) end) end",
+        );
+    }
+    // Unpin before unfloating: pinned windows in Hyprland must remain floating.
+    if !pinned {
+        lua.push_str(
+            " if w.pinned then pcall(function() hl.dispatch(hl.dsp.window.pin({ action = \"disable\", window = w })) end) end",
+        );
+    }
+    lua.push(' ');
+    lua.push_str(&dispatch_lua(&format!(
+        "hl.dsp.window.move({{ workspace = {}, follow = false, window = w }})",
+        lua_string(workspace)
+    )));
     if floating {
         lua.push_str(" pcall(function() hl.dispatch(hl.dsp.window.float({ action = \"enable\", window = w })) end)");
         if let Some((w, h)) = size {
@@ -172,9 +186,15 @@ fn apply_window_state_lua(
         } else if center {
             lua.push_str(" pcall(function() hl.dispatch(hl.dsp.window.center({ window = w })) end)");
         }
+    } else {
+        lua.push_str(
+            " if w.floating then pcall(function() hl.dispatch(hl.dsp.window.float({ action = \"disable\", window = w })) end) end",
+        );
     }
     if pinned {
-        lua.push_str(" pcall(function() hl.dispatch(hl.dsp.window.pin({ action = \"enable\", window = w })) end)");
+        lua.push_str(
+            " if not w.pinned then pcall(function() hl.dispatch(hl.dsp.window.pin({ action = \"enable\", window = w })) end) end",
+        );
     }
     match fullscreen {
         1 => lua.push_str(
@@ -1187,5 +1207,31 @@ mod tests {
         assert_eq!(m.active_workspace.id, 2);
         assert_eq!(m.special_workspace.id, 0);
         assert_eq!(m.special_workspace.name, "");
+    }
+
+    #[test]
+    fn apply_window_state_is_symmetric_for_tiled_and_floating() {
+        let tiled = apply_window_state_lua("0xabc", "2", false, None, None, false, false, 0);
+        assert!(tiled.contains("hl.dsp.window.fullscreen({ mode = \"maximized\", action = \"unset\""));
+        assert!(tiled.contains("hl.dsp.window.pin({ action = \"disable\""));
+        assert!(tiled.contains("hl.dsp.window.float({ action = \"disable\""));
+        // Unpin must happen before unfloat.
+        assert!(tiled.find("window.pin").unwrap() < tiled.find("window.float").unwrap());
+
+        let floating = apply_window_state_lua(
+            "0xabc",
+            "3",
+            true,
+            Some((900, 600)),
+            Some((120, 80)),
+            false,
+            true,
+            1,
+        );
+        assert!(floating.contains("hl.dsp.window.float({ action = \"enable\""));
+        assert!(floating.contains("hl.dsp.window.resize({ x = 900, y = 600"));
+        assert!(floating.contains("hl.dsp.window.move({ x = 120, y = 80"));
+        assert!(floating.contains("hl.dsp.window.pin({ action = \"enable\""));
+        assert!(floating.contains("hl.dsp.window.fullscreen({ mode = \"maximized\", action = \"set\""));
     }
 }
