@@ -14,6 +14,8 @@
 *.layout.json
 *.png
 *.gif
+!docs/images/*.png
+!docs/images/*.gif
 
 # Editors and tooling
 .idea/

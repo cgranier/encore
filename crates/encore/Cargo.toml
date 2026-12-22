@@ -2,7 +2,7 @@
 name = "encore"
 description = "Session save and restore for Hyprland on Omarchy"
 version.workspace = true
-edition = "2021"
+edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
