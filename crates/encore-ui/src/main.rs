@@ -1934,6 +1934,43 @@ impl Manager {
         let sx = (inner_w - 2.0 * pad) / mw;
         let sy = (inner_h - 2.0 * pad) / mh;
 
+        // In Hyprland `scrolling` workspaces, windows live on a horizontal
+        // strip wider than the monitor, so off-screen windows have `at[0] < mx`
+        // or `at[0] >= mx + mw`. Clamping them into monitor bounds would stack
+        // them on top of each other — instead, lay non-floating scrolling
+        // windows out as a clean proportional horizontal column strip.
+        let is_scrolling = layout_mode == "scrolling";
+        let mut scroll_rects: HashMap<usize, (f32, f32, f32, f32)> = HashMap::new();
+        if is_scrolling {
+            let mut cols: Vec<(usize, &WindowEntry)> = windows
+                .iter()
+                .copied()
+                .filter(|(_, w)| !w.floating)
+                .collect();
+            cols.sort_by_key(|(i, w)| (w.at[0], *i));
+            if !cols.is_empty() {
+                let col_gap: f32 = 2.0;
+                let avail_w =
+                    (inner_w - 2.0 * pad - col_gap * (cols.len() as f32 - 1.0)).max(12.0);
+                let total_weight: f32 = cols
+                    .iter()
+                    .map(|(_, w)| (w.size[0].max(100)) as f32)
+                    .sum();
+                let mut cur_x = pad;
+                let col_h = (inner_h - 2.0 * pad).max(12.0);
+                for (k, (idx, w)) in cols.iter().enumerate() {
+                    let share = (w.size[0].max(100) as f32) / total_weight.max(1.0);
+                    let cw = if k + 1 == cols.len() {
+                        (inner_w - pad - cur_x).max(10.0)
+                    } else {
+                        (avail_w * share).max(10.0)
+                    };
+                    scroll_rects.insert(*idx, (cur_x, pad, cw, col_h));
+                    cur_x += cw + col_gap;
+                }
+            }
+        }
+
         let drop_ws_name = ws_target_name.clone();
         let drop_mon_name = mon_target_name.clone();
         div()
@@ -1985,12 +2022,20 @@ impl Manager {
                     .border_color(t.hairline())
                     .overflow_hidden()
                     .children(windows.iter().map(|&(i, w)| {
-                        let rx = (pad + (w.at[0] as f32 - mx) * sx)
-                            .clamp(pad, inner_w - pad - 8.0);
-                        let ry = (pad + (w.at[1] as f32 - my) * sy)
-                            .clamp(pad, inner_h - pad - 8.0);
-                        let rw = ((w.size[0] as f32) * sx).clamp(8.0, inner_w - pad - rx);
-                        let rh = ((w.size[1] as f32) * sy).clamp(8.0, inner_h - pad - ry);
+                        let (rx, ry, rw, rh) =
+                            if let Some(&rect) = scroll_rects.get(&i) {
+                                rect
+                            } else {
+                                let rx = (pad + (w.at[0] as f32 - mx) * sx)
+                                    .clamp(pad, inner_w - pad - 8.0);
+                                let ry = (pad + (w.at[1] as f32 - my) * sy)
+                                    .clamp(pad, inner_h - pad - 8.0);
+                                let rw =
+                                    ((w.size[0] as f32) * sx).clamp(8.0, inner_w - pad - rx);
+                                let rh =
+                                    ((w.size[1] as f32) * sy).clamp(8.0, inner_h - pad - ry);
+                                (rx, ry, rw, rh)
+                            };
                         let resolved = self.icon_catalog.resolve_window(w);
                         let cat_color = resolved.visual.color(t);
                         let is_open = live_match.get(i).copied().flatten().is_some();
@@ -2301,130 +2346,6 @@ impl Manager {
                                     .text_color(t.fg_dim)
                                     .child(format!("Saved {saved} · {monitors}")),
                             ),
-                    )
-                    // Pre-switch diff preview banner ("Closes N · Keeps M · Launches K")
-                    .when(
-                        self.confirm_switch.as_deref() == Some(layout.name.as_str()),
-                        |d| {
-                            let preview =
-                                restore::preview_switch(layout, &self.live_clients, &self.config);
-                            let summarize = |items: &[String]| -> String {
-                                if items.len() <= 4 {
-                                    items.join(", ")
-                                } else {
-                                    format!(
-                                        "{}, +{} more",
-                                        items[..4].join(", "),
-                                        items.len() - 4
-                                    )
-                                }
-                            };
-                            d.child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .p_3()
-                                    .rounded_md()
-                                    .bg(t.tint(t.accent, 0.12))
-                                    .border_1()
-                                    .border_color(t.tint(t.accent, 0.55))
-                                    .flex()
-                                    .flex_col()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(t.fg_bright)
-                                                    .child(format!(
-                                                        "Switch to `{}`?",
-                                                        layout.name
-                                                    )),
-                                            )
-                                            .child(tinted_pill(
-                                                format!("Closes {}", preview.close.len()),
-                                                if preview.close.is_empty() {
-                                                    t.fg_dim
-                                                } else {
-                                                    t.red
-                                                },
-                                                t,
-                                            ))
-                                            .child(tinted_pill(
-                                                format!("Keeps {}", preview.keep.len()),
-                                                t.green,
-                                                t,
-                                            ))
-                                            .child(tinted_pill(
-                                                format!("Launches {}", preview.launch.len()),
-                                                t.accent,
-                                                t,
-                                            )),
-                                    )
-                                    .when(!preview.close.is_empty(), |d| {
-                                        d.child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(t.red)
-                                                .child(format!(
-                                                    "Closes: {}",
-                                                    summarize(&preview.close)
-                                                )),
-                                        )
-                                    })
-                                    .when(!preview.launch.is_empty(), |d| {
-                                        d.child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(t.fg)
-                                                .child(format!(
-                                                    "Launches: {}",
-                                                    summarize(&preview.launch)
-                                                )),
-                                        )
-                                    })
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .pt_1()
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .text_xs()
-                                                    .text_color(t.fg_dim)
-                                                    .child("Current session is saved to `previous` for 1-click rollback."),
-                                            )
-                                            .child(button(
-                                                "cancel-switch",
-                                                "Cancel",
-                                                t,
-                                                false,
-                                                false,
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.confirm_switch = None;
-                                                    cx.notify();
-                                                }),
-                                            ))
-                                            .child(button(
-                                                "confirm-switch",
-                                                "Confirm Switch",
-                                                t,
-                                                true,
-                                                false,
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.confirm_switch_now(cx)
-                                                }),
-                                            )),
-                                    ),
-                            )
-                        },
                     )
                     // Streaming restore progress banner
                     .when_some(self.restore_progress.as_ref(), |d, msg| {
@@ -4387,13 +4308,136 @@ impl Manager {
         };
         let switch_disabled = self.restoring || dirty || !has_selection;
 
+        let switch_pending = current.filter(|l| {
+            self.confirm_switch.as_deref() == Some(l.name.as_str()) && !self.restoring
+        });
+
         div()
             .w_full()
             .flex()
             .flex_col()
             .bg(t.bg_dark)
             .border_t_1()
-            .border_color(t.hairline())
+            .border_color(if switch_pending.is_some() {
+                t.accent
+            } else {
+                t.hairline()
+            })
+            // Docked pre-switch confirmation strip right above the action bar
+            // (never scrolled out of view).
+            .when_some(switch_pending, |d, layout| {
+                let preview =
+                    restore::preview_switch(layout, &self.live_clients, &self.config);
+                let summarize = |items: &[String]| -> String {
+                    if items.len() <= 4 {
+                        items.join(", ")
+                    } else {
+                        format!(
+                            "{}, +{} more",
+                            items[..4].join(", "),
+                            items.len() - 4
+                        )
+                    }
+                };
+                d.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .px_4()
+                        .py_3()
+                        .bg(t.tint(t.accent, 0.14))
+                        .border_b_1()
+                        .border_color(t.tint(t.accent, 0.45))
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(t.fg_bright)
+                                        .child(format!(
+                                            "Confirm switch to `{}`",
+                                            layout.name
+                                        )),
+                                )
+                                .child(tinted_pill(
+                                    format!("Closes {}", preview.close.len()),
+                                    if preview.close.is_empty() {
+                                        t.fg_dim
+                                    } else {
+                                        t.red
+                                    },
+                                    t,
+                                ))
+                                .child(tinted_pill(
+                                    format!("Keeps {}", preview.keep.len()),
+                                    t.green,
+                                    t,
+                                ))
+                                .child(tinted_pill(
+                                    format!("Launches {}", preview.launch.len()),
+                                    t.accent,
+                                    t,
+                                ))
+                                .child(button(
+                                    "cancel-switch",
+                                    "Cancel",
+                                    t,
+                                    false,
+                                    false,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.confirm_switch = None;
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(button(
+                                    "confirm-switch",
+                                    "Confirm Switch",
+                                    t,
+                                    true,
+                                    false,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.confirm_switch_now(cx)
+                                    }),
+                                )),
+                        )
+                        .when(!preview.close.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(t.red)
+                                    .child(format!(
+                                        "Will close: {}",
+                                        summarize(&preview.close)
+                                    )),
+                            )
+                        })
+                        .when(!preview.launch.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(t.fg)
+                                    .child(format!(
+                                        "Will launch: {}",
+                                        summarize(&preview.launch)
+                                    )),
+                            )
+                        })
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(t.fg_dim)
+                                .child("Your current session is saved to `previous` first for 1-click rollback."),
+                        ),
+                )
+            })
             .child(
                 div()
                     .w_full()

@@ -133,13 +133,27 @@ impl Draft {
         if w.workspace_id == ws_id && w.workspace_name == ws_name && !mon_changed {
             return false;
         }
-        w.workspace_id = ws_id;
-        w.workspace_name = ws_name.to_string();
-        if let Some(m) = monitor.filter(|m| !m.is_empty()) {
-            w.monitor = m.to_string();
+        // Inherit the target workspace's tiled layout (e.g. `scrolling` vs
+        // `dwindle`) when moving into an existing workspace.
+        let target_layout = self
+            .edited
+            .windows
+            .iter()
+            .enumerate()
+            .filter(|(idx, other)| *idx != i && other.workspace_id == ws_id)
+            .find_map(|(_, other)| other.tiled_layout.clone());
+        if let Some(w) = self.edited.windows.get_mut(i) {
+            w.workspace_id = ws_id;
+            w.workspace_name = ws_name.to_string();
+            if let Some(m) = monitor.filter(|m| !m.is_empty()) {
+                w.monitor = m.to_string();
+            }
+            if let Some(tl) = target_layout {
+                w.tiled_layout = Some(tl);
+            }
         }
-        let target_mon = w.monitor.clone();
-        let is_floating = w.floating;
+        let target_mon = self.edited.windows[i].monitor.clone();
+        let is_floating = self.edited.windows[i].floating;
 
         let bounds_for =
             |monitors: &[encore::model::MonitorInfo], name: &str| -> (i32, i32, i32, i32) {
@@ -205,12 +219,36 @@ impl Draft {
         let (mx, my, mw, mh) = bounds_for(&self.edited.monitors, mon_name);
         let pad = 8;
         let gap = 8;
-        let mut rx = mx + pad;
-        let mut ry = my + 32;
-        let mut rw = (mw - 2 * pad).max(100);
-        let mut rh = (mh - 32 - pad).max(100);
+        let rx0 = mx + pad;
+        let ry0 = my + 32;
+        let rw0 = (mw - 2 * pad).max(100);
+        let rh0 = (mh - 32 - pad).max(100);
+
+        let is_scrolling = idxs.iter().any(|&idx| {
+            self.edited
+                .windows
+                .get(idx)
+                .and_then(|w| w.tiled_layout.as_deref())
+                == Some("scrolling")
+        });
 
         let n = idxs.len();
+        if is_scrolling {
+            // Horizontal column strip: every window is full-height side-by-side.
+            let col_w = ((rw0 - gap * (n as i32 - 1).max(0)) / (n as i32).max(1)).max(120);
+            for (pos, &win_idx) in idxs.iter().enumerate() {
+                if let Some(w) = self.edited.windows.get_mut(win_idx) {
+                    w.at = [rx0 + pos as i32 * (col_w + gap), ry0];
+                    w.size = [col_w, rh0];
+                }
+            }
+            return;
+        }
+
+        let mut rx = rx0;
+        let mut ry = ry0;
+        let mut rw = rw0;
+        let mut rh = rh0;
         for (pos, &win_idx) in idxs.iter().enumerate() {
             let last = pos + 1 == n;
             let (wx, wy, ww, wh) = if last {
@@ -617,5 +655,27 @@ mod tests {
         assert_eq!(right.monitor, "eDP-1");
         assert!(left.size[0] >= 700 && right.size[0] >= 700);
         assert!(right.at[0] > left.at[0] && right.at[0] + right.size[0] <= 1500);
+
+        // Moving into a scrolling workspace inherits `scrolling` and lays out
+        // full-height horizontal columns instead of a 2D dwindle split.
+        let mut sl = layout("scroll");
+        sl.windows[0].workspace_id = 12;
+        sl.windows[0].workspace_name = "12".into();
+        sl.windows[0].tiled_layout = Some("scrolling".into());
+        sl.windows[1].workspace_id = 1;
+        sl.windows[1].workspace_name = "1".into();
+        sl.windows[1].tiled_layout = Some("dwindle".into());
+        let mut third = sl.windows[0].clone();
+        third.class = "ghostty".into();
+        sl.windows.push(third);
+        let mut sd = Draft::new(sl);
+        assert!(sd.move_to_workspace(1, 12, "12", None));
+        assert_eq!(sd.edited.windows[1].tiled_layout.as_deref(), Some("scrolling"));
+        // All 3 windows share the same y & full height, laid out left-to-right.
+        assert_eq!(sd.edited.windows[0].at[1], sd.edited.windows[1].at[1]);
+        assert_eq!(sd.edited.windows[1].at[1], sd.edited.windows[2].at[1]);
+        assert_eq!(sd.edited.windows[0].size[1], sd.edited.windows[2].size[1]);
+        assert!(sd.edited.windows[0].at[0] < sd.edited.windows[1].at[0]);
+        assert!(sd.edited.windows[1].at[0] < sd.edited.windows[2].at[0]);
     }
 }
