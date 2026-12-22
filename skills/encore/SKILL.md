@@ -42,8 +42,10 @@ encore prepare-exit --dry-run
 - `encore save [name]` — save the current session (default: `last`).
 - `encore restore [name]` — launch missing windows from a layout (pass `--all` to relaunch even already-open classes; `--dry-run` to preview).
 - `encore switch <name>` — snapshot live session to `previous`, close unrelated windows, keep shared apps, and restore `<name>`. Use `encore switch previous` to roll back.
-- `encore list [--json]` / `encore status [--json]` / `encore doctor [--json]` / `encore show [name]` / `encore delete <name>`.
-- `encore-setup [--no-power-hooks]` — installs/updates the post-boot hook, `encore-watch.service`, `cgranier.encore` bar widget, floating `encore-ui` rule in `~/.config/hypr/hyprland.lua`, `omarchy-menu.jsonc` entries (with backup), and this agent skill.
+- `encore list [--json]` / `encore status [--json]` / `encore doctor [--fix] [--json]` / `encore show [name]` / `encore delete <name>`.
+- `encore check-update [--force]` / `encore update` — check GitHub Releases and 1-click self-update with SHA256 verification.
+- `encore agent [prompt...]` — launch the user's default coding agent with this skill.
+- `encore-setup [--no-power-hooks] [--uninstall]` — installs/updates (or cleanly removes) the post-boot hook, `encore-watch.service`, `cgranier.encore` bar widget, floating `encore-ui` rule in `~/.config/hypr/hyprland.lua`, `omarchy-menu.jsonc` entries (with backup), agent skill links, and initial `last` snapshot.
 
 ### `~/.config/encore/config.toml`
 All keys are optional (missing keys use safe built-in defaults). **Important:** Encore uses strict TOML parsing (`deny_unknown_fields`) — never invent keys. After editing, verify with `encore doctor`.
@@ -55,7 +57,7 @@ Valid keys and their built-in defaults:
 - `reattach_multiplexers = true` — automatically reattach `tmux` and `zellij` sessions in standalone terminals.
 - `restore_herdr_sessions = true` — capture active local Herdr (`hc`) panes, park `herdr-core` on `encore prepare-exit`, and resume idle panes on restore.
 - `ignore_classes = ["encore-ui", "org.omarchy.screensaver", "org.quickshell", ...]` — exact or trailing `*` globs skipped during capture (setting replaces the built-in list).
-- `ignore_titles = []` — exact or trailing `*` title globs skipped during capture.
+- `ignore_titles = ["Picture-in-Picture", "Open File*", "Save File*", ...]` — exact or trailing `*` title globs skipped during capture (setting replaces the built-in list).
 - `terminal_classes = [...]` — classes inspected for shell `cwd` and foreground processes (covers Ghostty, Foot, Kitty, Alacritty, WezTerm, Rio, Contour, Konsole by default).
 - `relaunch_foreground = []` — optional foreground CLI names to rerun in standalone terminals (not needed for `tmux`, `zellij`, or Herdr panes).
 - `capture_env = []` — extra process environment variables to preserve.

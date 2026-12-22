@@ -1,0 +1,16 @@
+post_install() {
+  cat <<'EOF'
+==> Encore installed.
+    Finish per-user setup (login restore hook, watcher, bar widget, and agent skill):
+      encore-setup
+    (Standalone Hyprland without Omarchy: systemctl --user enable --now encore-watch.service)
+EOF
+}
+
+post_upgrade() {
+  cat <<'EOF'
+==> Encore upgraded.
+    Refresh your bar widget, watcher, and skill links with:
+      encore-setup
+EOF
+}

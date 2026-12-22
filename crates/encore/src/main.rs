@@ -112,8 +112,12 @@ enum Cmd {
         json: bool,
     },
     /// Run a self-check of Hyprland IPC, watcher, sleep monitor, Omarchy hooks,
-    /// Herdr integration, and recent restore logs
+    /// browser tab restore, Herdr integration, and recent restore logs
     Doctor {
+        /// Automatically repair common issues (watcher, Omarchy integration,
+        /// stale temp files, initial snapshot, and closed browser settings)
+        #[arg(long)]
+        fix: bool,
         /// Output structured JSON
         #[arg(long)]
         json: bool,
@@ -350,21 +354,49 @@ fn main() -> Result<()> {
                 println!("layouts: {}", layouts.len());
             }
         }
-        Cmd::Doctor { json } => {
-            let rep = doctor::run();
-            if json {
-                println!("{}", serde_json::to_string_pretty(&rep)?);
-            } else {
-                println!("Encore v{} diagnostics", rep.version);
-                for c in &rep.checks {
-                    println!("  [{}] {}: {}", c.status.symbol(), c.name, c.detail);
-                    if let Some(hint) = &c.hint {
-                        println!("      -> {hint}");
+        Cmd::Doctor { fix, json } => {
+            if fix {
+                let res = doctor::fix();
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    if res.actions.is_empty() {
+                        println!("No automatic repairs needed.");
+                    } else {
+                        println!("Automatic repairs:");
+                        for a in &res.actions {
+                            let mark = if a.applied { "✓" } else { "!" };
+                            println!("  [{mark}] {}: {}", a.name, a.detail);
+                        }
+                        println!();
+                    }
+                    println!("Encore v{} diagnostics", res.report.version);
+                    for c in &res.report.checks {
+                        println!("  [{}] {}: {}", c.status.symbol(), c.name, c.detail);
+                        if let Some(hint) = &c.hint {
+                            println!("      -> {hint}");
+                        }
                     }
                 }
-            }
-            if rep.has_failures() {
-                std::process::exit(1);
+                if res.report.has_failures() {
+                    std::process::exit(1);
+                }
+            } else {
+                let rep = doctor::run();
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&rep)?);
+                } else {
+                    println!("Encore v{} diagnostics", rep.version);
+                    for c in &rep.checks {
+                        println!("  [{}] {}: {}", c.status.symbol(), c.name, c.detail);
+                        if let Some(hint) = &c.hint {
+                            println!("      -> {hint}");
+                        }
+                    }
+                }
+                if rep.has_failures() {
+                    std::process::exit(1);
+                }
             }
         }
         Cmd::CheckUpdate { force, json } => {

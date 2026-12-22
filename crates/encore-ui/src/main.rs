@@ -250,8 +250,8 @@ impl Manager {
             focus: cx.focus_handle(),
             _input_events: sub,
         };
-        m.load_layouts();
         m.refresh_live_state();
+        m.load_layouts();
         m
     }
 
@@ -281,7 +281,16 @@ impl Manager {
                         self.selected = self.selected.min(self.layouts.len().saturating_sub(1));
                     }
                 } else {
-                    self.selected = self.selected.min(self.layouts.len().saturating_sub(1));
+                    // On initial open, land on the active restored layout or the
+                    // live auto-saved `last` layout so everyday users immediately
+                    // see what is currently backed up for their next login.
+                    let preferred = self
+                        .active_restored
+                        .as_deref()
+                        .and_then(|n| self.layouts.iter().position(|l| l.name == n))
+                        .or_else(|| self.layouts.iter().position(|l| l.name == store::AUTO))
+                        .unwrap_or(0);
+                    self.selected = preferred.min(self.layouts.len().saturating_sub(1));
                 }
                 self.set_status(
                     format!(
@@ -899,6 +908,55 @@ impl Manager {
                 let _ = this.update(cx, |m, cx| {
                     m.doctor_report = Some(rep);
                     m.doctor_loading = false;
+                    cx.notify();
+                });
+                break;
+            }
+        })
+        .detach();
+    }
+
+    fn run_doctor_fix(&mut self, cx: &mut Context<Self>) {
+        if self.doctor_loading {
+            return;
+        }
+        self.doctor_loading = true;
+        self.set_status("Running automatic repairs…", true);
+        cx.notify();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(encore::doctor::fix());
+        });
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(100))
+                .await;
+            if let Ok(res) = rx.try_recv() {
+                let _ = this.update(cx, |m, cx| {
+                    let applied = res.actions.iter().filter(|a| a.applied).count();
+                    let skipped = res.actions.len().saturating_sub(applied);
+                    m.doctor_report = Some(res.report);
+                    m.doctor_loading = false;
+                    m.refresh_live_state();
+                    m.load_layouts();
+                    if applied > 0 && skipped == 0 {
+                        m.set_status(format!("Applied {applied} automatic repair(s)"), true);
+                    } else if applied > 0 {
+                        m.set_status(
+                            format!("Applied {applied} repair(s); {skipped} need manual step"),
+                            true,
+                        );
+                    } else if skipped > 0 {
+                        let first = res
+                            .actions
+                            .iter()
+                            .find(|a| !a.applied)
+                            .map(|a| a.detail.as_str())
+                            .unwrap_or("see diagnostics");
+                        m.set_status(format!("Skipped repair: {first}"), false);
+                    } else {
+                        m.set_status("All checks healthy — no repairs needed", true);
+                    }
                     cx.notify();
                 });
                 break;
@@ -2554,8 +2612,16 @@ impl Manager {
                     .when_some(self.last_restore.as_ref(), |d, lr| {
                         d.child(self.restore_panel(lr, cx))
                     })
-                    // Auto-layout notice banner
+                    // Auto-layout banner: calm reassurance on `last` when watching,
+                    // amber notice on backups/profiles or when watcher is stopped.
                     .when_some(auto, |d, why| {
+                        let is_live_auto = layout.name == store::AUTO && self.watcher_running;
+                        let banner_col = if is_live_auto { t.green } else { t.yellow };
+                        let banner_text = if is_live_auto {
+                            "✓ Auto-saved continuously — restores automatically on your next login. Save a named copy anytime to edit or switch workspaces."
+                        } else {
+                            why
+                        };
                         d.child(
                             div()
                                 .w_full()
@@ -2566,20 +2632,20 @@ impl Manager {
                                 .px_3()
                                 .py_2()
                                 .rounded_md()
-                                .bg(t.tint(t.yellow, 0.10))
+                                .bg(t.tint(banner_col, 0.10))
                                 .border_1()
-                                .border_color(t.tint(t.yellow, 0.45))
+                                .border_color(t.tint(banner_col, 0.45))
                                 .child(
                                     div()
                                         .flex_1()
                                         .min_w_0()
                                         .text_xs()
                                         .text_color(t.fg)
-                                        .child(why),
+                                        .child(banner_text),
                                 )
                                 .child(button(
                                     "keep-copy",
-                                    "Keep a copy",
+                                    "Save named copy",
                                     t,
                                     false,
                                     false,
@@ -2589,7 +2655,13 @@ impl Manager {
                     })
                     // Hero Workspace Overview Strip grouped by monitor (left-to-right)
                     .when(!all_by_ws.is_empty(), |d| {
-                        let multi_mon = monitor_order.len() > 1;
+                        let populated_monitors = monitor_order
+                            .iter()
+                            .filter(|mon_name| {
+                                all_by_ws.values().any(|wins| wins[0].1.monitor == **mon_name)
+                            })
+                            .count();
+                        let multi_mon = populated_monitors > 1;
                         d.child(
                             div()
                                 .w_full()
@@ -2607,7 +2679,7 @@ impl Manager {
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(t.fg_dim)
                                                 .child(if multi_mon {
-                                                    format!("MONITORS & WORKSPACES ({})", monitor_order.len())
+                                                    format!("MONITORS & WORKSPACES ({populated_monitors})")
                                                 } else {
                                                     "WORKSPACES".into()
                                                 }),

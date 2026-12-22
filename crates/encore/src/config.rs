@@ -73,12 +73,31 @@ pub const DEFAULT_IGNORE_CLASSES: &[&str] = &[
     // File pickers, screen-share and permission dialogs.
     "xdg-desktop-portal-gtk",
     "xdg-desktop-portal-hyprland",
+    "xdg-desktop-portal-kde",
+    "xdg-desktop-portal-gnome",
+    "hyprland-share-picker",
     "hyprpolkitagent",
     "polkit-gnome-authentication-agent-1",
+    "org.kde.polkit-kde-authentication-agent-1",
+    // One-off Omarchy agent & update popups.
+    "org.omarchy.agent*",
+    "org.omarchy.update*",
     // File-manager quick-look previews and choosers.
     "org.gnome.NautilusPreviewer",
     "folio-chooser",
     "folio-preview",
+];
+
+/// Transient popup window titles never worth reopening after reboot.
+pub const DEFAULT_IGNORE_TITLES: &[&str] = &[
+    "Picture-in-Picture",
+    "Picture in picture",
+    "Open File*",
+    "Open Folder*",
+    "Save File*",
+    "Save As*",
+    "Choose Files*",
+    "Select Folder*",
 ];
 
 /// Apps `encore prepare-exit` never sends SIGTERM to: on SIGTERM they quit
@@ -175,7 +194,10 @@ impl Default for Config {
                 .iter()
                 .map(|s| s.to_string())
                 .collect(),
-            ignore_titles: Vec::new(),
+            ignore_titles: DEFAULT_IGNORE_TITLES
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
             capture_special_workspaces: true,
             terminal_classes: DEFAULT_TERMINAL_CLASSES
                 .iter()
@@ -316,6 +338,11 @@ mod tests {
         assert!(cfg.is_ignored("encore-ui"));
         assert!(cfg.is_ignored("WebcamOverlay-small"));
         assert!(cfg.is_ignored("chrome-ping.omacom.io__-Default"));
+        assert!(cfg.is_ignored("hyprland-share-picker"));
+        assert!(cfg.is_ignored("org.omarchy.agent-prompt"));
+        assert!(cfg.is_title_ignored("Picture-in-Picture"));
+        assert!(cfg.is_title_ignored("Save File - Chromium"));
+        assert!(!cfg.is_title_ignored("encore - Visual Studio Code"));
         assert!(!cfg.is_ignored("chromium"));
         assert!(!cfg.is_ignored("org.omarchy.btop"));
         assert!(cfg.is_terminal("Alacritty"));

@@ -16,6 +16,7 @@
   "window": { "one": "%1 window", "other": "%1 windows" },
   "tooltip.actions": "Click: panel · Right-click: Encore",
   "tooltip.actionsMenu": "Click: menu · Right-click: Encore",
+  "tooltip.updateAvailable": "Update v%1 available",
   "skipped.banner": "Login restore was skipped after unstable boots",
   "skipped.restore": "Restore skipped",
   "section.layouts": "Layouts",

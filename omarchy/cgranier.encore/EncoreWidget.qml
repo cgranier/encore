@@ -252,6 +252,10 @@ BarWidget {
     counts.push(statusLabel())
     lines.push(counts.join(" · "))
 
+    if (root.updateAvailable && root.latestVersion !== "") {
+      lines.push(strings.t("tooltip.updateAvailable").arg(root.latestVersion))
+    }
+
     lines.push(root.clickBehavior === "menu" ? strings.t("tooltip.actionsMenu") : strings.t("tooltip.actions"))
     return plain(lines.join("\n"))
   }
@@ -354,6 +358,25 @@ BarWidget {
     onTriggered: root.refresh()
   }
 
+  // Quiet background update check (uses the 6-hour disk cache so it makes at
+  // most one GitHub request every 6 hours, lighting a subtle dot on the bar
+  // icon only when a newer Encore release is published).
+  Timer {
+    id: initialUpdateTimer
+    interval: 15000
+    running: true
+    repeat: false
+    onTriggered: root.checkUpdate(false)
+  }
+
+  Timer {
+    id: periodicUpdateTimer
+    interval: 6 * 60 * 60 * 1000
+    running: true
+    repeat: true
+    onTriggered: root.checkUpdate(false)
+  }
+
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
 
@@ -378,6 +401,18 @@ BarWidget {
         root.popupOpen = !root.popupOpen
         if (root.popupOpen) root.refresh()
       }
+    }
+
+    Rectangle {
+      visible: root.updateAvailable && !root.restoreActive
+      width: Style.space(6)
+      height: Style.space(6)
+      radius: width / 2
+      color: Theme.accent
+      anchors.top: parent.top
+      anchors.right: parent.right
+      anchors.topMargin: Style.space(5)
+      anchors.rightMargin: Style.space(4)
     }
   }
 

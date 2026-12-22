@@ -87,7 +87,7 @@ elif [[ -f "$LAYOUTS/last.json" ]]; then
     } >>"$RESTORE_LOG" 2>&1
     if (( rc != 0 )); then
       notify -u critical "Session restore had problems" \
-        "Check ~/.local/state/encore/restore.log for details."
+        "Run 'encore doctor --fix' or inspect ~/.local/state/encore/restore.log for details."
     fi
   fi
 fi

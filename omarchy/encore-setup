@@ -1,21 +1,27 @@
 #!/bin/bash
-# One-command Omarchy integration setup & upgrade for Encore.
+# One-command Omarchy integration setup, upgrade, and clean uninstall for Encore.
 # Installs/updates:
 #   1. post-boot restore hook
 #   2. encore-watch.service systemd user unit
 #   3. cgranier.encore bar widget plugin (copy + validate + enable)
 #   4. floating window rule for encore-ui in ~/.config/hypr/hyprland.lua
 #   5. Omarchy menu & power-menu entries in ~/.config/omarchy/extensions/omarchy-menu.jsonc
-# Usage: encore-setup [--no-power-hooks]
+#   6. Bundled Agent Skill links (~/.agents/skills/encore)
+#   7. Immediate initial session snapshot if `last` does not exist yet
+#
+# Usage: encore-setup [--no-power-hooks] [--uninstall]
 set -euo pipefail
 
 ADD_POWER_HOOKS=1
+UNINSTALL=0
 for arg in "$@"; do
   case "$arg" in
     --no-power-hooks) ADD_POWER_HOOKS=0 ;;
+    --uninstall) UNINSTALL=1 ;;
     -h|--help)
-      echo "Usage: encore-setup [--no-power-hooks]"
+      echo "Usage: encore-setup [--no-power-hooks] [--uninstall]"
       echo "  --no-power-hooks  Skip adding encore prepare-exit wrappers to Logout/Reboot/Shutdown"
+      echo "  --uninstall       Cleanly remove Encore's hooks, watcher, bar widget, window rule, and menu rows"
       exit 0
       ;;
     *)
@@ -24,6 +30,99 @@ for arg in "$@"; do
       ;;
   esac
 done
+
+CFG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+STATE_HOME="${XDG_STATE_HOME:-$HOME/.local/state}"
+PLUGIN_DIR="${CFG_HOME}/omarchy/plugins/cgranier.encore"
+HYPR_LUA="${CFG_HOME}/hypr/hyprland.lua"
+MENU_FILE="${CFG_HOME}/omarchy/extensions/omarchy-menu.jsonc"
+POST_BOOT_HOOK="${CFG_HOME}/omarchy/hooks/post-boot.d/post-boot-restore.sh"
+
+if [[ "$UNINSTALL" -eq 1 ]]; then
+  echo "==> Disabling and stopping encore-watch.service"
+  systemctl --user disable --now encore-watch.service >/dev/null 2>&1 || true
+
+  if [[ -e "$POST_BOOT_HOOK" ]]; then
+    echo "==> Removing post-boot restore hook"
+    rm -f "$POST_BOOT_HOOK"
+  fi
+
+  if [[ -d "$PLUGIN_DIR" ]]; then
+    echo "==> Disabling and removing cgranier.encore bar widget"
+    omarchy plugin disable cgranier.encore >/dev/null 2>&1 || true
+    rm -rf "$PLUGIN_DIR"
+    omarchy-shell shell rescanPlugins >/dev/null 2>&1 || true
+  fi
+
+  if [[ -f "$HYPR_LUA" ]] && grep -q 'encore-ui' "$HYPR_LUA"; then
+    echo "==> Removing encore-ui floating window rule from $HYPR_LUA"
+    cp "$HYPR_LUA" "$HYPR_LUA.bak.$(date +%s)"
+    python3 - "$HYPR_LUA" <<'PYEOF'
+import os, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+lines = p.read_text(encoding="utf-8").splitlines(keepends=True)
+out = []
+for line in lines:
+    if "Encore layout manager:" in line or 'o.window("^encore-ui$"' in line:
+        continue
+    out.append(line)
+tmp = p.with_name(f"{p.name}.tmp.{os.getpid()}")
+tmp.write_text("".join(out), encoding="utf-8")
+os.replace(tmp, p)
+PYEOF
+    if command -v hyprctl >/dev/null && [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
+      hyprctl reload >/dev/null 2>&1 || true
+    fi
+  fi
+
+  if [[ -f "$MENU_FILE" ]] && command -v python3 >/dev/null; then
+    python3 - "$MENU_FILE" <<'PYEOF'
+import json, os, re, shutil, sys, time
+
+menu_path = sys.argv[1]
+with open(menu_path, "r", encoding="utf-8") as f:
+    raw = f.read()
+
+encore_keys = {"encore", "system.logout", "system.reboot", "system.shutdown"}
+lines = raw.splitlines(keepends=True)
+kept = []
+removed = []
+for line in lines:
+    m = re.match(r'^\s*"([^"]+)"\s*:', line)
+    if m and m.group(1) in encore_keys and ("encore" in line):
+        removed.append(m.group(1))
+        continue
+    kept.append(line)
+
+if not removed:
+    sys.exit(0)
+
+updated = "".join(kept)
+# Clean any trailing comma immediately before the closing brace.
+updated = re.sub(r",(\s*\n\s*\})", r"\1", updated)
+backup = f"{menu_path}.bak.{int(time.time())}"
+shutil.copy2(menu_path, backup)
+tmp = f"{menu_path}.tmp.{os.getpid()}"
+with open(tmp, "w", encoding="utf-8") as f:
+    f.write(updated)
+os.replace(tmp, menu_path)
+print(f"==> Removed Encore entries from {menu_path} ({', '.join(removed)}); backup at {backup}")
+PYEOF
+    omarchy menu refresh >/dev/null 2>&1 || true
+  fi
+
+  echo "==> Removing Encore agent skill links"
+  rm -f "$HOME/.agents/skills/encore" "$HOME/.gemini/config/skills/encore"
+  if command -v omarchy-agent-skills-link >/dev/null 2>&1; then
+    omarchy-agent-skills-link >/dev/null 2>&1 || true
+  fi
+
+  echo "==> Restarting Omarchy shell"
+  omarchy restart shell >/dev/null 2>&1 || true
+  echo "Done! Encore integration has been removed."
+  echo "Your saved layouts remain untouched in ${STATE_HOME}/encore (delete manually if desired)."
+  exit 0
+fi
 
 SHARE="${ENCORE_SHARE:-/usr/share/encore/omarchy}"
 if [[ ! -d "$SHARE" ]]; then
@@ -45,7 +144,6 @@ systemctl --user enable --now encore-watch.service
 systemctl --user restart encore-watch.service
 
 echo "==> Installing cgranier.encore bar widget plugin"
-PLUGIN_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/plugins/cgranier.encore"
 rm -rf "$PLUGIN_DIR"
 mkdir -p "$(dirname "$PLUGIN_DIR")"
 cp -r "$SHARE/cgranier.encore" "$PLUGIN_DIR"
@@ -53,7 +151,6 @@ omarchy plugin validate "$PLUGIN_DIR"
 omarchy-shell shell rescanPlugins >/dev/null 2>&1 || true
 omarchy plugin enable cgranier.encore --section right >/dev/null 2>&1 || true
 
-HYPR_LUA="${XDG_CONFIG_HOME:-$HOME/.config}/hypr/hyprland.lua"
 if [[ -f "$HYPR_LUA" ]] && ! grep -q 'encore-ui' "$HYPR_LUA"; then
   echo "==> Adding floating window rule for encore-ui to $HYPR_LUA"
   cp "$HYPR_LUA" "$HYPR_LUA.bak.$(date +%s)"
@@ -67,7 +164,6 @@ EOF
   fi
 fi
 
-MENU_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/extensions/omarchy-menu.jsonc"
 mkdir -p "$(dirname "$MENU_FILE")"
 if [[ ! -f "$MENU_FILE" ]]; then
   echo "==> Creating $MENU_FILE with Encore menu entries"
@@ -198,7 +294,22 @@ if [[ -n "$SKILL_SRC" ]]; then
   fi
 fi
 
+# Take an immediate baseline snapshot on first setup so even an immediate reboot
+# restores the user's open session without waiting for the first autosave cycle.
+LAST_LAYOUT="${STATE_HOME}/encore/layouts/last.json"
+FRESH_SETUP=0
+if [[ ! -f "$LAST_LAYOUT" ]] && [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]] && command -v encore >/dev/null 2>&1; then
+  FRESH_SETUP=1
+  echo "==> Capturing initial session snapshot (last)"
+  encore save last >/dev/null 2>&1 || true
+fi
+
 echo "==> Restarting Omarchy shell so the updated bar widget loads"
 omarchy restart shell >/dev/null 2>&1 || true
+
+if [[ "$FRESH_SETUP" -eq 1 ]] && command -v notify-send >/dev/null 2>&1; then
+  notify-send -a Encore "Encore is active" \
+    "Your Hyprland session is now saved automatically and will restore on login." >/dev/null 2>&1 || true
+fi
 
 echo "Done! Encore is installed and active."

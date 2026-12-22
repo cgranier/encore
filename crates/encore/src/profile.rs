@@ -469,6 +469,120 @@ pub fn mark_file(prefs: &Path, dry_run: bool) -> Outcome {
     }
 }
 
+/// Audit result for one Chromium-family profile's `session.restore_on_startup`
+/// preference (`1` = "Continue where you left off").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserRestoreAudit {
+    pub browser: String,
+    pub profile: String,
+    pub user_data_dir: PathBuf,
+    pub prefs_path: PathBuf,
+    pub enabled: bool,
+    pub current_value: Option<i64>,
+}
+
+const KNOWN_CHROMIUM_DIRS: &[(&str, &str)] = &[
+    ("Google Chrome", "google-chrome"),
+    ("Chromium", "chromium"),
+    ("Brave", "BraveSoftware/Brave-Browser"),
+    ("Vivaldi", "vivaldi"),
+    ("Microsoft Edge", "microsoft-edge"),
+    ("Opera", "opera"),
+    ("Helium", "net.imput.helium"),
+];
+
+/// Inspect installed Chromium-family profiles under `cfg_home` (typically
+/// `~/.config`) to check whether "Continue where you left off" is enabled.
+pub fn audit_installed_chromium_browsers(cfg_home: &Path) -> Vec<BrowserRestoreAudit> {
+    let mut out = Vec::new();
+    for (display, rel) in KNOWN_CHROMIUM_DIRS {
+        let user_data_dir = cfg_home.join(rel);
+        let Ok(prefs_files) = profile_preferences(&user_data_dir) else {
+            continue;
+        };
+        for prefs_path in prefs_files {
+            let profile = prefs_path
+                .parent()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "Default".into());
+            let Ok(text) = fs::read_to_string(&prefs_path) else {
+                continue;
+            };
+            let Ok(root) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            let val = root
+                .pointer("/session/restore_on_startup")
+                .and_then(Value::as_i64);
+            out.push(BrowserRestoreAudit {
+                browser: (*display).to_string(),
+                profile,
+                user_data_dir: user_data_dir.clone(),
+                prefs_path,
+                enabled: val == Some(CONTINUE),
+                current_value: val,
+            });
+        }
+    }
+    out
+}
+
+/// Enable "Continue where you left off" (`session.restore_on_startup = 1`) in
+/// a Chromium-family `Preferences` file, refusing to edit while the browser's
+/// `SingletonLock` or a live browser process is using `user_data_dir`.
+/// Returns `Ok(true)` if modified, `Ok(false)` if already enabled or skipped
+/// because the browser is running.
+pub fn enable_chromium_restore_on_startup(user_data_dir: &Path, prefs: &Path) -> Result<bool> {
+    let lock = user_data_dir.join("SingletonLock");
+    match fs::read_link(&lock) {
+        Ok(target) => {
+            let hostname = fs::read_to_string("/proc/sys/kernel/hostname")
+                .ok()
+                .map(|h| h.trim().to_string())
+                .filter(|h| !h.is_empty());
+            if lock_in_use(
+                &target.to_string_lossy(),
+                hostname.as_deref(),
+                "",
+                pid_state,
+            )
+            .is_some()
+            {
+                return Ok(false);
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Ok(false),
+    }
+    let text = fs::read_to_string(prefs)
+        .with_context(|| format!("reading {}", prefs.display()))?;
+    let mut root: Value = serde_json::from_str(&text)
+        .with_context(|| format!("parsing {}", prefs.display()))?;
+    if root
+        .pointer("/session/restore_on_startup")
+        .and_then(Value::as_i64)
+        == Some(CONTINUE)
+    {
+        return Ok(false);
+    }
+    let obj = root
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("Preferences root is not a JSON object"))?;
+    let session = obj
+        .entry("session".to_string())
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    if !session.is_object() {
+        *session = Value::Object(serde_json::Map::new());
+    }
+    if let Some(s) = session.as_object_mut() {
+        s.insert("restore_on_startup".into(), Value::from(CONTINUE));
+    }
+    let updated = serde_json::to_string(&root).context("serializing Preferences")?;
+    write_atomic(prefs, updated.as_bytes())?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -816,6 +930,33 @@ mod tests {
         assert!(profile_preferences(&base.join("never-ran"))
             .unwrap()
             .is_empty());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn audits_and_enables_chromium_restore_on_startup() {
+        let base = temp_dir("audit-restore");
+        let chrome_def = base.join("google-chrome/Default");
+        fs::create_dir_all(&chrome_def).unwrap();
+        let prefs = chrome_def.join("Preferences");
+        fs::write(&prefs, r#"{"profile":{"exit_type":"Normal"},"session":{"restore_on_startup":5}}"#).unwrap();
+
+        let audits = audit_installed_chromium_browsers(&base);
+        assert_eq!(audits.len(), 1);
+        assert_eq!(audits[0].browser, "Google Chrome");
+        assert_eq!(audits[0].profile, "Default");
+        assert!(!audits[0].enabled);
+        assert_eq!(audits[0].current_value, Some(5));
+
+        let changed = enable_chromium_restore_on_startup(&audits[0].user_data_dir, &prefs).unwrap();
+        assert!(changed);
+
+        let audits_after = audit_installed_chromium_browsers(&base);
+        assert!(audits_after[0].enabled);
+        assert_eq!(audits_after[0].current_value, Some(1));
+
+        // Second call is a no-op.
+        assert!(!enable_chromium_restore_on_startup(&audits[0].user_data_dir, &prefs).unwrap());
         fs::remove_dir_all(&base).unwrap();
     }
 }

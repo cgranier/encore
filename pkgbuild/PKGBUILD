@@ -24,6 +24,7 @@ depends=('glibc' 'libgcc' 'hyprland' 'libxcb' 'libxkbcommon' 'libxkbcommon-x11'
          'wayland' 'vulkan-icd-loader')
 conflicts=('encore')
 optdepends=('libnotify: notification when login restore is skipped, and encore-menu results')
+install=encore-session.install
 makedepends=('cargo')
 # The release profile already strips and runs thin LTO on the Rust code, so
 # there is nothing for a -debug package, and makepkg's C LTO flags only get in

@@ -384,8 +384,8 @@ impl Manager {
         };
 
         let doctor_card = {
-            let (summary_text, summary_col) = match &self.doctor_report {
-                None => ("Running diagnostics…".to_string(), t.fg_dim),
+            let (summary_text, summary_col, health_issues) = match &self.doctor_report {
+                None => ("Running diagnostics…".to_string(), t.fg_dim, 0usize),
                 Some(rep) => {
                     let fails = rep
                         .checks
@@ -398,11 +398,19 @@ impl Manager {
                         .filter(|c| c.status == Severity::Warn)
                         .count();
                     if fails > 0 {
-                        (format!("{fails} failed · {warns} warning(s)"), t.red)
+                        (
+                            format!("{fails} failed · {warns} warning(s)"),
+                            t.red,
+                            fails + warns,
+                        )
                     } else if warns > 0 {
-                        (format!("{warns} warning(s)"), t.yellow)
+                        (format!("{warns} warning(s)"), t.yellow, warns)
                     } else {
-                        (format!("All {} checks passing", rep.checks.len()), t.green)
+                        (
+                            format!("All {} checks passing", rep.checks.len()),
+                            t.green,
+                            0,
+                        )
                     }
                 }
             };
@@ -431,6 +439,20 @@ impl Manager {
                         )
                         .child(tinted_pill(summary_text, summary_col, t))
                         .child(div().flex_1())
+                        .when(health_issues > 0, |d| {
+                            d.child(button(
+                                "doctor-fix-all",
+                                if self.doctor_loading {
+                                    "Fixing…"
+                                } else {
+                                    "Fix issues"
+                                },
+                                t,
+                                true,
+                                self.doctor_loading,
+                                cx.listener(|this, _, _, cx| this.run_doctor_fix(cx)),
+                            ))
+                        })
                         .child(small_button(
                             "doctor-restart-watcher",
                             "Restart watcher",

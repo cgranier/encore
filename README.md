@@ -22,20 +22,24 @@ Hyprland does not persist sessions across reboots, logouts, or compositor crashe
 
 ## Quick Install (Arch Linux / Omarchy)
 
-### Prebuilt package (`x86_64`, ~3 seconds, no Rust needed)
+### One-command install (`x86_64`, ~3 seconds, no Rust needed)
 
-Download the latest `.pkg.tar.zst` from [Releases](https://github.com/cgranier/encore/releases/latest), install it with `pacman`, and run `encore-setup`:
+Install and forget about it — downloads the latest release, verifies `SHA256SUMS`, installs the Arch package, wires up Omarchy integration, and captures your first session snapshot immediately:
 
 ```bash
-curl -LO https://github.com/cgranier/encore/releases/latest/download/encore-session-0.4.0-1-x86_64.pkg.tar.zst
-sudo pacman -U encore-session-0.4.0-1-x86_64.pkg.tar.zst
-encore-setup
+curl -fsSL https://raw.githubusercontent.com/cgranier/encore/main/install.sh | bash
 ```
 
-Once installed, upgrade anytime with a single command (or from the top-bar popup / Settings):
+Once installed, upgrade anytime in one command (or click the update dot on the top-bar icon):
 
 ```bash
 encore update
+```
+
+Cleanly uninstall integration anytime (`~/.local/state/encore` layouts are kept safe):
+
+```bash
+encore-setup --uninstall && sudo pacman -R encore-session
 ```
 
 ### Build from source
@@ -89,7 +93,8 @@ encore switch <name> [flags]      # Context-switch: save "previous", close unrel
 
 encore list [--json]              # List saved layouts (human table or JSON)
 encore status [--json]            # Watcher, restore, monitor profile & layout status
-encore doctor [--json]            # Self-check Hyprland, watcher, sleep monitor, hooks & logs
+encore doctor [--fix] [--json]    # Self-check (and auto-repair) Hyprland, watcher,
+                                  #   hooks, browser tab restore, Herdr & logs
 encore check-update [--force]     # Check GitHub Releases for updates (cached 6h)
 encore update                     # Download, verify SHA256, and install latest Arch release
 encore agent [prompt...]          # Launch your default coding agent with the Encore skill

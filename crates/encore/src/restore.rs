@@ -2015,12 +2015,27 @@ fn clamp_floating_effects(
     if !w.floating {
         return;
     }
-    let Some(m) = live_monitors.iter().find(|m| m.name == w.monitor) else {
-        return;
+    let (m, unplugged_fallback) = match live_monitors.iter().find(|m| m.name == w.monitor) {
+        Some(m) => (m, false),
+        None => match live_monitors
+            .iter()
+            .find(|m| m.focused)
+            .or_else(|| live_monitors.first())
+        {
+            Some(m) => (m, true),
+            None => return,
+        },
     };
     let box_m = monitor_box(m);
-    let max_w = (box_m.w as i32).max(1);
-    let max_h = (box_m.h as i32).max(1);
+    let mut max_w = (box_m.w.round() as i32).max(1);
+    let mut max_h = (box_m.h.round() as i32).max(1);
+    if unplugged_fallback {
+        // Leave comfortable breathing room on a smaller fallback display
+        // (e.g. shutting down docked on a 2560×1440 monitor and booting on a
+        // 1500×1000 laptop panel).
+        max_w = (max_w - 32).max(320).min(max_w);
+        max_h = (max_h - 64).max(240).min(max_h);
+    }
     let win_w = w.size[0].clamp(1, max_w);
     let win_h = w.size[1].clamp(1, max_h);
     for e in effects.iter_mut() {
@@ -3895,5 +3910,41 @@ mod tests {
         assert_eq!(stamped.windows[0].monitor, "DP-2");
         assert_eq!(stamped.windows[0].at, [1500, 0]);
         assert_eq!(stamped.windows[0].size, [1280, 1440]); // exact left half of 2560x1440!
+    }
+
+    #[test]
+    fn clamp_floating_effects_falls_back_to_laptop_when_saved_monitor_unplugged() {
+        let w = WindowEntry {
+            class: "encore-ui".into(),
+            workspace_id: 2,
+            workspace_name: "2".into(),
+            monitor: "DP-2".into(), // unplugged!
+            floating: true,
+            at: [100, 100],
+            size: [2000, 1300], // huge on 2560x1440 external monitor
+            ..Default::default()
+        };
+        let laptop = hypr::Monitor {
+            id: 0,
+            name: "eDP-1".into(),
+            width: 2400,
+            height: 1600,
+            x: 0,
+            y: 0,
+            scale: 1.6, // logical 1500x1000
+            transform: 0,
+            active_workspace: hypr::WorkspaceRef { id: 1, name: "1".into() },
+            special_workspace: hypr::WorkspaceRef { id: 0, name: String::new() },
+            focused: true,
+        };
+        let mut effects = vec![
+            Effect::Workspace("2".into()),
+            Effect::Float,
+            Effect::Size(2000, 1300),
+            Effect::Center,
+        ];
+        clamp_floating_effects(&mut effects, &w, &[laptop]);
+        assert!(effects.contains(&Effect::Size(1468, 936)));
+        assert!(effects.contains(&Effect::Center));
     }
 }
