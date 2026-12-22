@@ -110,6 +110,7 @@ struct Manager {
     active_restored: Option<String>,
     watcher_running: bool,
     live_clients: Vec<Client>,
+    live_monitors: Vec<String>,
     layouts_mtime: Option<SystemTime>,
     filter_query: String,
     status: SharedString,
@@ -121,6 +122,7 @@ struct Manager {
     config: Config,
     config_dirty: bool,
     config_error: Option<String>,
+    settings_advanced_open: bool,
     drafts: HashMap<String, Draft>,
     input: Entity<TextInput>,
     editing: Option<Editing>,
@@ -168,6 +170,7 @@ impl Manager {
             active_restored: None,
             watcher_running: false,
             live_clients: Vec::new(),
+            live_monitors: Vec::new(),
             layouts_mtime: None,
             filter_query: String::new(),
             status: "".into(),
@@ -179,6 +182,7 @@ impl Manager {
             config,
             config_dirty: false,
             config_error,
+            settings_advanced_open: false,
             drafts: HashMap::new(),
             input,
             editing: None,
@@ -201,6 +205,9 @@ impl Manager {
         self.watcher_running = guard::watcher_running();
         if let Ok(clients) = hypr::clients() {
             self.live_clients = clients;
+        }
+        if let Ok(mons) = hypr::monitors() {
+            self.live_monitors = mons.into_iter().map(|m| m.name).collect();
         }
         self.layouts_mtime = std::fs::metadata(store::layouts_dir())
             .and_then(|m| m.modified())
@@ -350,6 +357,13 @@ impl Manager {
                     .any(|(a, b)| a.address != b.address || a.workspace.id != b.workspace.id)
             {
                 self.live_clients = clients;
+                changed = true;
+            }
+        }
+        if let Ok(mons) = hypr::monitors() {
+            let names: Vec<String> = mons.into_iter().map(|m| m.name).collect();
+            if names != self.live_monitors {
+                self.live_monitors = names;
                 changed = true;
             }
         }
@@ -1195,16 +1209,20 @@ impl Manager {
             .filter(|(_, l)| is_auto_kind(&l.name) && !store::is_profile_layout(&l.name))
             .collect();
 
+        let live_profile_key = encore::model::monitor_profile_key_from_names(
+            self.live_monitors.iter().map(String::as_str),
+        );
         let render_row = |(i, l): (usize, &Layout), cx: &mut Context<Self>| {
             let selected = self.view == ViewMode::Layouts && i == self.selected;
             let dirty = self.dirty(&l.name);
             let active = self.active_restored.as_deref() == Some(l.name.as_str());
             let skipped = l.name == "last-skipped";
             let is_previous = l.name == store::PREVIOUS;
-            let display_name = l
-                .name
-                .strip_prefix(store::PROFILE_PREFIX)
-                .map(|k| format!("󰍹 {k}"))
+            let profile_key = l.name.strip_prefix(store::PROFILE_PREFIX);
+            let is_live_profile =
+                profile_key.is_some() && profile_key == live_profile_key.as_deref();
+            let display_name = profile_key
+                .map(|k| format!("󰍹 {}", k.replace('_', " + ")))
                 .unwrap_or_else(|| {
                     if is_previous {
                         "󰕌 previous".into()
@@ -1216,6 +1234,12 @@ impl Manager {
                 .saved_at
                 .with_timezone(&chrono::Local)
                 .format("%b %-d, %H:%M");
+            let mon_count = l.monitors.len();
+            let meta_line = if mon_count > 1 {
+                format!("{mon_count}m · {}w · {when}", l.windows.len())
+            } else {
+                format!("{}w · {when}", l.windows.len())
+            };
             let mut app_icons: Vec<&'static str> = Vec::new();
             for w in &l.windows {
                 if !w.disabled {
@@ -1266,6 +1290,9 @@ impl Manager {
                                 .text_color(if selected { t.fg_bright } else { t.fg })
                                 .child(display_name),
                         )
+                        .when(is_live_profile, |d| {
+                            d.child(tinted_pill("live", t.green, t))
+                        })
                         .when(active, |d| {
                             d.child(
                                 div()
@@ -1301,7 +1328,7 @@ impl Manager {
                                 .truncate()
                                 .text_xs()
                                 .text_color(t.fg_dim)
-                                .child(format!("{}w · {when}", l.windows.len())),
+                                .child(meta_line),
                         )
                         .when(!icon_strip.is_empty(), |d| {
                             d.child(
@@ -1923,13 +1950,37 @@ impl Manager {
             by_workspace.entry(w.workspace_id).or_default().push((i, w));
         }
 
+        // Order recorded monitors left-to-right (x, y, name) so the Hero
+        // workspace strip matches the user's physical desk layout.
+        let mut ordered_monitors: Vec<&MonitorInfo> = layout.monitors.iter().collect();
+        ordered_monitors.sort_by(|a, b| (a.x, a.y, a.name.as_str()).cmp(&(b.x, b.y, b.name.as_str())));
+
+        let mut monitor_order: Vec<String> = ordered_monitors.iter().map(|m| m.name.clone()).collect();
+        for wins in all_by_ws.values() {
+            let m = &wins[0].1.monitor;
+            if !m.is_empty() && !monitor_order.iter().any(|n| n == m) {
+                monitor_order.push(m.clone());
+            }
+        }
+        if all_by_ws.values().any(|wins| wins[0].1.monitor.is_empty()) {
+            monitor_order.push(String::new());
+        }
+
+        let monitor_palette = [t.accent, t.yellow, t.green, t.red];
+        let monitor_color = |mon_name: &str| -> Rgba {
+            let idx = monitor_order
+                .iter()
+                .position(|n| n == mon_name)
+                .unwrap_or(0);
+            monitor_palette[idx % monitor_palette.len()]
+        };
+
         let open_count = live_match.iter().filter(|m| m.is_some()).count();
-        let monitors = layout
-            .monitors
+        let monitors = ordered_monitors
             .iter()
             .map(|m| format!("{} {}×{}", m.name, m.width, m.height))
             .collect::<Vec<_>>()
-            .join(", ");
+            .join("  +  ");
         let saved = layout
             .saved_at
             .with_timezone(&chrono::Local)
@@ -2050,8 +2101,9 @@ impl Manager {
                                 )),
                         )
                     })
-                    // Hero Workspace Overview Strip (Mission Control style)
+                    // Hero Workspace Overview Strip grouped by monitor (left-to-right)
                     .when(!all_by_ws.is_empty(), |d| {
+                        let multi_mon = monitor_order.len() > 1;
                         d.child(
                             div()
                                 .w_full()
@@ -2068,7 +2120,11 @@ impl Manager {
                                                 .text_xs()
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(t.fg_dim)
-                                                .child("WORKSPACES"),
+                                                .child(if multi_mon {
+                                                    format!("MONITORS & WORKSPACES ({})", monitor_order.len())
+                                                } else {
+                                                    "WORKSPACES".into()
+                                                }),
                                         )
                                         .when(self.selected_workspace.is_some(), |d| {
                                             d.child(small_button(
@@ -2089,26 +2145,120 @@ impl Manager {
                                                 .child("Click a workspace to filter · click a tile to inspect"),
                                         ),
                                 )
-                                .child(
+                                .children(monitor_order.iter().map(|mon_name| {
+                                    let mon_info = layout
+                                        .monitors
+                                        .iter()
+                                        .find(|m| m.name == *mon_name);
+                                    let mon_ws: Vec<(i32, &Vec<(usize, &WindowEntry)>)> = all_by_ws
+                                        .iter()
+                                        .filter(|(_, wins)| wins[0].1.monitor == *mon_name)
+                                        .map(|(&ws, wins)| (ws, wins))
+                                        .collect();
+                                    let mon_col = monitor_color(mon_name);
+                                    let mon_label = if mon_name.is_empty() {
+                                        "Unassigned display".to_string()
+                                    } else {
+                                        format!("󰍹 {mon_name}")
+                                    };
+                                    let res_label = mon_info.map(|m| {
+                                        if (m.scale - 1.0).abs() > 0.01 {
+                                            format!("{}×{} @ {:.2}x", m.width, m.height, m.scale)
+                                                .replace("0x", "x")
+                                                .replace(".x", "x")
+                                        } else {
+                                            format!("{}×{}", m.width, m.height)
+                                        }
+                                    });
+                                    let win_total: usize =
+                                        mon_ws.iter().map(|(_, wins)| wins.len()).sum();
+                                    let conn_state = if mon_name.is_empty() || self.live_monitors.is_empty() {
+                                        None
+                                    } else if self.live_monitors.iter().any(|m| m == mon_name) {
+                                        Some(true)
+                                    } else {
+                                        Some(false)
+                                    };
+
                                     div()
                                         .w_full()
+                                        .p_2()
+                                        .rounded_lg()
+                                        .bg(t.tint(mon_col, 0.05))
+                                        .border_1()
+                                        .border_color(t.tint(mon_col, 0.28))
                                         .flex()
-                                        .flex_wrap()
+                                        .flex_col()
                                         .gap_2()
-                                        .children(all_by_ws.iter().map(|(&ws, wins)| {
-                                            let mon = layout
-                                                .monitors
-                                                .iter()
-                                                .find(|m| m.name == wins[0].1.monitor);
-                                            self.hero_workspace_card(
-                                                ws,
-                                                mon,
-                                                wins,
-                                                &live_match,
-                                                cx,
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(tinted_pill(mon_label, mon_col, t))
+                                                .when_some(res_label, |d, res| {
+                                                    d.child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(t.fg_dim)
+                                                            .child(res),
+                                                    )
+                                                })
+                                                .when_some(conn_state, |d, connected| {
+                                                    d.child(tinted_pill(
+                                                        if connected {
+                                                            "● connected"
+                                                        } else {
+                                                            "○ unplugged"
+                                                        },
+                                                        if connected { t.green } else { t.yellow },
+                                                        t,
+                                                    ))
+                                                })
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .text_right()
+                                                        .text_xs()
+                                                        .text_color(t.fg_dim)
+                                                        .child(format!(
+                                                            "{} ws · {win_total}w",
+                                                            mon_ws.len()
+                                                        )),
+                                                ),
+                                        )
+                                        .when(mon_ws.is_empty(), |d| {
+                                            d.child(
+                                                div()
+                                                    .px_1()
+                                                    .py_1()
+                                                    .text_xs()
+                                                    .text_color(t.fg_dim)
+                                                    .child("No saved windows on this monitor"),
                                             )
-                                        })),
-                                ),
+                                        })
+                                        .when(!mon_ws.is_empty(), |d| {
+                                            d.child(
+                                                div()
+                                                    .w_full()
+                                                    .flex()
+                                                    .flex_wrap()
+                                                    .gap_2()
+                                                    .children(mon_ws.into_iter().map(
+                                                        |(ws, wins)| {
+                                                            self.hero_workspace_card(
+                                                                ws,
+                                                                mon_info,
+                                                                wins,
+                                                                &live_match,
+                                                                cx,
+                                                            )
+                                                        },
+                                                    )),
+                                            )
+                                        })
+                                })),
                         )
                     })
                     // Per-workspace clean window cards
@@ -2126,6 +2276,7 @@ impl Manager {
                             .find_map(|(_, w)| w.tiled_layout.as_deref())
                             .unwrap_or("");
                         let mon_name = first.monitor.clone();
+                        let mon_col = monitor_color(&mon_name);
 
                         div()
                             .w_full()
@@ -2150,12 +2301,7 @@ impl Manager {
                                         d.child(tinted_pill(layout_mode.to_string(), t.fg_dim, t))
                                     })
                                     .when(!mon_name.is_empty(), |d| {
-                                        d.child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(t.fg_dim)
-                                                .child(mon_name),
-                                        )
+                                        d.child(tinted_pill(format!("󰍹 {mon_name}"), mon_col, t))
                                     }),
                             )
                             .children(windows.into_iter().map(|(i, w)| {
@@ -2419,9 +2565,23 @@ impl Manager {
                     div()
                         .flex()
                         .flex_wrap()
+                        .items_center()
                         .gap_1()
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(t.fg_dim)
+                                .mr_1()
+                                .child("ACTIVE:"),
+                        )
                         .when(items.is_empty(), |d| {
-                            d.child(div().text_xs().text_color(t.fg_dim).child("(none)"))
+                            d.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(t.fg_dim)
+                                    .child("None configured"),
+                            )
                         })
                         .children(items.iter().enumerate().map(|(idx, val)| {
                             div()
@@ -2435,16 +2595,19 @@ impl Manager {
                                 .px_2()
                                 .py(px(2.))
                                 .rounded_sm()
-                                .bg(t.bg_dark)
+                                .bg(t.tint(t.green, 0.14))
                                 .border_1()
-                                .border_color(t.hairline())
+                                .border_color(t.tint(t.green, 0.40))
                                 .text_xs()
                                 .text_color(t.fg_bright)
                                 .cursor_pointer()
-                                .hover(move |s| s.border_color(t.red))
+                                .hover(move |s| {
+                                    s.bg(t.tint(t.red, 0.16)).border_color(t.red)
+                                })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.remove_config_list_item(list, idx, cx)
                                 }))
+                                .child(div().text_color(t.green).child("✓"))
                                 .child(val.clone())
                                 .child(div().text_color(t.fg_dim).child("×"))
                         })),
@@ -2462,7 +2625,13 @@ impl Manager {
                                 .flex_wrap()
                                 .items_center()
                                 .gap_1()
-                                .child(div().text_xs().text_color(t.fg_dim).child("Quick add:"))
+                                .pt(px(2.))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(t.fg_dim)
+                                        .child("Suggestions (click to add):"),
+                                )
                                 .children(missing.into_iter().enumerate().map(|(pi, val)| {
                                     let val_clone = val.clone();
                                     div()
@@ -2473,13 +2642,17 @@ impl Manager {
                                         .px_2()
                                         .py(px(1.))
                                         .rounded_sm()
-                                        .bg(t.tint(t.accent, 0.10))
+                                        .bg(t.bg_dark)
                                         .border_1()
-                                        .border_color(t.tint(t.accent, 0.30))
+                                        .border_color(t.hairline())
                                         .text_xs()
-                                        .text_color(t.accent)
+                                        .text_color(t.fg_dim)
                                         .cursor_pointer()
-                                        .hover(move |s| s.bg(t.accent).text_color(t.bg))
+                                        .hover(move |s| {
+                                            s.bg(t.tint(t.accent, 0.18))
+                                                .border_color(t.accent)
+                                                .text_color(t.fg_bright)
+                                        })
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.add_config_list_item(list, val_clone.clone());
                                             cx.notify();
@@ -2491,7 +2664,7 @@ impl Manager {
                 })
         };
 
-        let fg_presets: Vec<String> = ["nvim", "btop", "htop", "lazygit", "tmux", "zellij", "agy"]
+        let fg_presets: Vec<String> = ["nvim", "btop", "htop", "lazygit"]
             .iter()
             .map(|s| s.to_string())
             .collect();
@@ -2508,6 +2681,20 @@ impl Manager {
         .iter()
         .map(|s| s.to_string())
         .collect();
+
+        let has_custom_file = cfg_path.exists();
+        let protected_count = DEFAULT_NEVER_SIGNAL
+            .iter()
+            .filter(|pat| !cfg.signal_anyway.iter().any(|p| p == *pat))
+            .count()
+            + cfg.never_signal.len();
+        let adv_open = self.settings_advanced_open;
+        let adv_summary = format!(
+            "{} terminals · {} exit-protected · {} fg relaunch",
+            cfg.terminal_classes.len(),
+            protected_count,
+            cfg.relaunch_foreground.len()
+        );
 
         div()
             .id("settings-detail")
@@ -2569,6 +2756,33 @@ impl Manager {
                                 cx.listener(|this, _, _, cx| this.save_config(cx)),
                             )),
                     )
+                    // Clear status banner explaining what is active & wired
+                    .child(
+                        div()
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .bg(if self.config_dirty {
+                                t.tint(t.yellow, 0.12)
+                            } else {
+                                t.tint(t.green, 0.10)
+                            })
+                            .border_1()
+                            .border_color(if self.config_dirty {
+                                t.tint(t.yellow, 0.45)
+                            } else {
+                                t.tint(t.green, 0.35)
+                            })
+                            .text_xs()
+                            .text_color(t.fg)
+                            .child(if self.config_dirty {
+                                "● Unsaved changes — click Save settings above to write config.toml. Changes apply automatically on the next save, restore, or monitor reflow."
+                            } else if has_custom_file {
+                                "✓ Active custom settings loaded from config.toml. Everything shown as ON or ✓ below is currently wired and active."
+                            } else {
+                                "✓ Using Encore's safe defaults — everything shown as ON or ✓ below is already wired and active out of the box. You only need to edit anything if you want custom behavior."
+                            }),
+                    )
                     .when_some(self.config_error.as_ref(), |d, err| {
                         d.child(
                             div()
@@ -2583,36 +2797,19 @@ impl Manager {
                                 .child(format!("Config parse error (showing defaults): {err}")),
                         )
                     })
-                    .child(toggle_row(
-                        "toggle-special-ws",
-                        "Capture special (scratchpad) workspaces",
-                        "Include windows open on special:* scratchpad workspaces when saving layouts.",
-                        cfg.capture_special_workspaces,
-                        Box::new(cx.listener(|this, _, _, cx| {
-                            this.config.capture_special_workspaces =
-                                !this.config.capture_special_workspaces;
-                            this.config_dirty = true;
-                            this.close_warned = false;
-                            cx.notify();
-                        })),
-                    ))
-                    .child(toggle_row(
-                        "toggle-clean-exit",
-                        "Mark Chromium-family browser profiles cleanly exited",
-                        "Sets profile.exit_type = Normal before restore so tabs reopen without the Restore pages? prompt.",
-                        cfg.mark_browser_clean_exit,
-                        Box::new(cx.listener(|this, _, _, cx| {
-                            this.config.mark_browser_clean_exit =
-                                !this.config.mark_browser_clean_exit;
-                            this.config_dirty = true;
-                            this.close_warned = false;
-                            cx.notify();
-                        })),
-                    ))
+                    // Section 1: Core Behavior
+                    .child(
+                        div()
+                            .pt_1()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(t.fg_dim)
+                            .child("CORE BEHAVIOR"),
+                    )
                     .child(toggle_row(
                         "toggle-monitor-profiles",
-                        "Auto-save & reflow per monitor profile",
-                        "Maintain profile-<monitors> layouts automatically and reflow open windows when docking or undocking displays.",
+                        "Monitor profiles & sleep/wake reflow",
+                        "Automatically maintains profile-<monitors> layouts and moves workspaces & windows back to their saved displays when docking, undocking, or waking from sleep.",
                         cfg.auto_monitor_profiles,
                         Box::new(cx.listener(|this, _, _, cx| {
                             this.config.auto_monitor_profiles =
@@ -2623,9 +2820,35 @@ impl Manager {
                         })),
                     ))
                     .child(toggle_row(
+                        "toggle-herdr-sessions",
+                        "Herdr session resume",
+                        "Captures active local Herdr panes with exact per-pane session IDs (agy --resume, claude --resume, codex, opencode, tmux, zellij), parks herdr-core on exit, and resumes idle panes after reboot.",
+                        cfg.restore_herdr_sessions,
+                        Box::new(cx.listener(|this, _, _, cx| {
+                            this.config.restore_herdr_sessions =
+                                !this.config.restore_herdr_sessions;
+                            this.config_dirty = true;
+                            this.close_warned = false;
+                            cx.notify();
+                        })),
+                    ))
+                    .child(toggle_row(
+                        "toggle-clean-exit",
+                        "Clean browser restore (no 'Restore pages?' popup)",
+                        "Marks Chromium-family profiles cleanly exited before restore so multi-window tabs reopen smoothly. Enable 'Continue where you left off' in your browser for full tab restore.",
+                        cfg.mark_browser_clean_exit,
+                        Box::new(cx.listener(|this, _, _, cx| {
+                            this.config.mark_browser_clean_exit =
+                                !this.config.mark_browser_clean_exit;
+                            this.config_dirty = true;
+                            this.close_warned = false;
+                            cx.notify();
+                        })),
+                    ))
+                    .child(toggle_row(
                         "toggle-mux-reattach",
-                        "Auto-reattach tmux & zellij sessions",
-                        "Reopen terminals running tmux or zellij directly back into their saved session on restore.",
+                        "Auto-reattach tmux & zellij in standalone terminals",
+                        "Reopens Foot, Ghostty, Kitty, or Alacritty windows running tmux or zellij directly back into their saved session on restore.",
                         cfg.reattach_multiplexers,
                         Box::new(cx.listener(|this, _, _, cx| {
                             this.config.reattach_multiplexers =
@@ -2636,29 +2859,30 @@ impl Manager {
                         })),
                     ))
                     .child(toggle_row(
-                        "toggle-herdr-sessions",
-                        "Restore sessions inside Herdr",
-                        "Capture active local Herdr panes (agy, claude, codex, tmux, zellij), park herdr-core on exit, and resume idle panes after reboot.",
-                        cfg.restore_herdr_sessions,
+                        "toggle-special-ws",
+                        "Include special (scratchpad) workspaces",
+                        "Saves and restores windows open on Hyprland special:* scratchpad workspaces alongside regular workspaces.",
+                        cfg.capture_special_workspaces,
                         Box::new(cx.listener(|this, _, _, cx| {
-                            this.config.restore_herdr_sessions =
-                                !this.config.restore_herdr_sessions;
+                            this.config.capture_special_workspaces =
+                                !this.config.capture_special_workspaces;
                             this.config_dirty = true;
                             this.close_warned = false;
                             cx.notify();
                         })),
                     ))
-                    .child(chip_section(
-                        "Relaunch foreground terminal programs",
-                        "Programs automatically rerun inside their terminal on restore (supports trailing * globs). Click any chip to remove.",
-                        ConfigList::RelaunchForeground,
-                        &cfg.relaunch_foreground,
-                        &fg_presets,
-                        cx,
-                    ))
+                    // Section 2: Ignored Windows
+                    .child(
+                        div()
+                            .pt_2()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(t.fg_dim)
+                            .child("IGNORED WINDOWS"),
+                    )
                     .child(chip_section(
                         "Ignored window classes",
-                        "Window classes (or prefix*) skipped during capture. Quick-add shows classes currently open on your desktop.",
+                        "Apps listed under ACTIVE are skipped when saving layouts (click an active ✓ chip to remove it). Suggestions show apps currently open on your desktop.",
                         ConfigList::IgnoreClasses,
                         &cfg.ignore_classes,
                         &live_classes,
@@ -2666,141 +2890,199 @@ impl Manager {
                     ))
                     .child(chip_section(
                         "Ignored window titles",
-                        "Window titles (or prefix*) skipped during capture (useful for dialogs sharing an app's class).",
+                        "Transient dialogs or popups matched by title (supports trailing * wildcard). Click any ✓ chip to remove.",
                         ConfigList::IgnoreTitles,
                         &cfg.ignore_titles,
                         &title_presets,
                         cx,
                     ))
-                    .child(chip_section(
-                        "Terminal emulator classes",
-                        "Window classes treated as terminals so their shell working directory and foreground app are captured.",
-                        ConfigList::TerminalClasses,
-                        &cfg.terminal_classes,
-                        &[],
-                        cx,
-                    ))
-                    .child(chip_section(
-                        "Extra captured environment variables",
-                        "Additional env vars preserved from each process and restored on relaunch.",
-                        ConfigList::CaptureEnv,
-                        &cfg.capture_env,
-                        &env_presets,
-                        cx,
-                    ))
+                    // Section 3: Collapsible Advanced Rules
                     .child(
                         div()
-                            .w_full()
-                            .min_w_0()
+                            .id("toggle-advanced-settings")
+                            .mt_2()
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .bg(t.bg_light)
+                            .border_1()
+                            .border_color(if adv_open {
+                                t.tint(t.accent, 0.45)
+                            } else {
+                                t.hairline()
+                            })
+                            .cursor_pointer()
+                            .hover(move |s| s.border_color(t.accent))
                             .flex()
-                            .flex_col()
+                            .items_center()
                             .gap_2()
-                            .px_3()
-                            .py_3()
-                            .rounded_md()
-                            .bg(t.bg_light)
-                            .border_1()
-                            .border_color(t.hairline())
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(t.fg_bright)
-                                    .child("Protected from SIGTERM on prepare-exit (built-in)"),
-                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.settings_advanced_open = !this.settings_advanced_open;
+                                cx.notify();
+                            }))
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(t.fg_dim)
-                                    .child("Click a built-in pattern to toggle whether `encore prepare-exit` skips sending SIGTERM to it."),
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(t.fg_bright)
+                                    .child(if adv_open {
+                                        "▾ Advanced rules"
+                                    } else {
+                                        "▸ Advanced rules"
+                                    }),
                             )
                             .child(
                                 div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .gap_1()
-                                    .children(DEFAULT_NEVER_SIGNAL.iter().enumerate().map(
-                                        |(i, &pat)| {
-                                            let protected =
-                                                !cfg.signal_anyway.iter().any(|p| p == pat);
-                                            div()
-                                                .id(ElementId::NamedInteger(
-                                                    "sig-builtin".into(),
-                                                    i as u64,
-                                                ))
-                                                .px_2()
-                                                .py(px(2.))
-                                                .rounded_sm()
-                                                .cursor_pointer()
-                                                .text_xs()
-                                                .bg(if protected {
-                                                    t.tint(t.accent, 0.16)
-                                                } else {
-                                                    t.bg_dark
-                                                })
-                                                .border_1()
-                                                .border_color(if protected {
-                                                    t.tint(t.accent, 0.45)
-                                                } else {
-                                                    t.hairline()
-                                                })
-                                                .text_color(if protected {
-                                                    t.fg_bright
-                                                } else {
-                                                    t.fg_dim
-                                                })
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.toggle_builtin_never_signal(pat, cx)
-                                                }))
-                                                .child(if protected {
-                                                    format!("✓ {pat}")
-                                                } else {
-                                                    format!("○ {pat}")
-                                                })
-                                        },
-                                    )),
-                            ),
+                                    .flex_1()
+                                    .text_xs()
+                                    .text_color(t.fg_dim)
+                                    .child(adv_summary),
+                            )
+                            .child(tinted_pill(
+                                if adv_open { "Hide" } else { "Configure" },
+                                t.fg_dim,
+                                t,
+                            )),
                     )
-                    .child(chip_section(
-                        "Additional do-not-signal patterns (never_signal)",
-                        "Extra apps `encore prepare-exit` will not send SIGTERM to.",
-                        ConfigList::NeverSignal,
-                        &cfg.never_signal,
-                        &[],
-                        cx,
-                    ))
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .px_3()
-                            .py_3()
-                            .rounded_md()
-                            .bg(t.bg_light)
-                            .border_1()
-                            .border_color(t.hairline())
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(t.fg_bright)
-                                    .child("Built-in multi-window app commands"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(t.fg_dim)
-                                    .child("Used automatically for secondary windows; customize under [new_window_commands] in config.toml."),
-                            )
-                            .children(new_window::BUILTIN.iter().map(|(cls, argv)| {
-                                div()
-                                    .font_family("monospace")
-                                    .text_xs()
-                                    .text_color(t.fg)
-                                    .child(format!("{cls}  →  {}", argv.join(" ")))
-                            })),
-                    ),
+                    .when(adv_open, |d| {
+                        d.child(chip_section(
+                            "Relaunch foreground terminal programs",
+                            "Optional: rerun specific CLI apps inside standalone terminals on restore. Most users don't need this — tmux, zellij, and Herdr panes are already handled by the Core toggles above.",
+                            ConfigList::RelaunchForeground,
+                            &cfg.relaunch_foreground,
+                            &fg_presets,
+                            cx,
+                        ))
+                        .child(chip_section(
+                            "Terminal emulator classes",
+                            "Built-in defaults already cover Ghostty, Foot, Kitty, Alacritty, WezTerm, Rio, Contour, and Konsole. Only add custom terminal classes here if yours isn't listed.",
+                            ConfigList::TerminalClasses,
+                            &cfg.terminal_classes,
+                            &[],
+                            cx,
+                        ))
+                        .child(chip_section(
+                            "Extra captured environment variables",
+                            "Optional: extra env vars copied from running apps and re-applied on relaunch (standard browser & Wayland desktop vars are already captured automatically).",
+                            ConfigList::CaptureEnv,
+                            &cfg.capture_env,
+                            &env_presets,
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .px_3()
+                                .py_3()
+                                .rounded_md()
+                                .bg(t.bg_light)
+                                .border_1()
+                                .border_color(t.hairline())
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.fg_bright)
+                                        .child("Protected from SIGTERM on logout/reboot (built-in)"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(t.fg_dim)
+                                        .child("Creative/document apps that might hold unsaved work. Checked (✓) apps are NOT signalled by `encore prepare-exit`; click any chip to toggle."),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap_1()
+                                        .children(DEFAULT_NEVER_SIGNAL.iter().enumerate().map(
+                                            |(i, &pat)| {
+                                                let protected =
+                                                    !cfg.signal_anyway.iter().any(|p| p == pat);
+                                                div()
+                                                    .id(ElementId::NamedInteger(
+                                                        "sig-builtin".into(),
+                                                        i as u64,
+                                                    ))
+                                                    .px_2()
+                                                    .py(px(2.))
+                                                    .rounded_sm()
+                                                    .cursor_pointer()
+                                                    .text_xs()
+                                                    .bg(if protected {
+                                                        t.tint(t.green, 0.14)
+                                                    } else {
+                                                        t.bg_dark
+                                                    })
+                                                    .border_1()
+                                                    .border_color(if protected {
+                                                        t.tint(t.green, 0.40)
+                                                    } else {
+                                                        t.hairline()
+                                                    })
+                                                    .text_color(if protected {
+                                                        t.fg_bright
+                                                    } else {
+                                                        t.fg_dim
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.toggle_builtin_never_signal(pat, cx)
+                                                    }))
+                                                    .child(if protected {
+                                                        format!("✓ {pat}")
+                                                    } else {
+                                                        format!("○ {pat}")
+                                                    })
+                                            },
+                                        )),
+                                ),
+                        )
+                        .child(chip_section(
+                            "Additional exit-protected apps (never_signal)",
+                            "Extra window classes that `encore prepare-exit` will not send SIGTERM to.",
+                            ConfigList::NeverSignal,
+                            &cfg.never_signal,
+                            &[],
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .px_3()
+                                .py_3()
+                                .rounded_md()
+                                .bg(t.bg_light)
+                                .border_1()
+                                .border_color(t.hairline())
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.fg_bright)
+                                        .child("Built-in multi-window app commands (read-only reference)"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(t.fg_dim)
+                                        .child("Used automatically when restoring multiple windows of these apps; override under [new_window_commands] in config.toml."),
+                                )
+                                .children(new_window::BUILTIN.iter().map(|(cls, argv)| {
+                                    div()
+                                        .font_family("monospace")
+                                        .text_xs()
+                                        .text_color(t.fg)
+                                        .child(format!("{cls}  →  {}", argv.join(" ")))
+                                })),
+                        )
+                    }),
             )
             .into_any_element()
     }

@@ -180,6 +180,21 @@ elif ! grep -q '"encore"' "$MENU_FILE"; then
   echo "    Paste the \"encore\" line from $SHARE/omarchy-menu.jsonc into it."
 fi
 
+echo "==> Installing Encore agent skill (for agy, claude, codex, opencode)"
+SKILL_SRC=""
+if [[ -f "/usr/share/encore/skills/encore/SKILL.md" ]]; then
+  SKILL_SRC="/usr/share/encore/skills/encore"
+elif [[ -f "$SHARE/../skills/encore/SKILL.md" ]]; then
+  SKILL_SRC="$(cd "$SHARE/../skills/encore" && pwd)"
+fi
+if [[ -n "$SKILL_SRC" ]]; then
+  mkdir -p "$HOME/.agents/skills"
+  ln -sfn "$SKILL_SRC" "$HOME/.agents/skills/encore"
+  if [[ -d "$HOME/.gemini/config/skills" ]]; then
+    ln -sfn "$SKILL_SRC" "$HOME/.gemini/config/skills/encore"
+  fi
+fi
+
 echo "==> Restarting Omarchy shell so the updated bar widget loads"
 omarchy restart shell >/dev/null 2>&1 || true
 

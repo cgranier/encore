@@ -159,8 +159,13 @@ crates/encore-ui   GPUI layout manager window with live Omarchy theme sync
 omarchy/           encore-setup, encore-menu, post-boot hook, systemd unit,
                    menu extension row, and cgranier.encore Quickshell bar widget
 pkgbuild/          Arch Linux PKGBUILD, desktop entry, and SVG icon
+skills/encore/     Bundled Agent Skill (SKILL.md) for AI coding assistants
 docs/images/       README screenshots
 ```
+
+## Agent Skill
+
+Encore ships an open-standard Agent Skill ([`skills/encore/SKILL.md`](skills/encore/SKILL.md)) installed automatically by `encore-setup` into `~/.agents/skills/encore` (and `~/.gemini/config/skills/encore` when present). It teaches Antigravity (`agy`), Claude Code, Codex, OpenCode, and Cursor how to run `encore doctor`, safely edit `config.toml`, troubleshoot multi-monitor/browser/Herdr setups, and file sanitized bug reports or pull requests to this repo.
 
 ## Development
 
