@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "cgranier.encore",
   "name": "Encore",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "author": "Carlos Granier",
   "license": "MIT",
   "description": "Encore session indicator on the bar; hover for active layout and autosave details, click for quick switcher popup.",
