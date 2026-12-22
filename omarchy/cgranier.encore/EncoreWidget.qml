@@ -33,9 +33,39 @@ BarWidget {
   property bool hasPrevious: false
   property string monitorProfile: ""
   property bool showBackups: false
+  property int selectedIndex: 0
+  property string filterText: ""
+  property bool filtering: false
   // Bounded list of `{ name, kind, windows, workspaces, icons, savedLocal }` for the PopupCard.
   property var layoutEntries: []
   property var backupEntries: []
+
+  function filteredEntries() {
+    var q = String(root.filterText || "").trim().toLowerCase()
+    if (q === "") return root.layoutEntries
+    var out = []
+    for (var i = 0; i < root.layoutEntries.length; i++) {
+      if (root.layoutEntries[i].name.toLowerCase().indexOf(q) >= 0)
+        out.push(root.layoutEntries[i])
+    }
+    return out
+  }
+
+  function clampSelection() {
+    var items = filteredEntries()
+    if (items.length === 0) root.selectedIndex = 0
+    else if (root.selectedIndex >= items.length) root.selectedIndex = items.length - 1
+    else if (root.selectedIndex < 0) root.selectedIndex = 0
+  }
+
+  onPopupOpenChanged: {
+    if (popupOpen) {
+      root.filterText = ""
+      root.filtering = false
+      root.selectedIndex = 0
+      keyScope.forceActiveFocus()
+    }
+  }
 
   Commons.Translations {
     id: strings
@@ -299,6 +329,71 @@ BarWidget {
       width: parent.width
       spacing: Style.space(8)
 
+      FocusScope {
+        id: keyScope
+        width: 0
+        height: 0
+        focus: root.popupOpen
+        Keys.onPressed: function(event) {
+          var items = root.filteredEntries()
+          if (event.key === Qt.Key_Escape) {
+            if (root.filtering || root.filterText !== "") {
+              root.filterText = ""
+              root.filtering = false
+              root.clampSelection()
+            } else {
+              root.popupOpen = false
+            }
+            event.accepted = true
+            return
+          }
+          if (event.key === Qt.Key_Down || (!root.filtering && event.key === Qt.Key_J)) {
+            if (items.length > 0) root.selectedIndex = (root.selectedIndex + 1) % items.length
+            event.accepted = true
+            return
+          }
+          if (event.key === Qt.Key_Up || (!root.filtering && event.key === Qt.Key_K)) {
+            if (items.length > 0) root.selectedIndex = (root.selectedIndex - 1 + items.length) % items.length
+            event.accepted = true
+            return
+          }
+          if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+            if (items.length > 0 && root.selectedIndex >= 0 && root.selectedIndex < items.length) {
+              root.runRestore(items[root.selectedIndex].name)
+            }
+            event.accepted = true
+            return
+          }
+          if (root.filtering) {
+            if (event.key === Qt.Key_Backspace) {
+              root.filterText = root.filterText.slice(0, -1)
+              root.clampSelection()
+              event.accepted = true
+              return
+            }
+            if (event.text && event.text.length === 1 && event.text >= " " && event.text !== "\x7f") {
+              root.filterText = (root.filterText + event.text).slice(0, 32)
+              root.clampSelection()
+              event.accepted = true
+              return
+            }
+            return
+          }
+          if (event.key === Qt.Key_Slash) {
+            root.filtering = true
+            event.accepted = true
+          } else if (event.key === Qt.Key_S) {
+            if (items.length > 0 && root.selectedIndex >= 0 && root.selectedIndex < items.length) {
+              root.runSwitch(items[root.selectedIndex].name)
+            }
+            event.accepted = true
+          } else if (event.key === Qt.Key_B && root.hasPrevious) {
+            root.runSwitch("previous")
+            event.accepted = true
+          }
+        }
+      }
+
       // Header: title + live watcher/restore status pill
       Row {
         width: parent.width
@@ -376,7 +471,7 @@ BarWidget {
           width: parent.width
           textFormat: Text.PlainText
           visible: root.monitorProfile !== ""
-          text: "󰍹 " + root.monitorProfile
+          text: "󰍹 " + root.monitorProfile.replace(/_/g, " + ")
           color: Qt.alpha(Commons.Color.popups.text, 0.56)
           font.family: Style.font.family
           font.pixelSize: Style.font.caption
@@ -498,6 +593,34 @@ BarWidget {
         color: Qt.alpha(Commons.Color.popups.text, 0.14)
       }
 
+      // Inline keyboard filter bar (triggered via `/`)
+      Rectangle {
+        visible: root.filtering || root.filterText !== ""
+        width: parent.width
+        radius: Style.space(5)
+        color: Qt.alpha(Commons.Color.accent, 0.12)
+        border.width: 1
+        border.color: Qt.alpha(Commons.Color.accent, 0.45)
+        implicitHeight: filterRowText.implicitHeight + Style.space(8)
+
+        Text {
+          id: filterRowText
+          anchors {
+            left: parent.left
+            right: parent.right
+            verticalCenter: parent.verticalCenter
+            leftMargin: Style.space(8)
+            rightMargin: Style.space(8)
+          }
+          textFormat: Text.PlainText
+          text: root.filterText !== "" ? ("/ " + root.plain(root.filterText)) : "/ Type to filter…"
+          color: root.filterText !== "" ? Commons.Color.popups.text : Qt.alpha(Commons.Color.popups.text, 0.6)
+          font.family: Style.font.family
+          font.pixelSize: Style.font.caption
+          elide: Text.ElideRight
+        }
+      }
+
       // Quick-switch layout list
       Column {
         visible: root.layoutEntries.length > 0
@@ -505,18 +628,22 @@ BarWidget {
         spacing: Style.space(2)
 
         Repeater {
-          model: root.layoutEntries
+          model: root.filteredEntries()
 
           Rectangle {
             required property var modelData
+            required property int index
             readonly property bool isActive: modelData.name === root.layoutName
+            readonly property bool isSelected: index === root.selectedIndex
             width: parent.width
             radius: Style.space(6)
-            color: rowMouse.containsMouse
-              ? Qt.alpha(Commons.Color.accent, 0.18)
+            color: (rowMouse.containsMouse || isSelected)
+              ? Qt.alpha(Commons.Color.accent, 0.20)
               : (isActive ? Qt.alpha(Commons.Color.popups.text, 0.08) : "transparent")
-            border.width: isActive ? 1 : 0
-            border.color: Qt.alpha(Commons.Color.accent, 0.35)
+            border.width: (isSelected || isActive) ? 1 : 0
+            border.color: isSelected
+              ? Qt.alpha(Commons.Color.accent, 0.65)
+              : Qt.alpha(Commons.Color.accent, 0.35)
             implicitHeight: rowCol.implicitHeight + Style.space(12)
 
             Behavior on color {
@@ -806,6 +933,19 @@ BarWidget {
             }
           }
         }
+      }
+      // Keyboard shortcut hint
+      Text {
+        width: parent.width
+        textFormat: Text.PlainText
+        text: root.hasPrevious
+          ? "↑↓ nav · ↵ restore · s switch · b back · / filter"
+          : "↑↓ nav · ↵ restore · s switch · / filter"
+        color: Qt.alpha(Commons.Color.popups.text, 0.45)
+        font.family: Style.font.family
+        font.pixelSize: Style.font.caption
+        horizontalAlignment: Text.AlignHCenter
+        elide: Text.ElideRight
       }
     }
   }

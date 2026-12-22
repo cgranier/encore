@@ -671,7 +671,45 @@ pub fn snapshot_with(name: &str, cfg: &Config) -> Result<Layout> {
             })
             .collect(),
         windows,
+        on_enter: None,
+        on_leave: None,
     })
+}
+
+/// Filter a full session snapshot down to a single workspace (a "workspace
+/// template") keeping only its windows and referenced monitor(s).
+pub fn filter_to_workspace(mut layout: Layout, ws_id: i32) -> Result<Layout> {
+    layout.windows.retain(|w| w.workspace_id == ws_id);
+    if layout.windows.is_empty() {
+        anyhow::bail!("workspace {ws_id} has no capturable windows");
+    }
+    let used_mons: HashSet<String> = layout
+        .windows
+        .iter()
+        .map(|w| w.monitor.clone())
+        .filter(|m| !m.is_empty())
+        .collect();
+    if !used_mons.is_empty() {
+        layout.monitors.retain(|m| used_mons.contains(&m.name));
+    }
+    Ok(layout)
+}
+
+/// Capture a single workspace as a reusable template. When `ws_id` is `None`,
+/// captures the focused monitor's active workspace.
+pub fn snapshot_workspace(name: &str, ws_id: Option<i32>, cfg: &Config) -> Result<Layout> {
+    let full = snapshot_with(name, cfg)?;
+    let target_ws = match ws_id {
+        Some(id) => id,
+        None => full
+            .monitors
+            .iter()
+            .find(|m| m.focused)
+            .or_else(|| full.monitors.first())
+            .and_then(|m| m.active_workspace_id)
+            .ok_or_else(|| anyhow::anyhow!("could not determine the focused workspace"))?,
+    };
+    filter_to_workspace(full, target_ws)
 }
 
 #[cfg(test)]

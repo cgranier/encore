@@ -23,11 +23,19 @@ enum Cmd {
     Save {
         /// Layout name (default: the auto-saved "last")
         name: Option<String>,
+        /// Save only a single workspace as a reusable template (omit ID to
+        /// capture the currently active workspace)
+        #[arg(long, num_args = 0..=1, default_missing_value = "active", value_name = "ID")]
+        ws: Option<String>,
     },
     /// Relaunch the windows of a saved layout
     Restore {
         /// Layout name (default: "last")
         name: Option<String>,
+        /// Stamp the layout onto one workspace instead of its saved workspaces
+        /// (omit ID to target the currently active workspace)
+        #[arg(long, num_args = 0..=1, default_missing_value = "active", value_name = "ID")]
+        ws: Option<String>,
         /// Print the dispatch commands instead of running them
         #[arg(long)]
         dry_run: bool,
@@ -56,6 +64,9 @@ enum Cmd {
         /// Rebuild the tiling only on workspaces that are not on screen
         #[arg(long)]
         no_arrange_on_screen: bool,
+        /// Skip running per-layout on_enter / on_leave hooks
+        #[arg(long)]
+        no_hooks: bool,
     },
     /// Switch the live session to a saved layout: snapshot the current session
     /// to "previous", gracefully close windows not in the target layout, and
@@ -84,6 +95,9 @@ enum Cmd {
         /// Rebuild tiling only on workspaces that are not on screen
         #[arg(long)]
         no_arrange_on_screen: bool,
+        /// Skip running per-layout on_enter / on_leave hooks
+        #[arg(long)]
+        no_hooks: bool,
     },
     /// List saved layouts
     List {
@@ -136,9 +150,21 @@ enum Cmd {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
-        Cmd::Save { name } => {
+        Cmd::Save { name, ws } => {
             let name = name.unwrap_or_else(|| store::AUTO.to_string());
-            let layout = capture::snapshot(&name)?;
+            let layout = match ws {
+                Some(spec) => {
+                    let ws_id = if spec == "active" {
+                        None
+                    } else {
+                        Some(spec.parse::<i32>().with_context(|| {
+                            format!("--ws expects a numeric workspace ID (got `{spec}`)")
+                        })?)
+                    };
+                    capture::snapshot_workspace(&name, ws_id, &config::Config::load()?)?
+                }
+                None => capture::snapshot(&name)?,
+            };
             let path = store::save(&layout)?;
             println!(
                 "saved {} windows to {}",
@@ -148,6 +174,7 @@ fn main() -> Result<()> {
         }
         Cmd::Restore {
             name,
+            ws,
             dry_run,
             stagger,
             all,
@@ -156,13 +183,42 @@ fn main() -> Result<()> {
             no_fixup,
             no_arrange,
             no_arrange_on_screen,
+            no_hooks,
         } => {
             let name = name.unwrap_or_else(|| store::AUTO.to_string());
-            let layout = store::load(&name)?;
+            let mut layout = store::load(&name)?;
+            let stamping_ws = ws.is_some();
+            if let Some(spec) = ws {
+                let mons = hypr::monitors()?;
+                let focused = mons
+                    .iter()
+                    .find(|m| m.focused)
+                    .or_else(|| mons.first())
+                    .ok_or_else(|| anyhow::anyhow!("no Hyprland monitors available"))?;
+                let (target_id, target_name, target_mon) = if spec == "active" {
+                    let nm = if focused.active_workspace.name.is_empty() {
+                        focused.active_workspace.id.to_string()
+                    } else {
+                        focused.active_workspace.name.clone()
+                    };
+                    (focused.active_workspace.id, nm, focused)
+                } else {
+                    let id = spec.parse::<i32>().with_context(|| {
+                        format!("--ws expects a numeric workspace ID (got `{spec}`)")
+                    })?;
+                    let mon = hypr::workspaces()
+                        .ok()
+                        .and_then(|list| list.into_iter().find(|w| w.id == id))
+                        .and_then(|w| mons.iter().find(|m| m.name == w.monitor))
+                        .unwrap_or(focused);
+                    (id, id.to_string(), mon)
+                };
+                layout = restore::remap_to_workspace(&layout, target_id, &target_name, target_mon);
+            }
             let opts = restore::Options {
                 dry_run,
                 stagger: Duration::from_millis(stagger),
-                missing_only: !all,
+                missing_only: !all && !stamping_ws,
                 fixup: if no_fixup {
                     Duration::ZERO
                 } else {
@@ -170,6 +226,7 @@ fn main() -> Result<()> {
                 },
                 arrange: !no_arrange,
                 arrange_on_screen: !no_arrange_on_screen,
+                run_hooks: !no_hooks,
             };
             let report = restore::restore(&layout, &opts)?;
             print_restore_report(&name, &report, dry_run);
@@ -183,6 +240,7 @@ fn main() -> Result<()> {
             no_fixup,
             no_arrange,
             no_arrange_on_screen,
+            no_hooks,
         } => {
             let layout = store::load(&name)?;
             let opts = restore::Options {
@@ -196,6 +254,7 @@ fn main() -> Result<()> {
                 },
                 arrange: !no_arrange,
                 arrange_on_screen: !no_arrange_on_screen,
+                run_hooks: !no_hooks,
             };
             let report = restore::switch(&layout, &opts, !no_save_previous)?;
             print_restore_report(&name, &report, dry_run);

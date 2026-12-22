@@ -65,17 +65,20 @@ For full Omarchy integration details (bar widget settings, menu rows, power-menu
 ## CLI
 
 ```bash
-encore save [name]                # Snapshot the live session (default: "last")
+encore save [name] [--ws [id]]    # Snapshot live session (or one workspace template)
 encore restore [name] [flags]     # Launch missing windows from a saved layout
+  --ws [id]                       #   Stamp template onto active (or target) workspace
   --all                           #   Launch every window, even those already open
   --dry-run                       #   Print rules & commands without executing
   --stagger <ms>                  #   Delay between launches (default: 250)
   --fixup <secs> | --no-fixup     #   Placement fallback window (default: 20s)
   --no-arrange                    #   Skip rebuilding workspace tiling
   --no-arrange-on-screen          #   Skip rebuilding the currently visible workspace
+  --no-hooks                      #   Skip running per-layout on_enter / on_leave hooks
 
 encore switch <name> [flags]      # Context-switch: save "previous", close unrelated
   --no-save-previous              #   windows, move shared apps, launch missing ones
+  --no-hooks                      #   Skip running outgoing on_leave / incoming on_enter hooks
   --dry-run                       #   Preview closes, moves, and launches
 
 encore list [--json]              # List saved layouts (human table or JSON)

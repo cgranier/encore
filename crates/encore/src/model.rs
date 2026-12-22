@@ -17,6 +17,12 @@ pub struct Layout {
     pub saved_at: DateTime<Utc>,
     pub monitors: Vec<MonitorInfo>,
     pub windows: Vec<WindowEntry>,
+    /// Optional shell command executed after restoring or switching into this layout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_enter: Option<String>,
+    /// Optional shell command executed before switching away from this layout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_leave: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

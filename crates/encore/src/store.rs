@@ -442,6 +442,8 @@ pub(crate) mod testutil {
                 .enumerate()
                 .map(|(i, c)| window(c, 100 + i as i32))
                 .collect(),
+            on_enter: None,
+            on_leave: None,
         }
     }
 }

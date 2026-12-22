@@ -112,6 +112,45 @@ impl Draft {
         true
     }
 
+    /// Move window `i` directly onto `ws_id` / `ws_name` (and optionally
+    /// update its target monitor when dragged onto a workspace on another
+    /// display).
+    pub fn move_to_workspace(
+        &mut self,
+        i: usize,
+        ws_id: i32,
+        ws_name: &str,
+        monitor: Option<&str>,
+    ) -> bool {
+        let Some(w) = self.edited.windows.get_mut(i) else {
+            return false;
+        };
+        let mon_changed = monitor.is_some_and(|m| !m.is_empty() && w.monitor != m);
+        if w.workspace_id == ws_id && w.workspace_name == ws_name && !mon_changed {
+            return false;
+        }
+        w.workspace_id = ws_id;
+        w.workspace_name = ws_name.to_string();
+        if let Some(m) = monitor.filter(|m| !m.is_empty()) {
+            w.monitor = m.to_string();
+        }
+        true
+    }
+
+    pub fn set_on_enter(&mut self, text: &str) -> bool {
+        let next = normalize_command(text);
+        let changed = self.edited.on_enter != next;
+        self.edited.on_enter = next;
+        changed
+    }
+
+    pub fn set_on_leave(&mut self, text: &str) -> bool {
+        let next = normalize_command(text);
+        let changed = self.edited.on_leave != next;
+        self.edited.on_leave = next;
+        changed
+    }
+
     pub fn toggle_floating(&mut self, i: usize) -> bool {
         let Some(w) = self.edited.windows.get_mut(i) else {
             return false;
@@ -304,6 +343,8 @@ mod tests {
             saved_at: chrono::Utc::now(),
             monitors: Vec::new(),
             windows: vec![w("kitty"), w("firefox")],
+            on_enter: None,
+            on_leave: None,
         }
     }
 

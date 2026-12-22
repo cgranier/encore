@@ -71,6 +71,8 @@ pub struct Options {
     /// Also rebuild the workspace being looked at (the focused monitor's
     /// active one). Login restore needs it for the workspace it starts on.
     pub arrange_on_screen: bool,
+    /// Execute optional `on_enter` / `on_leave` layout hook commands.
+    pub run_hooks: bool,
 }
 
 impl Default for Options {
@@ -82,6 +84,7 @@ impl Default for Options {
             fixup: Duration::from_secs(20),
             arrange: true,
             arrange_on_screen: true,
+            run_hooks: true,
         }
     }
 }
@@ -1060,6 +1063,198 @@ pub fn switch(layout: &Layout, opts: &Options, save_previous: bool) -> Result<Re
     switch_with_progress(layout, opts, save_previous, |_| {})
 }
 
+/// Human-readable preview of what `encore switch` will close, keep, and launch.
+#[derive(Debug, Clone, Default)]
+pub struct SwitchPreview {
+    pub close: Vec<String>,
+    pub keep: Vec<String>,
+    pub launch: Vec<String>,
+}
+
+/// Compute a non-destructive preview of switching the live session to `layout`.
+pub fn preview_switch(
+    layout: &Layout,
+    live: &[Client],
+    cfg: &crate::config::Config,
+) -> SwitchPreview {
+    let entries: Vec<(usize, &WindowEntry)> = layout
+        .windows
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| !w.disabled)
+        .collect();
+    let entry_refs: Vec<&WindowEntry> = entries.iter().map(|(_, w)| *w).collect();
+    let matches = match_present(&entry_refs, live);
+    let mut matched_live: HashSet<usize> = HashSet::new();
+    let mut keep = Vec::new();
+    let mut launch = Vec::new();
+    for ((_, w), m) in entries.into_iter().zip(matches) {
+        if let Some(live_idx) = m {
+            matched_live.insert(live_idx);
+            keep.push(label(w));
+        } else if !w.secondary {
+            launch.push(label(w));
+        }
+    }
+    let close = live
+        .iter()
+        .enumerate()
+        .filter(|(i, c)| {
+            c.mapped
+                && !c.hidden
+                && !matched_live.contains(i)
+                && !cfg.is_ignored(&c.class)
+                && !cfg.is_title_ignored(&c.title)
+        })
+        .map(|(_, c)| {
+            if c.title.is_empty() {
+                c.class.clone()
+            } else {
+                format!("{} ({})", c.class, c.title)
+            }
+        })
+        .collect();
+    SwitchPreview {
+        close,
+        keep,
+        launch,
+    }
+}
+
+/// Rewrite every window of `layout` onto `target_ws_id` / `target_mon` so a
+/// saved single-workspace template can be stamped onto any workspace & display,
+/// scaling window coordinates proportionally from the saved monitor's logical
+/// bounds into the target monitor's logical bounds.
+pub fn remap_to_workspace(
+    layout: &Layout,
+    target_ws_id: i32,
+    target_ws_name: &str,
+    target_mon: &hypr::Monitor,
+) -> Layout {
+    let logical_size = |w: i32, h: i32, scale: f32, transform: i32| -> (f32, f32) {
+        let s = if scale > 0.0 { scale } else { 1.0 };
+        if transform % 2 == 1 {
+            ((h as f32 / s).max(1.0), (w as f32 / s).max(1.0))
+        } else {
+            ((w as f32 / s).max(1.0), (h as f32 / s).max(1.0))
+        }
+    };
+    let (tw, th) = logical_size(
+        target_mon.width,
+        target_mon.height,
+        target_mon.scale,
+        target_mon.transform,
+    );
+    let mut out = layout.clone();
+    for w in &mut out.windows {
+        if let Some(src) = layout.monitors.iter().find(|m| m.name == w.monitor) {
+            let (sw, sh) = logical_size(src.width, src.height, src.scale, src.transform);
+            let rx = (w.at[0] - src.x) as f32 / sw;
+            let ry = (w.at[1] - src.y) as f32 / sh;
+            let rw = w.size[0] as f32 / sw;
+            let rh = w.size[1] as f32 / sh;
+            w.at = [
+                target_mon.x + (rx * tw).round() as i32,
+                target_mon.y + (ry * th).round() as i32,
+            ];
+            w.size = [
+                (rw * tw).round().max(1.0) as i32,
+                (rh * th).round().max(1.0) as i32,
+            ];
+        }
+        w.workspace_id = target_ws_id;
+        w.workspace_name = target_ws_name.to_string();
+        w.monitor = target_mon.name.clone();
+    }
+    out.monitors = vec![MonitorInfo {
+        id: target_mon.id,
+        name: target_mon.name.clone(),
+        width: target_mon.width,
+        height: target_mon.height,
+        x: target_mon.x,
+        y: target_mon.y,
+        scale: target_mon.scale,
+        transform: target_mon.transform,
+        active_workspace_id: Some(target_ws_id),
+        active_workspace_name: Some(target_ws_name.to_string()),
+        focused: target_mon.focused,
+    }];
+    out
+}
+
+/// Run a per-layout hook (`on_enter` or `on_leave`) via `sh -c` with a 15s
+/// bound so a misbehaving hook never blocks restore indefinitely.
+pub fn run_layout_hook(
+    phase: &str,
+    layout_name: &str,
+    cmd: &str,
+    dry_run: bool,
+    report: &mut Report,
+) {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let tag = format!("hook {phase} ({layout_name})");
+    if dry_run {
+        println!("# {tag}: {trimmed}");
+        report.arranged.push((tag, format!("would run `{trimmed}`")));
+        return;
+    }
+    let mut child = match std::process::Command::new("sh")
+        .args(["-c", trimmed])
+        .env("ENCORE_LAYOUT", layout_name)
+        .env("ENCORE_HOOK", phase)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            report.notes.push((tag, format!("could not run hook: {e}")));
+            return;
+        }
+    };
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    report.arranged.push((tag, format!("ran `{trimmed}`")));
+                } else {
+                    let mut err = String::new();
+                    if let Some(mut s) = child.stderr.take() {
+                        let _ = std::io::Read::read_to_string(&mut s, &mut err);
+                    }
+                    let msg = err.trim();
+                    report.notes.push((
+                        tag,
+                        if msg.is_empty() {
+                            format!("exited with {status}")
+                        } else {
+                            format!("exited with {status}: {msg}")
+                        },
+                    ));
+                }
+                return;
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    report.notes.push((tag, "timed out after 15s".into()));
+                    return;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => {
+                report.notes.push((tag, format!("wait failed: {e}")));
+                return;
+            }
+        }
+    }
+}
+
 /// [`switch`] with streaming progress events.
 pub fn switch_with_progress(
     layout: &Layout,
@@ -1078,6 +1273,17 @@ pub fn switch_with_progress(
     let live_monitors = hypr::monitors().unwrap_or_default();
     let connected: Option<Vec<String>> = (!live_monitors.is_empty())
         .then(|| live_monitors.iter().map(|m| m.name.clone()).collect());
+
+    // Run `on_leave` of the outgoing active layout (if any and distinct).
+    if opts.run_hooks {
+        if let Some(prev_name) = crate::store::restored().filter(|n| n != &layout.name) {
+            if let Ok(prev_layout) = crate::store::load(&prev_name) {
+                if let Some(cmd) = prev_layout.on_leave.as_deref() {
+                    run_layout_hook("on_leave", &prev_layout.name, cmd, opts.dry_run, &mut report);
+                }
+            }
+        }
+    }
 
     // Snapshot the outgoing session to `previous` so 1-click switch-back works
     // (including toggling back and forth via `encore switch previous`).
@@ -1720,6 +1926,11 @@ fn restore_inner(
     }
     if (fresh_session || force_focus_workspaces) && !opts.dry_run {
         restore_active_workspaces(layout, &live_monitors);
+    }
+    if opts.run_hooks {
+        if let Some(cmd) = layout.on_enter.as_deref() {
+            run_layout_hook("on_enter", &layout.name, cmd, opts.dry_run, report);
+        }
     }
     Ok(())
 }
@@ -3570,6 +3781,8 @@ mod tests {
                     ..Default::default()
                 },
             ],
+            on_enter: None,
+            on_leave: None,
         };
         let live = vec![
             client("0x1", "foot", "", 1, "1"),       // shared, wrong ws -> reposition
@@ -3618,5 +3831,64 @@ mod tests {
                 workspace: "3".into(),
             }]
         );
+    }
+
+    #[test]
+    fn remap_to_workspace_scales_geometry_and_updates_target() {
+        let src_mon = MonitorInfo {
+            id: 0,
+            name: "eDP-1".into(),
+            width: 2400,
+            height: 1600,
+            x: 0,
+            y: 0,
+            scale: 2.0, // logical 1200x800
+            transform: 0,
+            active_workspace_id: Some(5),
+            active_workspace_name: Some("5".into()),
+            focused: true,
+        };
+        let tpl = Layout {
+            schema: crate::model::SCHEMA,
+            name: "dev-ws".into(),
+            saved_at: chrono::Utc::now(),
+            monitors: vec![src_mon],
+            windows: vec![WindowEntry {
+                class: "foot".into(),
+                initial_class: "foot".into(),
+                workspace_id: 5,
+                workspace_name: "5".into(),
+                monitor: "eDP-1".into(),
+                at: [0, 0],
+                size: [600, 800], // left half of 1200x800
+                ..Default::default()
+            }],
+            on_enter: None,
+            on_leave: None,
+        };
+        let dst_mon = hypr::Monitor {
+            id: 1,
+            name: "DP-2".into(),
+            width: 3840,
+            height: 2160,
+            x: 1500,
+            y: 0,
+            scale: 1.5, // logical 2560x1440
+            transform: 0,
+            active_workspace: hypr::WorkspaceRef {
+                id: 12,
+                name: "12".into(),
+            },
+            special_workspace: hypr::WorkspaceRef {
+                id: 0,
+                name: String::new(),
+            },
+            focused: true,
+        };
+        let stamped = remap_to_workspace(&tpl, 12, "12", &dst_mon);
+        assert_eq!(stamped.windows[0].workspace_id, 12);
+        assert_eq!(stamped.windows[0].monitor, "DP-2");
+        assert_eq!(stamped.windows[0].at, [1500, 0]);
+        assert_eq!(stamped.windows[0].size, [1280, 1440]); // exact left half of 2560x1440!
     }
 }
