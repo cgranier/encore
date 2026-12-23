@@ -3,7 +3,7 @@
 # Downloads the official Arch package artifact from GitHub Releases.
 
 pkgname=encore-session-bin
-pkgver=0.6.0
+pkgver=0.6.1
 pkgrel=1
 pkgdesc='Session save and restore for Hyprland on Omarchy (prebuilt binary)'
 arch=('x86_64')

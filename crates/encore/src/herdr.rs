@@ -608,7 +608,7 @@ mod tests {
             "terminals": [
                 {"address": "t12", "agent": "antigravity", "cwd": "/home/u/encore", "state": "live", "where": "encore / 1"},
                 {"address": "t2", "agent": "bash", "cwd": "/home/u", "state": "live", "where": "arcade / 1"},
-                {"address": "cortex/t4", "agent": "claude", "cwd": "/srv", "state": "live", "where": "rctv / 1"},
+                {"address": "remote/t4", "agent": "claude", "cwd": "/srv", "state": "live", "where": "remote / 1"},
                 {"address": "t99", "agent": "claude", "cwd": "/tmp", "state": "finished", "where": "old"}
             ]
         }"#;
