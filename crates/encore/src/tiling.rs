@@ -48,8 +48,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 pub const MIN_RATIO: f64 = 0.1;
 pub const MAX_RATIO: f64 = 1.9;
 /// `split_width_multiplier` bounds: the values used to force a direction.
-const MULT_SIDE: f64 = 0.1;
-const MULT_STACK: f64 = 3.0;
+// Lua numbers are doubles. Hyprland 0.57 compares them against a float
+// minimum, so the double literal 0.1 is slightly too small.
+pub(crate) const MULT_SIDE: f64 = 0.1_f32 as f64;
+pub(crate) const MULT_STACK: f64 = 3.0;
 /// How clearly a tile must be on one side of a multiplier.
 const ASPECT_MARGIN: f64 = 2.0;
 /// How far inside a window the pointer must be (beyond the border grab

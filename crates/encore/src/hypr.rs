@@ -779,11 +779,15 @@ fn tiling_lua(
                 ));
             }
             Op::Insert { win, side_by_side, new_first, ratio, near_pointer } => lua.push_str(&format!(
-                "S({{ use_active_for_splits = {near}, force_split = {fs}, split_width_multiplier = {mult}, default_split_ratio = {r:.6} }}) \
+                "S({{ use_active_for_splits = {near}, force_split = {fs}, split_width_multiplier = {mult:?}, default_split_ratio = {r:.6} }}) \
                  D(hl.dsp.window.float({{ action = \"disable\", window = W[{n}] }})) floated[{n}] = nil ",
                 near = near_pointer,
                 fs = if new_first { 1 } else { 2 },
-                mult = if side_by_side { "0.1" } else { "3.0" },
+                mult = if side_by_side {
+                    crate::tiling::MULT_SIDE
+                } else {
+                    crate::tiling::MULT_STACK
+                },
                 r = ratio.clamp(crate::tiling::MIN_RATIO, crate::tiling::MAX_RATIO),
                 n = win + 1
             )),
@@ -1009,6 +1013,21 @@ mod tests {
         assert!(lua.contains(
             "hl.dsp.window.move({ workspace = \"special:magic\", follow = false, window = w })"
         ));
+    }
+
+    #[test]
+    fn side_split_respects_hyprland_float_minimum() {
+        let ops = [crate::tiling::Op::Insert {
+            win: 0,
+            side_by_side: true,
+            new_first: false,
+            ratio: 1.0,
+            near_pointer: false,
+        }];
+        let lua = tiling_lua(&["0xa1".to_string()], &ops, None, None, None);
+        let value = lua.split_once("split_width_multiplier = ").unwrap().1;
+        let mult: f64 = value.split(',').next().unwrap().parse().unwrap();
+        assert!(mult >= f64::from(0.1_f32) && mult < 0.101);
     }
 
     #[test]
