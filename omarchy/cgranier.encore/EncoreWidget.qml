@@ -31,6 +31,8 @@ BarWidget {
   property int backupCount: 0
   property bool hasSkipped: false
   property bool hasPrevious: false
+  property int previousWindows: 0
+  property string previousTime: ""
   property string monitorProfile: ""
   property bool showBackups: false
   property int selectedIndex: 0
@@ -170,6 +172,8 @@ BarWidget {
     var saved = 0
     var backups = 0
     var skipped = false
+    var prevWin = 0
+    var prevTime = ""
     var savedRows = []
     var autoRows = []
     var backupRows = []
@@ -199,9 +203,11 @@ BarWidget {
         backupRows.push(row)
       } else if (kind === "skipped") {
         skipped = true
-      } else if (kind === "previous" || kind === "profile") {
-        // Shown via dedicated switch-back action or monitor-profile badge;
-        // omit from primary saved list to keep the popup uncluttered.
+      } else if (kind === "previous") {
+        prevWin = count
+        prevTime = when
+      } else if (kind === "profile") {
+        // Shown via monitor-profile badge; omit from primary saved list.
       } else {
         saved++
         savedRows.push(row)
@@ -215,6 +221,8 @@ BarWidget {
     root.savedCount = saved
     root.backupCount = backups
     root.hasSkipped = skipped
+    root.previousWindows = prevWin
+    root.previousTime = prevTime
     // Show user-saved layouts first, then `last`, capped for compact display.
     root.layoutEntries = savedRows.concat(autoRows).slice(0, 12)
     root.backupEntries = backupRows.slice(0, 6)
@@ -283,6 +291,15 @@ BarWidget {
     root.bar.run("if command -v " + shellQuote(root.menuCommand) + " >/dev/null; then "
       + shellQuote(root.menuCommand) + " switch " + valid
       + "; else " + shellQuote(root.encoreCommand) + " switch " + valid + "; fi")
+    refreshTimer.restart()
+  }
+
+  function dismissPrevious() {
+    if (!root.bar) return
+    root.hasPrevious = false
+    root.previousWindows = 0
+    root.previousTime = ""
+    root.bar.run(shellQuote(root.encoreCommand) + " delete previous")
     refreshTimer.restart()
   }
 
@@ -583,7 +600,7 @@ BarWidget {
         }
       }
 
-      // 1-click switch-back pill when `previous` exists
+      // 1-click switch-back pill when `previous` (snapshot before last `switch`) exists
       Rectangle {
         visible: root.hasPrevious
         width: parent.width
@@ -593,33 +610,10 @@ BarWidget {
           : Qt.alpha(Commons.Color.accent, 0.12)
         border.width: 1
         border.color: Qt.alpha(Commons.Color.accent, 0.35)
-        implicitHeight: prevRow.implicitHeight + Style.space(10)
+        implicitHeight: prevContent.implicitHeight + Style.space(12)
 
         Behavior on color {
           ColorAnimation { duration: Style.duration(150); easing.type: Easing.OutCubic }
-        }
-
-        Row {
-          id: prevRow
-          anchors.centerIn: parent
-          spacing: Style.space(6)
-
-          Text {
-            textFormat: Text.PlainText
-            text: "󰕌"
-            color: Commons.Color.accent
-            font.family: Style.font.family
-            font.pixelSize: Style.font.caption
-          }
-
-          Text {
-            textFormat: Text.PlainText
-            text: strings.t("action.switchBack")
-            color: Commons.Color.popups.text
-            font.family: Style.font.family
-            font.pixelSize: Style.font.caption
-            font.bold: true
-          }
         }
 
         MouseArea {
@@ -628,6 +622,89 @@ BarWidget {
           hoverEnabled: true
           cursorShape: Qt.PointingHandCursor
           onClicked: root.runSwitch("previous")
+        }
+
+        Row {
+          id: prevContent
+          anchors {
+            left: parent.left
+            right: parent.right
+            verticalCenter: parent.verticalCenter
+            leftMargin: Style.space(10)
+            rightMargin: Style.space(8)
+          }
+          spacing: Style.space(8)
+
+          Text {
+            id: prevIcon
+            textFormat: Text.PlainText
+            text: "󰕌"
+            color: Commons.Color.accent
+            font.family: Style.font.family
+            font.pixelSize: Style.font.body
+            anchors.verticalCenter: parent.verticalCenter
+          }
+
+          Column {
+            width: parent.width - prevIcon.implicitWidth - prevDismiss.width - Style.space(16)
+            spacing: Style.space(1)
+            anchors.verticalCenter: parent.verticalCenter
+
+            Text {
+              width: parent.width
+              textFormat: Text.PlainText
+              text: strings.t("action.switchBack")
+              color: Commons.Color.popups.text
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+              font.bold: true
+              elide: Text.ElideRight
+            }
+
+            Text {
+              width: parent.width
+              visible: root.previousWindows > 0 || root.previousTime !== ""
+              textFormat: Text.PlainText
+              text: root.previousTime !== ""
+                ? strings.t("previous.meta").arg(root.formatWindows(root.previousWindows)).arg(root.formatSavedTime(root.previousTime))
+                : root.formatWindows(root.previousWindows)
+              color: Qt.alpha(Commons.Color.popups.text, 0.68)
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+              elide: Text.ElideRight
+            }
+          }
+
+          Rectangle {
+            id: prevDismiss
+            width: Style.space(22)
+            height: Style.space(22)
+            radius: Style.space(4)
+            anchors.verticalCenter: parent.verticalCenter
+            color: prevDismissHover.containsMouse
+              ? Qt.alpha(Commons.Color.popups.text, 0.16)
+              : "transparent"
+
+            Text {
+              anchors.centerIn: parent
+              textFormat: Text.PlainText
+              text: "×"
+              color: Qt.alpha(Commons.Color.popups.text, prevDismissHover.containsMouse ? 1.0 : 0.65)
+              font.family: Style.font.family
+              font.pixelSize: Style.font.body
+            }
+
+            MouseArea {
+              id: prevDismissHover
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: function(mouse) {
+                mouse.accepted = true
+                root.dismissPrevious()
+              }
+            }
+          }
         }
       }
 
