@@ -408,7 +408,7 @@ BarWidget {
       width: Style.space(6)
       height: Style.space(6)
       radius: width / 2
-      color: Theme.accent
+      color: Commons.Color.accent
       anchors.top: parent.top
       anchors.right: parent.right
       anchors.topMargin: Style.space(5)
