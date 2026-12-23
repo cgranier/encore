@@ -13,6 +13,7 @@ pub mod gecko;
 pub mod guard;
 pub mod herdr;
 pub mod hypr;
+pub mod mode_memory;
 pub mod model;
 pub mod new_window;
 pub mod profile;

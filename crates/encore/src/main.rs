@@ -722,11 +722,34 @@ fn watch(debounce: Duration) -> Result<()> {
     let sleep_rx = spawn_sleep_monitor();
     let mut sleeping = false;
     let mut wake_reflow_at: Option<Instant> = None;
-    let mut events = hypr::Events::connect(w.next_deadline(now))
+    let mut mode_memory = encore::mode_memory::ModeMemory::default();
+    let mut preserve_modes = config::Config::load()
+        .map(|c| c.preserve_dwindle_across_modes)
+        .unwrap_or(true);
+    let mut next_cfg_check = now + Duration::from_secs(5);
+    let mut last_ws_sig: Vec<(i32, String, String, i32)> = Vec::new();
+    let mut last_client_observe = now - Duration::from_secs(10);
+    if preserve_modes {
+        if let (Ok(wss), Ok(cls)) = (hypr::workspaces(), hypr::clients()) {
+            last_ws_sig = wss
+                .iter()
+                .map(|ws| (ws.id, ws.name.clone(), ws.tiled_layout.clone(), ws.windows))
+                .collect();
+            mode_memory.observe(now, &wss, &cls);
+            last_client_observe = now;
+        }
+    }
+    let mut events = hypr::Events::connect(w.next_deadline(now).min(Duration::from_millis(500)))
         .context("subscribing to Hyprland events")?;
     while let Some(ev) = events.next() {
         let ev = ev?;
         let now = Instant::now();
+        if now >= next_cfg_check {
+            preserve_modes = config::Config::load()
+                .map(|c| c.preserve_dwindle_across_modes)
+                .unwrap_or(true);
+            next_cfg_check = now + Duration::from_secs(5);
+        }
         while let Ok(entering_sleep) = sleep_rx.try_recv() {
             if entering_sleep {
                 sleeping = true;
@@ -744,6 +767,67 @@ fn watch(debounce: Duration) -> Result<()> {
         if !sleeping {
             w.event(now, &ev.name);
             mon_tracker.on_event(now, &ev.name);
+        }
+        if !sleeping
+            && preserve_modes
+            && !ending()
+            && guard::restore_status() != guard::RestoreStatus::Active
+        {
+            let mode_ev = matches!(
+                ev.name.as_str(),
+                "openwindow"
+                    | "closewindow"
+                    | "movewindow"
+                    | "movewindowv2"
+                    | "changefloatingmode"
+                    | "fullscreen"
+                    | "activewindow"
+                    | "workspace"
+                    | "workspacev2"
+                    | "configreloaded"
+            );
+            if let Ok(wss) = hypr::workspaces() {
+                let sig: Vec<(i32, String, String, i32)> = wss
+                    .iter()
+                    .map(|ws| (ws.id, ws.name.clone(), ws.tiled_layout.clone(), ws.windows))
+                    .collect();
+                let ws_changed = sig != last_ws_sig;
+                let stale_clients = now.saturating_duration_since(last_client_observe)
+                    >= Duration::from_secs(2);
+                if mode_ev || ws_changed || stale_clients {
+                    last_ws_sig = sig;
+                    if let Ok(cls) = hypr::clients() {
+                        mode_memory.observe(now, &wss, &cls);
+                        last_client_observe = now;
+                    }
+                }
+            }
+            for pending in mode_memory.take_due(now) {
+                let ws_label = if pending.ws_id > 0 {
+                    pending.ws_id.to_string()
+                } else {
+                    pending.ws_name.clone()
+                };
+                match restore::restore_dwindle_tree(
+                    pending.ws_id,
+                    &pending.ws_name,
+                    &pending.saved.entries,
+                ) {
+                    Ok(Some(msg)) => {
+                        eprintln!("encore: restored dwindle split tree on workspace {ws_label} ({msg})");
+                        if let (Ok(wss), Ok(cls)) = (hypr::workspaces(), hypr::clients()) {
+                            mode_memory.observe(Instant::now(), &wss, &cls);
+                            last_client_observe = Instant::now();
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        eprintln!(
+                            "encore: could not restore dwindle tree on workspace {ws_label}: {e:#}"
+                        );
+                    }
+                }
+            }
         }
         if !sleeping
             && wake_reflow_at.is_some_and(|t| now >= t)
@@ -784,6 +868,13 @@ fn watch(debounce: Duration) -> Result<()> {
         }
         if let Some(wt) = wake_reflow_at {
             next = next.min(wt.saturating_duration_since(now2).max(Duration::from_millis(100)));
+        }
+        if !sleeping && preserve_modes {
+            let poll = mode_memory
+                .next_deadline(now2)
+                .map(|d| d.max(Duration::from_millis(50)))
+                .unwrap_or(Duration::from_millis(500));
+            next = next.min(poll);
         }
         if sleeping {
             next = next.min(Duration::from_secs(2));

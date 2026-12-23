@@ -56,6 +56,7 @@ Valid keys and their built-in defaults:
 - `auto_monitor_profiles = true` — maintain `profile-<monitors>` layouts and automatically reflow windows/workspaces on monitor connect/disconnect and wake from sleep.
 - `reattach_multiplexers = true` — automatically reattach `tmux` and `zellij` sessions in standalone terminals.
 - `restore_herdr_sessions = true` — capture active local Herdr (`hc`) panes, park `herdr-core` on `encore prepare-exit`, and resume idle panes on restore.
+- `preserve_dwindle_across_modes = true` — remember each workspace's `dwindle` split tree and ratios when switching to `scrolling`, `master`, `monocle`, or floating workspace mode and rebuild it automatically on return.
 - `ignore_classes = ["encore-ui", "org.omarchy.screensaver", "org.quickshell", ...]` — exact or trailing `*` globs skipped during capture (setting replaces the built-in list).
 - `ignore_titles = ["Picture-in-Picture", "Open File*", "Save File*", ...]` — exact or trailing `*` title globs skipped during capture (setting replaces the built-in list).
 - `terminal_classes = [...]` — classes inspected for shell `cwd` and foreground processes (covers Ghostty, Foot, Kitty, Alacritty, WezTerm, Rio, Contour, Konsole by default).

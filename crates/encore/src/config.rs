@@ -185,6 +185,9 @@ pub struct Config {
     /// Capture and resume interactive sessions inside local Herdr panes via
     /// `hc` (and cleanly park `herdr-core` on `encore prepare-exit`).
     pub restore_herdr_sessions: bool,
+    /// Preserve each workspace's `dwindle` split tree and ratios across
+    /// workspace layout mode switches (`dwindle` <-> `scrolling`/`master`/`floating`).
+    pub preserve_dwindle_across_modes: bool,
 }
 
 impl Default for Config {
@@ -212,6 +215,7 @@ impl Default for Config {
             auto_monitor_profiles: true,
             reattach_multiplexers: true,
             restore_herdr_sessions: true,
+            preserve_dwindle_across_modes: true,
         }
     }
 }

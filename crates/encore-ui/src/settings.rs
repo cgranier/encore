@@ -640,6 +640,20 @@ impl Manager {
                         })),
                     ))
                     .child(switch_row(
+                        "sw-preserve-dwindle-modes",
+                        "Preserve dwindle splits across layout modes",
+                        "on mode switch",
+                        "Remembers each workspace's dwindle split tree and ratios when switching to scrolling, master, monocle, or floating mode and rebuilds it on return.",
+                        cfg.preserve_dwindle_across_modes,
+                        Box::new(cx.listener(|this, _, _, cx| {
+                            this.config.preserve_dwindle_across_modes =
+                                !this.config.preserve_dwindle_across_modes;
+                            this.config_dirty = true;
+                            this.close_warned = false;
+                            cx.notify();
+                        })),
+                    ))
+                    .child(switch_row(
                         "sw-special-ws",
                         "Include special (scratchpad) workspaces",
                         "on save & restore",

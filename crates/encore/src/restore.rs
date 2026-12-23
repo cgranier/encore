@@ -2729,6 +2729,187 @@ fn arrange_workspace(
     Err("the pointer kept moving".into())
 }
 
+/// Rebuild a single workspace's `dwindle` split tree and ratios from a
+/// previously captured set of `(window_address, Rect)` pairs (used by
+/// `encore watch` when a workspace returns to `dwindle` after visiting
+/// `scrolling`, `master`, `monocle`, or floating workspace mode).
+///
+/// Windows opened while the workspace was in another layout are temporarily
+/// floated while the saved tree is reconstructed, then unfloated so they append
+/// cleanly onto the restored tree.
+///
+/// Returns `Ok(Some(summary))` when the tree was rebuilt, or `Ok(None)` when
+/// already in place or nothing needed rebuilding.
+pub fn restore_dwindle_tree(
+    ws_id: i32,
+    ws_name: &str,
+    saved_entries: &[(String, Rect)],
+) -> Result<Option<String>> {
+    if saved_entries.len() < 2 {
+        return Ok(None);
+    }
+    let cfg = hypr::dwindle_config()?;
+    let workspaces = hypr::workspaces()?;
+    let Some(ws) = workspaces
+        .iter()
+        .find(|ws| workspace_matches(ws_id, ws_name, ws.id, &ws.name))
+    else {
+        return Ok(None);
+    };
+    let active_layout = ws.tiled_layout.trim();
+    if !active_layout.is_empty() && !active_layout.eq_ignore_ascii_case("dwindle") {
+        return Ok(None);
+    }
+    if ws.hasfullscreen {
+        return Ok(None);
+    }
+    let monitors = hypr::monitors()?;
+    if monitors.iter().any(|m| {
+        let special = &m.special_workspace;
+        workspace_matches(ws.id, &ws.name, special.id, &special.name)
+    }) {
+        return Ok(None);
+    }
+
+    let clients = hypr::clients()?;
+    let live_tiled: Vec<&Client> = clients
+        .iter()
+        .filter(|c| c.mapped && !c.hidden && !c.floating && on_workspace(ws.id, &ws.name, c))
+        .collect();
+    if live_tiled.len() < 2 || live_tiled.iter().any(|c| !c.grouped.is_empty()) {
+        return Ok(None);
+    }
+
+    // Partition live tiled windows into those present in the saved dwindle tree
+    // and any new windows opened while away in another layout mode.
+    let mut known: Vec<(usize, &Client)> = Vec::new();
+    let mut extras: Vec<String> = Vec::new();
+    for c in &live_tiled {
+        if let Some(idx) = saved_entries.iter().position(|(a, _)| a == &c.address) {
+            known.push((idx, *c));
+        } else {
+            extras.push(c.address.clone());
+        }
+    }
+    if known.len() < 2 {
+        return Ok(None);
+    }
+
+    let saved_rects: Vec<Rect> = saved_entries.iter().map(|(_, r)| *r).collect();
+    let Some(tree) = tiling::infer_tree(&saved_rects, &cfg) else {
+        return Ok(None);
+    };
+    let pos = |k: usize| known.iter().position(|(idx, _)| *idx == k);
+    let Some(tree) = tree.prune(&|k| pos(k).is_some()) else {
+        return Ok(None);
+    };
+    let tree = tree.map_leaves(&|k| pos(k).unwrap());
+
+    // If no extras exist and live rectangles already match the saved tree,
+    // skip without touching any windows.
+    if extras.is_empty() {
+        let live_rects: Vec<(usize, Rect)> = known
+            .iter()
+            .enumerate()
+            .map(|(i, (_, c))| (i, Rect::from_hypr(c.at, c.size)))
+            .collect();
+        let rects: Vec<Rect> = live_rects.iter().map(|(_, r)| *r).collect();
+        if let Some(work) = tiling::work_area(&rects, &cfg) {
+            let want = tiling::layout_rects(&tree, work, &cfg);
+            if tiling::matches(&live_rects, &want, TILE_TOLERANCE)
+                .iter()
+                .all(|(_, ok)| *ok)
+            {
+                return Ok(None);
+            }
+        }
+    }
+
+    // Temporarily park newly opened windows so the saved tree rebuilds into
+    // exact proportions, then unfloat them so they append cleanly.
+    let mut parked_extras: Vec<String> = Vec::new();
+    for addr in &extras {
+        if hypr::set_window_floating(addr, true).is_ok() {
+            parked_extras.push(addr.clone());
+        }
+    }
+
+    let rebuild_res = (|| -> Result<String> {
+        let clients_now = hypr::clients()?;
+        let live_known: Vec<(usize, Rect)> = known
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (_, orig))| {
+                clients_now
+                    .iter()
+                    .find(|c| c.address == orig.address)
+                    .map(|c| (i, Rect::from_hypr(c.at, c.size)))
+            })
+            .collect();
+        if live_known.len() != known.len() {
+            anyhow::bail!("window closed during dwindle rebuild");
+        }
+        let rects: Vec<Rect> = live_known.iter().map(|(_, r)| *r).collect();
+        let work = tiling::work_area(&rects, &cfg)
+            .ok_or_else(|| anyhow::anyhow!("could not compute workspace work area"))?;
+
+        let shown = monitors.iter().find(|m| {
+            let active = &m.active_workspace;
+            m.focused && workspace_matches(ws.id, &ws.name, active.id, &active.name)
+        });
+        let cursor = hypr::cursor_pos().ok();
+        let pointer = cursor.map(|c| (c.0 as f64 + 0.5, c.1 as f64 + 0.5));
+        let (place, monitor) = match (shown, pointer) {
+            (Some(m), Some(pointer)) => {
+                let monitor = monitor_box(m);
+                (
+                    tiling::Placement::Visible { pointer, monitor },
+                    Some(monitor),
+                )
+            }
+            (Some(_), None) => anyhow::bail!("pointer position unknown on visible workspace"),
+            (None, _) => (tiling::Placement::FirstNode, None),
+        };
+        let plan = tiling::plan_rebuild(&tree, work, &cfg, place, pointer)
+            .map_err(|why| anyhow::anyhow!("dwindle plan failed: {why}"))?;
+        let uses_pointer = shown.is_some()
+            || plan.ops.iter().any(|o| {
+                matches!(
+                    o,
+                    tiling::Op::Insert {
+                        near_pointer: true,
+                        ..
+                    }
+                )
+            });
+        let addrs: Vec<String> = known.iter().map(|(_, c)| c.address.clone()).collect();
+        hypr::run_tiling(
+            &addrs,
+            &plan.ops,
+            if uses_pointer { cursor } else { None },
+            monitor,
+        )?;
+        Ok(if parked_extras.is_empty() {
+            format!("{} tiled windows rebuilt", known.len())
+        } else {
+            format!(
+                "{} tiled windows rebuilt (+ {} new appended)",
+                known.len(),
+                parked_extras.len()
+            )
+        })
+    })();
+
+    for addr in &parked_extras {
+        let _ = hypr::set_window_floating(addr, false);
+    }
+
+    match rebuild_res {
+        Ok(summary) => Ok(Some(summary)),
+        Err(e) => Err(e),
+    }
+}
+
 /// A monitor's area in layout coordinates.
 fn monitor_box(m: &hypr::Monitor) -> Rect {
     let scale = if m.scale > 0.0 { m.scale as f64 } else { 1.0 };

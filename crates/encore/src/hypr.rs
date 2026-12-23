@@ -208,6 +208,19 @@ fn apply_window_state_lua(
     lua
 }
 
+/// Toggle a window's floating state explicitly (`enable` or `disable`).
+pub fn set_window_floating(address: &str, floating: bool) -> Result<()> {
+    if !is_address(address) {
+        return Err(anyhow!("not a window address: {address}"));
+    }
+    let sel = lua_string(&format!("address:{address}"));
+    let action = if floating { "enable" } else { "disable" };
+    eval(&format!(
+        "local w = hl.get_window({sel}) if w ~= nil then hl.dispatch(hl.dsp.window.float({{ action = \"{action}\", window = w }})) end"
+    ))?;
+    Ok(())
+}
+
 /// Move a window to `workspace` and apply its saved floating/geometry/pin/
 /// fullscreen state in a single Lua eval.
 #[allow(clippy::too_many_arguments)]

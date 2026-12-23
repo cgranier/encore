@@ -152,6 +152,10 @@ reattach_multiplexers = true
 # `encore prepare-exit` (default: true).
 restore_herdr_sessions = true
 
+# Preserve each workspace's `dwindle` split tree and ratios across workspace
+# layout mode switches (`dwindle` <-> `scrolling`/`master`/`floating`) (default: true).
+preserve_dwindle_across_modes = true
+
 # Multi-window app commands merged over built-ins (Nautilus, Firefox, Folio, etc.).
 # Set an empty list `[]` to disable a built-in entry.
 [new_window_commands]
