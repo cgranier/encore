@@ -11,40 +11,28 @@
 use super::*;
 use encore::doctor::Severity;
 
-/// Tactile sliding switch track (`38×20px`) with a circular thumb.
-fn switch_track(
-    id: &'static str,
-    on: bool,
-    t: Theme,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
+/// Tactile high-contrast sliding switch pill (`42×22px`) rendered inside a
+/// clickable setting card so clicking anywhere on the card or switch toggles it.
+fn switch_pill(on: bool, t: Theme) -> impl IntoElement {
     div()
-        .id(id)
         .flex_shrink_0()
-        .w(px(40.))
+        .w(px(42.))
         .h(px(22.))
         .p(px(2.))
         .rounded_full()
-        .cursor_pointer()
-        .bg(if on {
-            t.tint(t.green, 0.35)
-        } else {
-            t.bg_dark
-        })
+        .bg(if on { t.accent } else { t.bg_dark })
         .border_1()
-        .border_color(if on { t.green } else { t.hairline() })
+        .border_color(if on { t.accent } else { t.tint(t.fg, 0.25) })
         .flex()
         .items_center()
         .when(on, |d| d.justify_end())
         .when(!on, |d| d.justify_start())
-        .hover(move |s| s.border_color(t.fg_bright))
-        .on_click(on_click)
         .child(
             div()
                 .w(px(16.))
                 .h(px(16.))
                 .rounded_full()
-                .bg(if on { t.green } else { t.fg_dim }),
+                .bg(if on { t.bg_dark } else { t.fg_dim }),
         )
 }
 
@@ -548,58 +536,82 @@ impl Manager {
             .into_any_element()
     }
 
-    /// Tab 2: Tactile visual switch tracks grouped by domain with timing badges.
+    /// Tab 2: Compact 2-column bento grid of high-contrast toggle cards that
+    /// fits cleanly above the fold without vertical scrolling.
     fn settings_tab_behavior(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let cfg = &self.config;
 
-        let switch_row = |id: &'static str,
+        let bento_card = |id: &'static str,
                           title: &'static str,
                           when_badge: &'static str,
                           desc: &'static str,
                           on: bool,
                           on_click: Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>| {
             div()
-                .w_full()
+                .id(id)
+                .flex_1()
                 .min_w_0()
-                .flex()
-                .items_center()
-                .gap_3()
-                .px_3()
-                .py_3()
-                .rounded_md()
-                .bg(t.bg_dark)
+                .p_3()
+                .rounded_lg()
+                .cursor_pointer()
+                .bg(if on {
+                    t.tint(t.accent, 0.08)
+                } else {
+                    t.bg_light
+                })
                 .border_1()
                 .border_color(if on {
-                    t.tint(t.green, 0.25)
+                    t.tint(t.accent, 0.32)
                 } else {
                     t.hairline()
                 })
+                .hover(move |s| s.border_color(t.accent))
+                .on_click(move |ev, w, cx| on_click(ev, w, cx))
+                .flex()
+                .flex_col()
+                .justify_between()
+                .gap_2()
                 .child(
                     div()
-                        .flex_1()
+                        .w_full()
                         .min_w_0()
                         .flex()
-                        .flex_col()
-                        .gap(px(3.))
+                        .items_start()
+                        .justify_between()
+                        .gap_2()
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .flex()
-                                .items_center()
-                                .gap_2()
+                                .flex_col()
+                                .gap(px(4.))
                                 .child(
                                     div()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(t.fg_bright)
                                         .child(title),
                                 )
-                                .child(tinted_pill(when_badge, t.accent, t)),
+                                .child(
+                                    div()
+                                        .flex()
+                                        .child(tinted_pill(when_badge, t.accent, t)),
+                                ),
                         )
-                        .child(div().text_xs().text_color(t.fg_dim).child(desc)),
+                        .child(switch_pill(on, t)),
                 )
-                .child(switch_track(id, on, t, move |ev, w, cx| {
-                    on_click(ev, w, cx)
-                }))
+                .child(div().text_xs().text_color(t.fg_dim).child(desc))
+        };
+
+        let bento_row = |left: gpui::Stateful<gpui::Div>, right: gpui::Stateful<gpui::Div>| {
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .gap_3()
+                .child(left)
+                .child(right)
         };
 
         div()
@@ -607,128 +619,92 @@ impl Manager {
             .flex()
             .flex_col()
             .gap_3()
-            .child(
-                div()
-                    .w_full()
-                    .p_3()
-                    .rounded_md()
-                    .bg(t.bg_light)
-                    .border_1()
-                    .border_color(t.hairline())
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(t.fg_dim)
-                            .child("SESSION, DISPLAYS & SLEEP"),
-                    )
-                    .child(switch_row(
-                        "sw-monitor-profiles",
-                        "Monitor profiles & sleep/wake reflow",
-                        "on dock & wake",
-                        "Automatically maintains profile-<monitors> layouts and moves workspaces & windows back to their saved displays when plugging/unplugging monitors or waking from sleep.",
-                        cfg.auto_monitor_profiles,
-                        Box::new(cx.listener(|this, _, _, cx| {
-                            this.config.auto_monitor_profiles =
-                                !this.config.auto_monitor_profiles;
-                            this.config_dirty = true;
-                            this.close_warned = false;
-                            cx.notify();
-                        })),
-                    ))
-                    .child(switch_row(
-                        "sw-preserve-dwindle-modes",
-                        "Preserve dwindle splits across layout modes",
-                        "on mode switch",
-                        "Remembers each workspace's dwindle split tree and ratios when switching to scrolling, master, monocle, or floating mode and rebuilds it on return.",
-                        cfg.preserve_dwindle_across_modes,
-                        Box::new(cx.listener(|this, _, _, cx| {
-                            this.config.preserve_dwindle_across_modes =
-                                !this.config.preserve_dwindle_across_modes;
-                            this.config_dirty = true;
-                            this.close_warned = false;
-                            cx.notify();
-                        })),
-                    ))
-                    .child(switch_row(
-                        "sw-special-ws",
-                        "Include special (scratchpad) workspaces",
-                        "on save & restore",
-                        "Saves and restores windows placed on Hyprland special:* scratchpad workspaces alongside regular numbered workspaces.",
-                        cfg.capture_special_workspaces,
-                        Box::new(cx.listener(|this, _, _, cx| {
-                            this.config.capture_special_workspaces =
-                                !this.config.capture_special_workspaces;
-                            this.config_dirty = true;
-                            this.close_warned = false;
-                            cx.notify();
-                        })),
-                    )),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .p_3()
-                    .rounded_md()
-                    .bg(t.bg_light)
-                    .border_1()
-                    .border_color(t.hairline())
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(t.fg_dim)
-                            .child("BROWSERS, TERMINALS & AGENTS"),
-                    )
-                    .child(switch_row(
-                        "sw-herdr",
-                        "Herdr session resume (exact per-pane IDs)",
-                        "on reboot & exit",
-                        "Captures local Herdr panes with exact live session IDs (agy --resume, claude --resume, codex, opencode, tmux, zellij), parks herdr-core on exit, and resumes idle panes after reboot.",
-                        cfg.restore_herdr_sessions,
-                        Box::new(cx.listener(|this, _, _, cx| {
-                            this.config.restore_herdr_sessions =
-                                !this.config.restore_herdr_sessions;
-                            this.config_dirty = true;
-                            this.close_warned = false;
-                            cx.notify();
-                        })),
-                    ))
-                    .child(switch_row(
-                        "sw-clean-exit",
-                        "Clean browser restore (suppress 'Restore pages?' popup)",
-                        "on restore",
-                        "Marks Chromium-family profiles cleanly exited before launch so tabs reopen smoothly. Enable 'Continue where you left off' in Chrome/Brave or 'Open previous windows and tabs' in Firefox/Zen.",
-                        cfg.mark_browser_clean_exit,
-                        Box::new(cx.listener(|this, _, _, cx| {
-                            this.config.mark_browser_clean_exit =
-                                !this.config.mark_browser_clean_exit;
-                            this.config_dirty = true;
-                            this.close_warned = false;
-                            cx.notify();
-                        })),
-                    ))
-                    .child(switch_row(
-                        "sw-mux",
-                        "Auto-reattach tmux & zellij in standalone terminals",
-                        "on restore",
-                        "Reopens Ghostty, Foot, Kitty, or Alacritty windows running tmux or zellij directly back into their saved session.",
-                        cfg.reattach_multiplexers,
-                        Box::new(cx.listener(|this, _, _, cx| {
-                            this.config.reattach_multiplexers =
-                                !this.config.reattach_multiplexers;
-                            this.config_dirty = true;
-                            this.close_warned = false;
-                            cx.notify();
-                        })),
-                    )),
-            )
+            .child(bento_row(
+                bento_card(
+                    "card-monitor-profiles",
+                    "Monitor profiles & wake reflow",
+                    "on dock & wake",
+                    "Maintains profile-<monitors> layouts and reflows windows back to their displays on dock, undock, or wake.",
+                    cfg.auto_monitor_profiles,
+                    Box::new(cx.listener(|this, _, _, cx| {
+                        this.config.auto_monitor_profiles = !this.config.auto_monitor_profiles;
+                        this.config_dirty = true;
+                        this.close_warned = false;
+                        cx.notify();
+                    })),
+                ),
+                bento_card(
+                    "card-preserve-dwindle",
+                    "Preserve dwindle splits",
+                    "on mode switch",
+                    "Keeps exact split trees and ratios when cycling through scrolling, master, monocle, or floating mode.",
+                    cfg.preserve_dwindle_across_modes,
+                    Box::new(cx.listener(|this, _, _, cx| {
+                        this.config.preserve_dwindle_across_modes =
+                            !this.config.preserve_dwindle_across_modes;
+                        this.config_dirty = true;
+                        this.close_warned = false;
+                        cx.notify();
+                    })),
+                ),
+            ))
+            .child(bento_row(
+                bento_card(
+                    "card-special-ws",
+                    "Scratchpad workspaces",
+                    "on save & restore",
+                    "Includes Hyprland special:* scratchpad windows alongside regular numbered workspaces.",
+                    cfg.capture_special_workspaces,
+                    Box::new(cx.listener(|this, _, _, cx| {
+                        this.config.capture_special_workspaces =
+                            !this.config.capture_special_workspaces;
+                        this.config_dirty = true;
+                        this.close_warned = false;
+                        cx.notify();
+                    })),
+                ),
+                bento_card(
+                    "card-herdr",
+                    "Herdr pane resume",
+                    "on reboot & exit",
+                    "Captures local agy, claude, codex, and mux panes by exact session ID, parks on exit, and resumes after boot.",
+                    cfg.restore_herdr_sessions,
+                    Box::new(cx.listener(|this, _, _, cx| {
+                        this.config.restore_herdr_sessions = !this.config.restore_herdr_sessions;
+                        this.config_dirty = true;
+                        this.close_warned = false;
+                        cx.notify();
+                    })),
+                ),
+            ))
+            .child(bento_row(
+                bento_card(
+                    "card-clean-exit",
+                    "Clean browser restore",
+                    "on restore",
+                    "Marks Chromium profiles cleanly exited before launch to suppress the 'Restore pages?' prompt.",
+                    cfg.mark_browser_clean_exit,
+                    Box::new(cx.listener(|this, _, _, cx| {
+                        this.config.mark_browser_clean_exit = !this.config.mark_browser_clean_exit;
+                        this.config_dirty = true;
+                        this.close_warned = false;
+                        cx.notify();
+                    })),
+                ),
+                bento_card(
+                    "card-mux",
+                    "Terminal multiplexers",
+                    "on restore",
+                    "Auto-reattaches tmux and zellij sessions inside Ghostty, Foot, Kitty, and Alacritty windows.",
+                    cfg.reattach_multiplexers,
+                    Box::new(cx.listener(|this, _, _, cx| {
+                        this.config.reattach_multiplexers = !this.config.reattach_multiplexers;
+                        this.config_dirty = true;
+                        this.close_warned = false;
+                        cx.notify();
+                    })),
+                ),
+            ))
             .into_any_element()
     }
 

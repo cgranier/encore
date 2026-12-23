@@ -38,6 +38,17 @@ HYPR_LUA="${CFG_HOME}/hypr/hyprland.lua"
 MENU_FILE="${CFG_HOME}/omarchy/extensions/omarchy-menu.jsonc"
 POST_BOOT_HOOK="${CFG_HOME}/omarchy/hooks/post-boot.d/post-boot-restore.sh"
 
+# Copy a config file to a timestamped backup and keep at most the 5 newest.
+backup_and_rotate() {
+  local src="$1"
+  cp "$src" "${src}.bak.$(date +%s)"
+  local old
+  mapfile -t old < <(ls -1t "${src}.bak."* 2>/dev/null | tail -n +6)
+  if (( ${#old[@]} > 0 )); then
+    rm -f "${old[@]}"
+  fi
+}
+
 if [[ "$UNINSTALL" -eq 1 ]]; then
   echo "==> Disabling and stopping encore-watch.service"
   systemctl --user disable --now encore-watch.service >/dev/null 2>&1 || true
@@ -54,15 +65,25 @@ if [[ "$UNINSTALL" -eq 1 ]]; then
     omarchy-shell shell rescanPlugins >/dev/null 2>&1 || true
   fi
 
-  if [[ -f "$HYPR_LUA" ]] && grep -q 'encore-ui' "$HYPR_LUA"; then
+  if [[ -f "$HYPR_LUA" ]] && grep -q 'encore-ui\|-- BEGIN encore' "$HYPR_LUA"; then
     echo "==> Removing encore-ui floating window rule from $HYPR_LUA"
-    cp "$HYPR_LUA" "$HYPR_LUA.bak.$(date +%s)"
+    backup_and_rotate "$HYPR_LUA"
     python3 - "$HYPR_LUA" <<'PYEOF'
 import os, pathlib, sys
 p = pathlib.Path(sys.argv[1])
 lines = p.read_text(encoding="utf-8").splitlines(keepends=True)
 out = []
+in_block = False
 for line in lines:
+    stripped = line.strip()
+    if stripped == "-- BEGIN encore":
+        in_block = True
+        continue
+    if stripped == "-- END encore":
+        in_block = False
+        continue
+    if in_block:
+        continue
     if "Encore layout manager:" in line or 'o.window("^encore-ui$"' in line:
         continue
     out.append(line)
@@ -102,6 +123,15 @@ updated = "".join(kept)
 updated = re.sub(r",(\s*\n\s*\})", r"\1", updated)
 backup = f"{menu_path}.bak.{int(time.time())}"
 shutil.copy2(menu_path, backup)
+baks = sorted(
+    [p for p in os.listdir(os.path.dirname(menu_path)) if p.startswith(os.path.basename(menu_path) + ".bak.")],
+    reverse=True,
+)
+for stale in baks[5:]:
+    try:
+        os.remove(os.path.join(os.path.dirname(menu_path), stale))
+    except OSError:
+        pass
 tmp = f"{menu_path}.tmp.{os.getpid()}"
 with open(tmp, "w", encoding="utf-8") as f:
     f.write(updated)
@@ -153,11 +183,13 @@ omarchy plugin enable cgranier.encore --section right >/dev/null 2>&1 || true
 
 if [[ -f "$HYPR_LUA" ]] && ! grep -q 'encore-ui' "$HYPR_LUA"; then
   echo "==> Adding floating window rule for encore-ui to $HYPR_LUA"
-  cp "$HYPR_LUA" "$HYPR_LUA.bak.$(date +%s)"
+  backup_and_rotate "$HYPR_LUA"
   cat >>"$HYPR_LUA" <<'EOF'
 
+-- BEGIN encore
 -- Encore layout manager: open floating & centered instead of tiling.
 o.window("^encore-ui$", { float = true, center = true, size = { 1080, 720 } })
+-- END encore
 EOF
   if command -v hyprctl >/dev/null && [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
     hyprctl reload >/dev/null 2>&1 || true
@@ -263,6 +295,15 @@ json.loads(strip_jsonc(updated))
 
 backup = f"{menu_path}.bak.{int(time.time())}"
 shutil.copy2(menu_path, backup)
+baks = sorted(
+    [p for p in os.listdir(os.path.dirname(menu_path)) if p.startswith(os.path.basename(menu_path) + ".bak.")],
+    reverse=True,
+)
+for stale in baks[5:]:
+    try:
+        os.remove(os.path.join(os.path.dirname(menu_path), stale))
+    except OSError:
+        pass
 tmp = f"{menu_path}.tmp.{os.getpid()}"
 with open(tmp, "w", encoding="utf-8") as f:
     f.write(updated)

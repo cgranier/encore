@@ -4135,12 +4135,39 @@ impl Manager {
                     .child(
                         div()
                             .flex_shrink_0()
-                            .text_xs()
-                            .text_color(t.fg_dim)
-                            .child("Ctrl+S save · Ctrl+F filter · F2 rename · Ctrl+, settings"),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(keycap_hint("Ctrl+S", "save", t))
+                            .child(keycap_hint("Ctrl+F", "filter", t))
+                            .child(keycap_hint("F2", "rename", t))
+                            .child(keycap_hint("Ctrl+,", "settings", t)),
                     ),
             )
     }
+}
+
+fn keycap(label: &'static str, t: Theme) -> impl IntoElement {
+    div()
+        .px(px(5.))
+        .py(px(1.))
+        .rounded(px(4.))
+        .bg(t.bg_dark)
+        .border_1()
+        .border_color(t.tint(t.fg, 0.24))
+        .font_family("monospace")
+        .text_xs()
+        .text_color(t.fg_bright)
+        .child(label)
+}
+
+fn keycap_hint(key: &'static str, label: &'static str, t: Theme) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .child(keycap(key, t))
+        .child(div().text_xs().text_color(t.fg_dim).child(label))
 }
 
 fn render_app_icon(

@@ -1121,18 +1121,63 @@ BarWidget {
         }
       }
 
-      // Keyboard shortcut hint
-      Text {
+      // Keyboard shortcut legend with bordered keycap pills
+      Flow {
         width: parent.width
-        textFormat: Text.PlainText
-        text: root.hasPrevious
-          ? "↑↓ nav · ↵ restore · s switch · b back · a agent · / filter"
-          : "↑↓ nav · ↵ restore · s switch · a agent · / filter"
-        color: Qt.alpha(Commons.Color.popups.text, 0.45)
-        font.family: Style.font.family
-        font.pixelSize: Style.font.caption
-        horizontalAlignment: Text.AlignHCenter
-        elide: Text.ElideRight
+        spacing: Style.space(6)
+
+        Repeater {
+          model: root.hasPrevious
+            ? [
+                { k: "↑↓", l: "nav" },
+                { k: "↵", l: "restore" },
+                { k: "s", l: "switch" },
+                { k: "b", l: "prev" },
+                { k: "a", l: "agent" },
+                { k: "/", l: "filter" }
+              ]
+            : [
+                { k: "↑↓", l: "nav" },
+                { k: "↵", l: "restore" },
+                { k: "s", l: "switch" },
+                { k: "a", l: "agent" },
+                { k: "/", l: "filter" }
+              ]
+
+          Row {
+            required property var modelData
+            spacing: Style.space(3)
+
+            Rectangle {
+              radius: Style.space(3)
+              color: Qt.alpha(Commons.Color.popups.text, 0.08)
+              border.width: 1
+              border.color: Qt.alpha(Commons.Color.popups.text, 0.22)
+              implicitWidth: keyLabel.implicitWidth + Style.space(6)
+              implicitHeight: keyLabel.implicitHeight + Style.space(2)
+              anchors.verticalCenter: parent.verticalCenter
+
+              Text {
+                id: keyLabel
+                anchors.centerIn: parent
+                textFormat: Text.PlainText
+                text: modelData.k
+                color: Qt.alpha(Commons.Color.popups.text, 0.88)
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+              }
+            }
+
+            Text {
+              textFormat: Text.PlainText
+              text: modelData.l
+              color: Qt.alpha(Commons.Color.popups.text, 0.50)
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+              anchors.verticalCenter: parent.verticalCenter
+            }
+          }
+        }
       }
 
       // Version & update status footer (ScreenLens-style)

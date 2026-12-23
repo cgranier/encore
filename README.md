@@ -1,5 +1,10 @@
 # Encore
 
+[![CI](https://github.com/cgranier/encore/actions/workflows/ci.yml/badge.svg)](https://github.com/cgranier/encore/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/cgranier/encore?display_name=tag&color=38c8e8&labelColor=0b0f14)](https://github.com/cgranier/encore/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-aab3bc?labelColor=0b0f14)](LICENSE)
+![Omarchy 4 / Hyprland 0.56+](https://img.shields.io/badge/Omarchy-4%20%7C%20Hyprland%200.56%2B-fda52b?labelColor=0b0f14)
+
 **Session save, restore, and context switching for Hyprland (and [Omarchy](https://omarchy.org)).**
 
 ```bash
