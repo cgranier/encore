@@ -155,20 +155,28 @@ const SELF_REOPEN_SETTLE: Duration = Duration::from_secs(2);
 
 /// Special workspaces get ids in -99..=-2 (`SPECIAL_WORKSPACE_START` is -99
 /// in Hyprland 0.56); named workspaces are allocated downwards from -1337.
-/// Go by id: a named workspace may well be called `specialist`.
+/// Hyprland 0.57 may omit the id; serde then supplies zero. In that case
+/// the name distinguishes special workspaces from ordinary named ones.
+fn special_id_or_name(id: i32, name: &str) -> bool {
+    (-99..=-2).contains(&id) || (id == 0 && crate::capture::is_special_workspace(name))
+}
+
 fn is_special(w: &WindowEntry) -> bool {
-    (-99..=-2).contains(&w.workspace_id)
+    special_id_or_name(w.workspace_id, w.workspace_name.trim())
 }
 
 /// Workspace selector for a saved window: the id for normal workspaces,
 /// `special:<name>` for special ones and `name:<name>` for named ones. The
 /// same string works in the `workspace` exec rule and in `hl.dsp.window.move`.
 pub fn workspace_selector(w: &WindowEntry) -> Result<String, String> {
-    if w.workspace_id >= 0 {
-        return Ok(w.workspace_id.to_string());
+    workspace_selector_for(w.workspace_id, w.workspace_name.trim())
+}
+
+fn workspace_selector_for(id: i32, name: &str) -> Result<String, String> {
+    if id > 0 {
+        return Ok(id.to_string());
     }
-    let name = w.workspace_name.trim();
-    let sel = if is_special(w) {
+    let sel = if special_id_or_name(id, name) {
         if name.is_empty() || name == "special" {
             "special".to_string()
         } else if name.starts_with("special:") {
@@ -177,13 +185,11 @@ pub fn workspace_selector(w: &WindowEntry) -> Result<String, String> {
             format!("special:{name}")
         }
     } else if name.is_empty() {
-        return Err(format!(
-            "named workspace {} has no name recorded",
-            w.workspace_id
-        ));
+        return Err(format!("named workspace {id} has no name recorded"));
     } else {
         format!("name:{name}")
     };
+
     Ok(sel)
 }
 
@@ -479,12 +485,18 @@ fn same_class(class: &str, initial_class: &str, c: &Client) -> bool {
         || (!initial_class.is_empty() && c.initial_class == initial_class)
 }
 
-fn on_workspace(id: i32, name: &str, c: &Client) -> bool {
-    if id < 0 {
-        c.workspace.name == name
+// Only positive IDs are stable. Zero means omitted, and named/special
+// workspaces can receive new negative IDs. An empty name is not an identity.
+fn workspace_matches(id: i32, name: &str, other_id: i32, other_name: &str) -> bool {
+    if id > 0 && other_id > 0 {
+        id == other_id
     } else {
-        c.workspace.id == id
+        !name.is_empty() && name == other_name
     }
+}
+
+fn on_workspace(id: i32, name: &str, c: &Client) -> bool {
+    workspace_matches(id, name, c.workspace.id, &c.workspace.name)
 }
 
 /// For `--missing`: decide which saved windows already have a live
@@ -1532,8 +1544,7 @@ fn ensure_workspace_monitors(
     let Ok(live_ws) = hypr::workspaces() else {
         return Vec::new();
     };
-    let mut want: std::collections::BTreeMap<i32, (String, String)> =
-        std::collections::BTreeMap::new();
+    let mut want = std::collections::BTreeMap::new();
     for w in &layout.windows {
         if w.disabled || w.monitor.is_empty() || is_special(w) {
             continue;
@@ -1542,16 +1553,15 @@ fn ensure_workspace_monitors(
             continue;
         }
         if let Ok(sel) = workspace_selector(w) {
-            want.entry(w.workspace_id)
-                .or_insert_with(|| (sel, w.monitor.clone()));
+            want.entry(sel).or_insert(w);
         }
     }
     let mut moved = Vec::new();
-    for (ws_id, (sel, target_mon)) in want {
-        if let Some(cur) = live_ws.iter().find(|ws| ws.id == ws_id) {
-            if !cur.monitor.is_empty() && cur.monitor != target_mon {
-                if hypr::move_workspace_to_monitor(&sel, &target_mon).is_ok() {
-                    moved.push((sel, target_mon));
+    for (sel, w) in want {
+        if let Some(cur) = live_ws.iter().find(|ws| same_workspace(w, ws.id, &ws.name)) {
+            if !cur.monitor.is_empty() && cur.monitor != w.monitor {
+                if hypr::move_workspace_to_monitor(&sel, &w.monitor).is_ok() {
+                    moved.push((sel, w.monitor.clone()));
                 }
             }
         }
@@ -2063,6 +2073,14 @@ fn clamp_floating_effects(
     }
 }
 
+fn active_workspace_selector(id: Option<i32>, name: Option<&str>) -> Option<String> {
+    let id = id?;
+    if id <= 0 && name.is_none() {
+        return None;
+    }
+    workspace_selector_for(id, name.unwrap_or_default()).ok()
+}
+
 /// Restore the active workspace per connected monitor (and focus the saved
 /// focused monitor) after a fresh-session restore.
 fn restore_active_workspaces(layout: &Layout, live_monitors: &[hypr::Monitor]) {
@@ -2071,18 +2089,11 @@ fn restore_active_workspaces(layout: &Layout, live_monitors: &[hypr::Monitor]) {
         if !live_monitors.iter().any(|m| m.name == saved.name) {
             continue;
         }
-        let sel = match (saved.active_workspace_id, saved.active_workspace_name.as_deref()) {
-            (Some(id), _) if id >= 0 => Some(id.to_string()),
-            (Some(id), Some(name)) if (-99..=-2).contains(&id) => {
-                if name.starts_with("special:") {
-                    Some(name.to_string())
-                } else {
-                    Some(format!("special:{name}"))
-                }
-            }
-            (Some(_), Some(name)) if !name.is_empty() => Some(format!("name:{name}")),
-            _ => None,
-        };
+        let sel = active_workspace_selector(
+            saved.active_workspace_id,
+            saved.active_workspace_name.as_deref(),
+        );
+
         if let Some(ws) = sel {
             if live_monitors.len() > 1 {
                 let _ = hypr::focus_monitor(&saved.name);
@@ -2351,11 +2362,7 @@ fn fix_placement(
 }
 
 fn same_workspace(w: &WindowEntry, id: i32, name: &str) -> bool {
-    if id < 0 {
-        w.workspace_name == name
-    } else {
-        w.workspace_id == id
-    }
+    workspace_matches(w.workspace_id, &w.workspace_name, id, name)
 }
 
 /// Rebuild the tiling of every workspace that got a tiled window, so that
@@ -2408,7 +2415,7 @@ fn arrange(
     for (id, name) in targets {
         let ws = format!(
             "workspace {}",
-            if id >= 0 {
+            if id > 0 {
                 id.to_string()
             } else {
                 name.clone()
@@ -2452,7 +2459,7 @@ fn arrange_workspace(
         let monitors = hypr::monitors().map_err(err)?;
         let Some(ws) = workspaces
             .iter()
-            .find(|ws| if id < 0 { ws.name == name } else { ws.id == id })
+            .find(|ws| workspace_matches(id, name, ws.id, &ws.name))
         else {
             return Err("the workspace is gone".into());
         };
@@ -2461,7 +2468,7 @@ fn arrange_workspace(
         let mut active_layout = ws.tiled_layout.as_str();
         if let Some(want_layout) = saved_layout {
             if !want_layout.is_empty() && !active_layout.is_empty() && active_layout != want_layout {
-                let ws_sel = if id >= 0 {
+                let ws_sel = if id > 0 {
                     id.to_string()
                 } else {
                     name.to_string()
@@ -2475,7 +2482,7 @@ fn arrange_workspace(
         if active_layout == "scrolling" {
             let live: Vec<&Client> = clients
                 .iter()
-                .filter(|c| c.mapped && !c.floating && c.workspace.id == ws.id)
+                .filter(|c| c.mapped && !c.floating && on_workspace(ws.id, &ws.name, c))
                 .collect();
             let mon_max_w = monitors
                 .iter()
@@ -2510,7 +2517,7 @@ fn arrange_workspace(
         if active_layout == "master" {
             let live: Vec<&Client> = clients
                 .iter()
-                .filter(|c| c.mapped && !c.floating && c.workspace.id == ws.id)
+                .filter(|c| c.mapped && !c.floating && on_workspace(ws.id, &ws.name, c))
                 .collect();
             let pairs: Vec<(usize, &Client)> = saved
                 .iter()
@@ -2555,7 +2562,10 @@ fn arrange_workspace(
         if ws.hasfullscreen {
             return Err("it has a fullscreen window".into());
         }
-        if monitors.iter().any(|m| m.special_workspace.id == ws.id) {
+        if monitors.iter().any(|m| {
+            let special = &m.special_workspace;
+            workspace_matches(ws.id, &ws.name, special.id, &special.name)
+        }) {
             return Err(
                 "it is a special workspace on screen; only regular workspaces are rebuilt there"
                     .into(),
@@ -2564,9 +2574,10 @@ fn arrange_workspace(
         // On the focused monitor's active workspace an un-floated window
         // goes next to the window under the pointer; anywhere else next to
         // the oldest node of the tree.
-        let shown = monitors
-            .iter()
-            .find(|m| m.focused && m.active_workspace.id == ws.id);
+        let shown = monitors.iter().find(|m| {
+            let active = &m.active_workspace;
+            m.focused && workspace_matches(ws.id, &ws.name, active.id, &active.name)
+        });
         if shown.is_some() && !on_screen {
             return Err(
                 "it is the workspace on screen and --no-arrange-on-screen was given".into(),
@@ -2574,7 +2585,7 @@ fn arrange_workspace(
         }
         let live: Vec<&Client> = clients
             .iter()
-            .filter(|c| c.mapped && !c.floating && c.workspace.id == ws.id)
+            .filter(|c| c.mapped && !c.floating && on_workspace(ws.id, &ws.name, c))
             .collect();
         if live.iter().any(|c| !c.grouped.is_empty()) {
             return Err("it has grouped windows".into());
@@ -2738,6 +2749,54 @@ mod tests {
     use super::*;
     use crate::hypr::WorkspaceRef;
     use crate::model::Launch;
+
+    #[test]
+    fn workspace_matching_handles_mixed_ids_symmetrically() {
+        for (left, right, name, expected) in [
+            (3, 0, "3", true),
+            (-98, 0, "special:chat", true),
+            (-98, -97, "special:chat", true),
+            (-1337, -1338, "chat", true),
+            (3, 4, "chat", false),
+            (0, 0, "", false),
+            (0, 3, "", false),
+        ] {
+            for (a, b) in [(left, right), (right, left)] {
+                let w = entry("foot", "", a, name);
+                let c = client("0x1", "foot", "", b, name);
+                assert_eq!(on_workspace(a, name, &c), expected, "{a}, {b}, {name}");
+                assert_eq!(same_workspace(&w, b, name), expected, "{a}, {b}, {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn active_workspace_selector_preserves_special_names() {
+        for (id, name, expected) in [
+            (Some(0), Some("special"), Some("special")),
+            (Some(0), Some("special:special"), Some("special:special")),
+            (Some(-98), Some("scratch"), Some("special:scratch")),
+            (Some(-1337), Some("special"), Some("name:special")),
+            (Some(5), None, Some("5")),
+            (Some(-98), None, None),
+            (Some(0), Some(""), None),
+            (None, Some("special"), None),
+        ] {
+            assert_eq!(active_workspace_selector(id, name).as_deref(), expected);
+        }
+    }
+
+    #[test]
+    fn idless_special_workspaces_restore_and_match_by_name() {
+        let w = entry("foot", "", 0, "special:scratchpad");
+        let other = client("0x1", "foot", "", 0, "special:minimized");
+        assert_eq!(workspace_selector(&w).unwrap(), "special:scratchpad");
+        assert!(is_special(&w));
+        assert!(!on_workspace(0, &w.workspace_name, &other));
+        assert!(!same_workspace(&w, 0, &other.workspace.name));
+        assert!(same_workspace(&w, -98, "special:scratchpad"));
+        assert_eq!(workspace_selector(&entry("foot", "", 0, "chat")).unwrap(), "name:chat");
+    }
 
     fn entry(class: &str, title: &str, ws: i32, ws_name: &str) -> WindowEntry {
         WindowEntry {
