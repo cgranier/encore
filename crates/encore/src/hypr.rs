@@ -779,7 +779,7 @@ fn tiling_lua(
                 ));
             }
             Op::Insert { win, side_by_side, new_first, ratio, near_pointer } => lua.push_str(&format!(
-                "S({{ use_active_for_splits = {near}, force_split = {fs}, split_width_multiplier = {mult:?}, default_split_ratio = {r:.6} }}) \
+                "S({{ use_active_for_splits = {near}, force_split = {fs}, split_width_multiplier = {mult:?}, default_split_ratio = {r:?} }}) \
                  D(hl.dsp.window.float({{ action = \"disable\", window = W[{n}] }})) floated[{n}] = nil ",
                 near = near_pointer,
                 fs = if new_first { 1 } else { 2 },
@@ -788,7 +788,11 @@ fn tiling_lua(
                 } else {
                     crate::tiling::MULT_STACK
                 },
-                r = ratio.clamp(crate::tiling::MIN_RATIO, crate::tiling::MAX_RATIO),
+                // Six decimal places round the bounds back outside the f32 range.
+                r = ratio.clamp(
+                    f64::from(crate::tiling::MIN_RATIO as f32),
+                    f64::from(crate::tiling::MAX_RATIO as f32),
+                ),
                 n = win + 1
             )),
             Op::Resize { win, dx, dy } => lua.push_str(&format!(
@@ -1031,6 +1035,24 @@ mod tests {
     }
 
     #[test]
+    fn split_ratio_stays_inside_hyprland_float_bounds() {
+        for ratio in [0.1, 0.1000001, 1.8999999, 1.9] {
+            let ops = [crate::tiling::Op::Insert {
+                win: 0,
+                side_by_side: false,
+                new_first: false,
+                ratio,
+                near_pointer: false,
+            }];
+            let lua = tiling_lua(&["0xa1".to_string()], &ops, None, None, None);
+            let value = lua.split_once("default_split_ratio = ").unwrap().1;
+            let r: f64 = value.split_whitespace().next().unwrap().parse().unwrap();
+            assert!((f64::from(0.1_f32)..=f64::from(1.9_f32)).contains(&r));
+            assert_eq!(r as f32, ratio as f32);
+        }
+    }
+
+    #[test]
     fn tiling_lua_resolves_overrides_and_restores() {
         use crate::tiling::{Op, Rect};
         let addrs = vec!["0xa1".to_string(), "0xb2".to_string()];
@@ -1081,7 +1103,7 @@ mod tests {
             "D(hl.dsp.window.float({ action = \"enable\", window = W[2] })) floated[2] = true"
         ));
         assert!(lua.contains("D(hl.dsp.window.resize({ x = 1920, y = 1080, relative = false, window = W[2] })) D(hl.dsp.window.move({ x = 0, y = 0, relative = false, window = W[2] }))"));
-        assert!(lua.contains("S({ use_active_for_splits = false, force_split = 1, split_width_multiplier = 3.0, default_split_ratio = 0.800000 }) D(hl.dsp.window.float({ action = \"disable\", window = W[2] })) floated[2] = nil"));
+        assert!(lua.contains("S({ use_active_for_splits = false, force_split = 1, split_width_multiplier = 3.0, default_split_ratio = 0.8 }) D(hl.dsp.window.float({ action = \"disable\", window = W[2] })) floated[2] = nil"));
         assert!(lua.contains(
             "D(hl.dsp.window.resize({ x = -12.5000, y = 0.0000, relative = true, window = W[1] }))"
         ));
