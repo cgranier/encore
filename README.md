@@ -2,6 +2,10 @@
 
 **Session save, restore, and context switching for Hyprland (and [Omarchy](https://omarchy.org)).**
 
+```bash
+curl -fsSL https://raw.githubusercontent.com/cgranier/encore/main/install.sh | bash
+```
+
 Hyprland does not persist sessions across reboots, logouts, or compositor crashes. Encore watches your live session, restores every window to its exact workspace, monitor, floating geometry, split tree, and tab group — and lets you switch between named workspace layouts on the fly.
 
 ![Encore layout manager](docs/images/encore-ui.png)
