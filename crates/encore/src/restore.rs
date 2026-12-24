@@ -615,9 +615,6 @@ pub fn correspond_with_options(
     let mut handled = vec![false; fresh.len()];
     let mut out = Vec::new();
 
-    // Two-pass matching per placement tier: match exact class+title across all
-    // fresh windows before falling back to class-only, so a window with an
-    // unrelated title never steals an entry whose exact-title match comes later.
     let pick_pass = |used: &[bool], c: &Client, in_place: bool, exact_title: bool| -> Option<usize> {
         (0..pending.len()).find(|&i| {
             !used[i]
@@ -627,16 +624,24 @@ pub fn correspond_with_options(
         })
     };
 
-    for (in_place, exact_title) in [(true, true), (true, false), (false, true), (false, false)] {
+    // Match exact class+title across all fresh windows (in-place first, then
+    // stray) before falling back to class-only matching. Otherwise a window
+    // that landed on another entry's workspace (e.g. a multi-window browser
+    // whose first restored window consumed the leader's one-shot workspace
+    // rule) would steal that workspace's entry instead of moving to its own.
+    for (in_place, exact_title) in [(true, true), (false, true), (true, false), (false, false)] {
         for (k, c) in fresh.iter().enumerate() {
             if handled[k] {
                 continue;
             }
-            if !in_place && !exact_title && defer_ambiguous_fallback {
+            if !exact_title && defer_ambiguous_fallback && (!in_place || is_transient_title(&c.title))
+            {
                 // Count remaining unmatched pending entries for this class that
-                // carry distinct non-empty saved titles. If 2+ exist and this
-                // window's title is transient or didn't exact-match yet, wait
-                // for tabs to finish loading before falling back to arbitrary order.
+                // carry distinct non-empty saved titles. For stray windows,
+                // wait for tabs to finish loading before falling back to
+                // arbitrary order. For in-place windows, only defer while the
+                // title is still transient so settled non-browser windows (such
+                // as relaunched terminals) do not stall for the settle window.
                 let matching_titles: HashSet<&str> = pending
                     .iter()
                     .enumerate()
@@ -647,16 +652,14 @@ pub fn correspond_with_options(
                     })
                     .map(|(_, p)| p.title.as_str())
                     .collect();
-                if matching_titles.len() >= 2
-                    && (is_transient_title(&c.title) || !matching_titles.contains(c.title.as_str()))
-                {
+                if matching_titles.len() >= 2 {
                     continue;
                 }
             }
             if let Some(i) = pick_pass(&used, c, in_place, exact_title) {
                 used[i] = true;
                 handled[k] = true;
-                if in_place {
+                if in_place || on_workspace(pending[i].workspace_id, &pending[i].workspace_name, c) {
                     out.push(Placement::InPlace {
                         pending: i,
                         address: c.address.clone(),
@@ -692,6 +695,47 @@ pub fn handoff_leader(order: &[&WindowEntry], launched: &[bool], k: usize) -> Op
         return None;
     }
     (0..k).find(|&j| launched[j] && order[j].pid == pid)
+}
+
+/// Whether a non-secondary leader entry shares its recorded process with at
+/// least one active secondary window in `layout`.
+///
+/// For multi-window session-restoring processes (such as Chromium), the first
+/// window to map after launch may belong to a different saved workspace and
+/// consume the leader's one-shot `exec` / handoff rule, so the leader must
+/// stay in `fix_placement` to be title-matched rather than prematurely bound.
+fn leader_has_secondary(layout: &Layout, leader: &WindowEntry) -> bool {
+    leader.pid > 0
+        && !leader.secondary
+        && layout.windows.iter().any(|other| {
+            other.secondary
+                && !other.disabled
+                && other.pid == leader.pid
+                && !std::ptr::eq(other, leader)
+        })
+}
+
+/// Entries whose workspaces should be considered by `arrange`: all launched
+/// entries plus any secondary entries resolved by `fix_placement` (so
+/// workspaces containing only session-restored secondary windows are arranged
+/// too, without touching unrelated already-running `--missing` workspaces).
+fn arrange_entries<'a>(
+    layout: &'a Layout,
+    launched: &[&'a WindowEntry],
+    resolved: &[(usize, String)],
+) -> Vec<&'a WindowEntry> {
+    if launched.is_empty() {
+        return layout.windows.iter().filter(|w| !w.disabled).collect();
+    }
+    let mut entries = launched.to_vec();
+    for (idx, _) in resolved {
+        if let Some(w) = layout.windows.get(*idx) {
+            if !w.disabled && !entries.iter().any(|e| std::ptr::eq(*e, w)) {
+                entries.push(w);
+            }
+        }
+    }
+    entries
 }
 
 /// What the window of a launched entry looks like, to spot it among the
@@ -1729,10 +1773,12 @@ fn restore_inner(
                     HANDOFF_READY_TIMEOUT,
                     waiter,
                 ) {
-                    let entry_idx = index_of(layout, candidates[j]);
-                    if !assigned.iter().any(|(e, _)| *e == entry_idx) {
-                        assigned.push((entry_idx, addr));
-                        skip_fixup.insert(entry_idx);
+                    if !leader_has_secondary(layout, candidates[j]) {
+                        let entry_idx = index_of(layout, candidates[j]);
+                        if !assigned.iter().any(|(e, _)| *e == entry_idx) {
+                            assigned.push((entry_idx, addr));
+                            skip_fixup.insert(entry_idx);
+                        }
                     }
                 } else {
                     report.notes.push((
@@ -1870,10 +1916,11 @@ fn restore_inner(
                 }
                 let entry_idx = index_of(layout, w);
                 if let Some(addr) = found_addr {
-                    // Only skip fixup when the temporary rule placed it (or if
-                    // it landed on its target workspace); otherwise let fixup
-                    // move it without re-waiting for already-timed-out entries.
-                    if handoff_rule.is_some() {
+                    // Only skip fixup when the temporary rule placed it and
+                    // this isn't a multi-window leader whose first mapped
+                    // window may belong to a sibling secondary entry (e.g. a
+                    // prewarmed Chromium session restore).
+                    if handoff_rule.is_some() && !leader_has_secondary(layout, w) {
                         assigned.push((entry_idx, addr));
                         skip_fixup.insert(entry_idx);
                     }
@@ -1909,6 +1956,7 @@ fn restore_inner(
             layout,
             &launched,
             &skip_fixup,
+            &assigned,
             before,
             &live_monitors,
             opts.fixup,
@@ -1916,6 +1964,7 @@ fn restore_inner(
             on_progress,
             report,
         );
+        let arrange_list = arrange_entries(layout, &launched, &resolved);
         assigned.extend(resolved);
         for (ws, mon) in ensure_workspace_monitors(layout, &live_monitors) {
             report
@@ -1923,14 +1972,9 @@ fn restore_inner(
                 .push((format!("workspace {ws}"), format!("moved to {mon}")));
         }
         if opts.arrange && (!launched.is_empty() || force_focus_workspaces) {
-            let arrange_entries: Vec<&WindowEntry> = if launched.is_empty() {
-                layout.windows.iter().filter(|w| !w.disabled).collect()
-            } else {
-                launched.clone()
-            };
             arrange(
                 layout,
-                &arrange_entries,
+                &arrange_list,
                 &assigned,
                 opts.arrange_on_screen,
                 on_progress,
@@ -2213,6 +2257,7 @@ fn fix_placement(
     layout: &Layout,
     launched: &[&WindowEntry],
     skip_fixup: &HashSet<usize>,
+    already_assigned: &[(usize, String)],
     before: Vec<Client>,
     live_monitors: &[hypr::Monitor],
     timeout: Duration,
@@ -2265,6 +2310,14 @@ fn fix_placement(
     let mut errors: Vec<Option<String>> = vec![None; pending.len()];
     let mut resolved = Vec::new();
     let mut seen = before;
+    for (_, addr) in already_assigned {
+        if !seen.iter().any(|c| c.address == *addr) {
+            seen.push(Client {
+                address: addr.clone(),
+                ..Default::default()
+            });
+        }
+    }
     let mut fallback_waiter = if waiter.is_none() {
         Some(WindowWaiter::new(FIXUP_POLL))
     } else {
@@ -2277,8 +2330,13 @@ fn fix_placement(
     let mut first_pass = true;
     while !pending.is_empty() && Instant::now() < deadline {
         if !first_pass {
+            let wake_limit = if Instant::now() < title_settle_until {
+                deadline.min(title_settle_until)
+            } else {
+                deadline
+            };
             if let Some(w) = waiter.as_deref_mut() {
-                w.wait_until(deadline);
+                w.wait_until(wake_limit);
             } else {
                 thread::sleep(FIXUP_POLL);
             }
@@ -4101,6 +4159,177 @@ mod tests {
                 workspace: "3".into(),
             }]
         );
+    }
+
+    #[test]
+    fn correspond_exact_title_beats_wrong_window_on_target_workspace() {
+        // Primary Chrome window (Docs) belonged on WS 4, secondary (Mail)
+        // belonged on WS 5. Mail mapped first and consumed `exec [workspace 4 silent]`,
+        // while Docs mapped onto active WS 1.
+        let p = [
+            pend("google-chrome", "Docs - Google Chrome", 4, "4"),
+            pend("google-chrome", "Mail - Google Chrome", 5, "5"),
+        ];
+        // While Mail on WS 4 still has a transient title, don't let it steal WS 4.
+        let loading = [client("0x1", "google-chrome", "Google Chrome", 4, "4")];
+        assert!(correspond_with_options(&p, &[], &loading, true).is_empty());
+
+        // Once the settle window expires (`defer = false`), fallback still resolves it.
+        assert_eq!(
+            correspond_with_options(&p, &[], &loading, false),
+            vec![Placement::InPlace {
+                pending: 0,
+                address: "0x1".into(),
+            }]
+        );
+
+        // Once both titles load, Mail moves 4->5 and Docs moves 1->4.
+        let loaded = [
+            client("0x1", "google-chrome", "Mail - Google Chrome", 4, "4"),
+            client("0x2", "google-chrome", "Docs - Google Chrome", 1, "1"),
+        ];
+        assert_eq!(
+            correspond_with_options(&p, &[], &loaded, true),
+            vec![
+                Placement::Move {
+                    pending: 1,
+                    address: "0x1".into(),
+                    workspace: "5".into(),
+                },
+                Placement::Move {
+                    pending: 0,
+                    address: "0x2".into(),
+                    workspace: "4".into(),
+                },
+            ]
+        );
+
+        // If one in-place window was transiently deferred while a sibling resolved
+        // in the same pass, the subsequent fallback pass still records it InPlace
+        // rather than issuing a redundant Move to its current workspace.
+        let mixed = [
+            client("0x1", "google-chrome", "Google Chrome", 4, "4"),
+            client("0x2", "google-chrome", "Custom Title - Google Chrome", 5, "5"),
+        ];
+        assert_eq!(
+            correspond_with_options(&p, &[], &mixed, true),
+            vec![
+                Placement::InPlace {
+                    pending: 1,
+                    address: "0x2".into(),
+                },
+                Placement::InPlace {
+                    pending: 0,
+                    address: "0x1".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn correspond_does_not_defer_settled_in_place_terminals() {
+        let p = [
+            pend("foot", "nvim a.rs", 1, "1"),
+            pend("foot", "cargo test", 2, "2"),
+        ];
+        let fresh = [
+            client("0x1", "foot", "~", 1, "1"),
+            client("0x2", "foot", "~", 2, "2"),
+        ];
+        assert_eq!(
+            correspond_with_options(&p, &[], &fresh, true),
+            vec![
+                Placement::InPlace {
+                    pending: 0,
+                    address: "0x1".into(),
+                },
+                Placement::InPlace {
+                    pending: 1,
+                    address: "0x2".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn leader_has_secondary_checks_active_sibling_same_pid() {
+        let mut leader = entry("google-chrome", "Docs", 1, "1");
+        leader.pid = 42;
+        let mut sibling = entry("google-chrome", "Mail", 2, "2");
+        sibling.pid = 42;
+        sibling.secondary = true;
+        let mut disabled_sibling = entry("google-chrome", "Notes", 3, "3");
+        disabled_sibling.pid = 42;
+        disabled_sibling.secondary = true;
+        disabled_sibling.disabled = true;
+        let mut other_pid_leader = entry("firefox", "Web", 4, "4");
+        other_pid_leader.pid = 99;
+        let mut zero_pid = entry("foot", "~", 5, "5");
+        zero_pid.pid = 0;
+
+        let layout = Layout {
+            schema: crate::model::SCHEMA,
+            name: "test".into(),
+            saved_at: chrono::Utc::now(),
+            monitors: vec![],
+            windows: vec![
+                leader,
+                sibling,
+                disabled_sibling,
+                other_pid_leader,
+                zero_pid,
+            ],
+            on_enter: None,
+            on_leave: None,
+        };
+
+        assert!(leader_has_secondary(&layout, &layout.windows[0]));
+        assert!(!leader_has_secondary(&layout, &layout.windows[1]));
+        assert!(!leader_has_secondary(&layout, &layout.windows[3]));
+        assert!(!leader_has_secondary(&layout, &layout.windows[4]));
+
+        // Only a disabled secondary does not count.
+        let mut only_disabled = layout.clone();
+        only_disabled.windows[1].disabled = true;
+        assert!(!leader_has_secondary(
+            &only_disabled,
+            &only_disabled.windows[0]
+        ));
+    }
+
+    #[test]
+    fn arrange_entries_includes_resolved_secondary_and_excludes_unlaunched_skipped() {
+        let w_launched = entry("google-chrome", "Docs", 5, "5");
+        let mut w_resolved_sec = entry("google-chrome", "Mail", 2, "2");
+        w_resolved_sec.secondary = true;
+        let w_already_running = entry("foot", "~", 1, "1");
+        let mut w_disabled = entry("google-chrome", "Notes", 3, "3");
+        w_disabled.secondary = true;
+        w_disabled.disabled = true;
+
+        let layout = Layout {
+            schema: crate::model::SCHEMA,
+            name: "test".into(),
+            saved_at: chrono::Utc::now(),
+            monitors: vec![],
+            windows: vec![w_launched, w_resolved_sec, w_already_running, w_disabled],
+            on_enter: None,
+            on_leave: None,
+        };
+
+        // `launched` has idx 0; `resolved` has idx 0 (dup), idx 1 (secondary), idx 3 (disabled).
+        // idx 2 was already running (`--missing`) and is NOT in `resolved`.
+        let launched = vec![&layout.windows[0]];
+        let resolved = vec![(0, "0x1".into()), (1, "0x2".into()), (3, "0x4".into())];
+        let got = arrange_entries(&layout, &launched, &resolved);
+        let ws: Vec<i32> = got.iter().map(|w| w.workspace_id).collect();
+        assert_eq!(ws, vec![5, 2]);
+
+        // Empty `launched` (e.g. `encore switch` keeping all windows) returns
+        // all non-disabled layout entries.
+        let all_got = arrange_entries(&layout, &[], &[]);
+        let all_ws: Vec<i32> = all_got.iter().map(|w| w.workspace_id).collect();
+        assert_eq!(all_ws, vec![5, 2, 1]);
     }
 
     #[test]
