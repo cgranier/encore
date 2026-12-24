@@ -46,6 +46,19 @@ const UNCLEAN: &[&str] = &["Crashed", "SessionEnded"];
 /// startup setting with which a cleanly exited browser reopens its tabs.
 const CONTINUE: i64 = 1;
 
+/// Effective `session.restore_on_startup` preference from a Chromium `Preferences`
+/// document. Modern signed-in Chrome/Chromium stores synced startup settings
+/// under `/account_values/session/restore_on_startup` (taking precedence over
+/// local `/session/restore_on_startup` in Chromium's `DualLayerUserPrefStore`).
+fn restore_on_startup_value(root: &Value) -> Option<i64> {
+    root.pointer("/account_values/session/restore_on_startup")
+        .and_then(Value::as_i64)
+        .or_else(|| {
+            root.pointer("/session/restore_on_startup")
+                .and_then(Value::as_i64)
+        })
+}
+
 /// Base directory of Chromium's default user-data directories:
 /// `$CHROME_CONFIG_HOME`, else `$XDG_CONFIG_HOME`, else `~/.config`, as in
 /// Chromium's `chrome_paths_linux.cc`.
@@ -315,7 +328,7 @@ pub fn mark_text(text: &str) -> Edit {
     // With any other startup setting a `Normal` exit makes the browser open
     // its start page and nothing else, and the "Restore pages?" bubble that
     // `Crashed` brings is then the only offer to get the tabs back.
-    if root.pointer("/session/restore_on_startup") != Some(&Value::from(CONTINUE)) {
+    if restore_on_startup_value(&root) != Some(CONTINUE) {
         return Edit::Skip(
             "the profile is not set to continue where you left off, so the browser's own restore prompt is kept"
                 .into(),
@@ -512,9 +525,7 @@ pub fn audit_installed_chromium_browsers(cfg_home: &Path) -> Vec<BrowserRestoreA
             let Ok(root) = serde_json::from_str::<Value>(&text) else {
                 continue;
             };
-            let val = root
-                .pointer("/session/restore_on_startup")
-                .and_then(Value::as_i64);
+            let val = restore_on_startup_value(&root);
             out.push(BrowserRestoreAudit {
                 browser: (*display).to_string(),
                 profile,
@@ -559,11 +570,7 @@ pub fn enable_chromium_restore_on_startup(user_data_dir: &Path, prefs: &Path) ->
         .with_context(|| format!("reading {}", prefs.display()))?;
     let mut root: Value = serde_json::from_str(&text)
         .with_context(|| format!("parsing {}", prefs.display()))?;
-    if root
-        .pointer("/session/restore_on_startup")
-        .and_then(Value::as_i64)
-        == Some(CONTINUE)
-    {
+    if restore_on_startup_value(&root) == Some(CONTINUE) {
         return Ok(false);
     }
     let obj = root
@@ -577,6 +584,16 @@ pub fn enable_chromium_restore_on_startup(user_data_dir: &Path, prefs: &Path) ->
     }
     if let Some(s) = session.as_object_mut() {
         s.insert("restore_on_startup".into(), Value::from(CONTINUE));
+    }
+    if let Some(account_session) = obj
+        .get_mut("account_values")
+        .and_then(Value::as_object_mut)
+        .and_then(|av| av.get_mut("session"))
+        .and_then(Value::as_object_mut)
+    {
+        if account_session.contains_key("restore_on_startup") {
+            account_session.insert("restore_on_startup".into(), Value::from(CONTINUE));
+        }
     }
     let updated = serde_json::to_string(&root).context("serializing Preferences")?;
     write_atomic(prefs, updated.as_bytes())?;
@@ -957,6 +974,52 @@ mod tests {
 
         // Second call is a no-op.
         assert!(!enable_chromium_restore_on_startup(&audits[0].user_data_dir, &prefs).unwrap());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn recognizes_account_values_restore_on_startup() {
+        // Signed-in Chrome stores "Continue where you left off" under
+        // /account_values/session/restore_on_startup without a top-level /session key.
+        let account_crashed = r#"{"profile":{"exit_type":"Crashed"},"account_values":{"session":{"restore_on_startup":1}}}"#;
+        assert!(matches!(mark_text(account_crashed), Edit::Marked { .. }));
+
+        // Account value overrides a stale top-level local value in both directions.
+        let account_enables = r#"{"profile":{"exit_type":"Crashed"},"session":{"restore_on_startup":5},"account_values":{"session":{"restore_on_startup":1}}}"#;
+        assert!(matches!(mark_text(account_enables), Edit::Marked { .. }));
+
+        let account_disables = r#"{"profile":{"exit_type":"Crashed"},"session":{"restore_on_startup":1},"account_values":{"session":{"restore_on_startup":5}}}"#;
+        assert!(matches!(mark_text(account_disables), Edit::Skip(_)));
+
+        let base = temp_dir("audit-account-values");
+        let chrome_def = base.join("google-chrome/Default");
+        fs::create_dir_all(&chrome_def).unwrap();
+        let prefs = chrome_def.join("Preferences");
+        fs::write(&prefs, account_crashed).unwrap();
+
+        let audits = audit_installed_chromium_browsers(&base);
+        assert_eq!(audits.len(), 1);
+        assert!(audits[0].enabled);
+        assert_eq!(audits[0].current_value, Some(1));
+        assert!(!enable_chromium_restore_on_startup(&audits[0].user_data_dir, &prefs).unwrap());
+
+        // Enabling when disabled in account_values updates account_values as well
+        // so re-auditing reports enabled and a second call is idempotent.
+        fs::write(&prefs, account_disables).unwrap();
+        let audits = audit_installed_chromium_browsers(&base);
+        assert_eq!(audits.len(), 1);
+        assert!(!audits[0].enabled);
+        assert_eq!(audits[0].current_value, Some(5));
+        assert!(enable_chromium_restore_on_startup(&audits[0].user_data_dir, &prefs).unwrap());
+
+        let audits = audit_installed_chromium_browsers(&base);
+        assert_eq!(audits.len(), 1);
+        assert!(audits[0].enabled);
+        assert_eq!(audits[0].current_value, Some(1));
+        assert!(!enable_chromium_restore_on_startup(&audits[0].user_data_dir, &prefs).unwrap());
+        let updated = fs::read_to_string(&prefs).unwrap();
+        assert!(matches!(mark_text(&updated), Edit::Marked { .. }));
+
         fs::remove_dir_all(&base).unwrap();
     }
 }
