@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use encore::{capture, config, doctor, guard, hypr, quit, restore, store, update, watch};
+use encore::{busy, capture, config, doctor, guard, hypr, quit, restore, store, update, watch};
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -153,6 +153,14 @@ enum Cmd {
         #[arg(long, default_value_t = 2)]
         debounce: u64,
     },
+    /// Check whether any local coding agents are actively working or high-signal
+    /// foreground commands (migrations, builds, package updates, transfers) are
+    /// running. Exits 0 when idle and 2 when busy.
+    CheckBusy {
+        /// Output structured JSON (includes `enabled` from `warn_before_exit`)
+        #[arg(long)]
+        json: bool,
+    },
     /// Before logout, reboot or shutdown: save "last", stop autosave for the
     /// rest of the session, and send SIGTERM to apps that own windows so
     /// they quit cleanly and save their own state. Waits for them with a
@@ -166,6 +174,14 @@ enum Cmd {
         /// Seconds to wait for signalled apps to exit
         #[arg(long, default_value_t = quit::DEFAULT_TIMEOUT.as_secs_f64(), value_name = "SECS")]
         timeout: f64,
+        /// Abort with exit code 2 (before saving or stopping apps) if local
+        /// coding agents or high-signal commands are active (respects
+        /// `warn_before_exit` in config.toml; useful in `&&` exit chains)
+        #[arg(long)]
+        check_busy: bool,
+        /// Override `--check-busy` and proceed even when active tasks are detected
+        #[arg(long, short = 'f')]
+        force: bool,
     },
 }
 
@@ -439,12 +455,55 @@ fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&layout)?);
         }
         Cmd::Watch { debounce } => watch(Duration::from_secs(debounce))?,
-        Cmd::PrepareExit { dry_run, timeout } => {
+        Cmd::CheckBusy { json } => {
+            let cfg = config::Config::load()?;
+            let report = busy::detect(&cfg);
+            if json {
+                println!("{}", serde_json::to_string(&report)?);
+            } else if report.items.is_empty() {
+                println!("No active agents or high-signal commands detected.");
+            } else {
+                println!(
+                    "{} active task(s) detected{}:",
+                    report.items.len(),
+                    if report.enabled {
+                        ""
+                    } else {
+                        " (pre-exit warning disabled in config)"
+                    }
+                );
+                for item in &report.items {
+                    println!(
+                        "  [{}] {} · {} — {}",
+                        item.kind.short_label(),
+                        item.program,
+                        item.source,
+                        item.detail
+                    );
+                }
+            }
+            if report.is_busy() {
+                std::process::exit(2);
+            }
+        }
+        Cmd::PrepareExit {
+            dry_run,
+            timeout,
+            check_busy,
+            force,
+        } => {
             if !timeout.is_finite() || timeout < 0.0 {
                 anyhow::bail!("--timeout must be a number of seconds, 0 or more");
             }
-            if !prepare_exit(dry_run, Duration::from_secs_f64(timeout.min(600.0)))? {
-                std::process::exit(1);
+            match prepare_exit(
+                dry_run,
+                Duration::from_secs_f64(timeout.min(600.0)),
+                check_busy,
+                force,
+            )? {
+                PrepareExitOutcome::Ok => {}
+                PrepareExitOutcome::PartialFailure => std::process::exit(1),
+                PrepareExitOutcome::Blocked => std::process::exit(2),
             }
         }
     }
@@ -538,10 +597,85 @@ fn layout_summary_json(l: &encore::model::Layout) -> serde_json::Value {
     })
 }
 
-/// `encore prepare-exit`. Returns false when a step failed (the caller's
-/// logout or power-off should go ahead regardless).
-fn prepare_exit(dry_run: bool, timeout: Duration) -> Result<bool> {
+enum PrepareExitOutcome {
+    Ok,
+    PartialFailure,
+    Blocked,
+}
+
+/// `encore prepare-exit`. By default stays backwards-compatible with `;`-chained
+/// hooks (warns if busy, still saves `last`, parks Herdr, and signals apps).
+/// When `check_busy` is true (and `warn_before_exit` is enabled without `--force`),
+/// returns `Blocked` (exit code 2) before modifying any session state.
+fn prepare_exit(
+    dry_run: bool,
+    timeout: Duration,
+    check_busy: bool,
+    force: bool,
+) -> Result<PrepareExitOutcome> {
     let cfg = config::Config::load()?;
+
+    // 0. Pre-exit busy check: always surface active tasks when `warn_before_exit`
+    //    is enabled (unless `--force`), and abort cleanly before modifying any
+    //    session state when `--check-busy` is passed.
+    if cfg.warn_before_exit && !force {
+        let report = busy::detect(&cfg);
+        if report.is_busy() {
+            if dry_run {
+                let verb = if check_busy {
+                    "would block exit"
+                } else {
+                    "warning"
+                };
+                println!(
+                    "{verb}: {} active task(s) detected (pass --force to skip check):",
+                    report.items.len()
+                );
+                for item in &report.items {
+                    println!(
+                        "  [{}] {} · {} — {}",
+                        item.kind.short_label(),
+                        item.program,
+                        item.source,
+                        item.detail
+                    );
+                }
+            } else if check_busy {
+                eprintln!(
+                    "encore: refusing prepare-exit — {} active task(s) in progress:",
+                    report.items.len()
+                );
+                for item in &report.items {
+                    eprintln!(
+                        "  [{}] {} · {} — {}",
+                        item.kind.short_label(),
+                        item.program,
+                        item.source,
+                        item.detail
+                    );
+                }
+                eprintln!(
+                    "encore: finish or interrupt them first, or re-run with `encore prepare-exit --force`."
+                );
+                return Ok(PrepareExitOutcome::Blocked);
+            } else {
+                eprintln!(
+                    "encore: warning — {} active task(s) in progress (use `encore-menu exit` or `--check-busy` to guard exit):",
+                    report.items.len()
+                );
+                for item in &report.items {
+                    eprintln!(
+                        "  [{}] {} · {} — {}",
+                        item.kind.short_label(),
+                        item.program,
+                        item.source,
+                        item.detail
+                    );
+                }
+            }
+        }
+    }
+
     let snap = capture::snapshot_with(store::AUTO, &cfg)?;
     let instance = guard::hyprland_instance();
     let mut ok = true;
@@ -632,6 +766,13 @@ fn prepare_exit(dry_run: bool, timeout: Duration) -> Result<bool> {
     for s in &plan.skip {
         println!("skip {}: {}", label(s.pid, &s.name, &s.classes), s.reason);
     }
+    let finish = |ok: bool| {
+        if ok {
+            PrepareExitOutcome::Ok
+        } else {
+            PrepareExitOutcome::PartialFailure
+        }
+    };
     if dry_run {
         for t in &plan.signal {
             println!(
@@ -644,7 +785,7 @@ fn prepare_exit(dry_run: bool, timeout: Duration) -> Result<bool> {
             timeout.as_secs_f64(),
             plan.signal.len()
         );
-        return Ok(ok);
+        return Ok(finish(ok));
     }
     let uid = quit::Context::current()?.uid;
     let mut sent = Vec::new();
@@ -658,7 +799,7 @@ fn prepare_exit(dry_run: bool, timeout: Duration) -> Result<bool> {
         }
     }
     if sent.is_empty() {
-        return Ok(ok);
+        return Ok(finish(ok));
     }
     let waited = quit::wait_for_exit(
         &sent,
@@ -680,7 +821,7 @@ fn prepare_exit(dry_run: bool, timeout: Duration) -> Result<bool> {
             label(t.pid, &t.name, &t.classes)
         );
     }
-    Ok(ok)
+    Ok(finish(ok))
 }
 
 fn watch(debounce: Duration) -> Result<()> {

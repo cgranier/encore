@@ -111,9 +111,12 @@ encore restored                   # Print the name of the last restored layout
 encore show [name]                # Print layout JSON (or a fresh live snapshot)
 encore delete <name>              # Delete a saved layout
 encore watch [--debounce <secs>]  # Keep "last" & monitor profiles current
+encore check-busy [--json]        # Check for working agents or active migrations/builds (exit 2 if busy)
 encore prepare-exit [flags]       # Pre-logout/reboot: save "last", pause autosave,
   --dry-run                       #   park herdr-core, gracefully SIGTERM apps
   --timeout <secs>                #   Max wait for apps to exit (default: 5s)
+  --check-busy                    #   Abort with exit 2 if agents or migrations/builds are busy
+  --force                         #   Skip the busy check even when --check-busy is set
 ```
 
 ## Configuration
@@ -160,6 +163,14 @@ restore_herdr_sessions = true
 # Preserve each workspace's `dwindle` split tree and ratios across workspace
 # layout mode switches (`dwindle` <-> `scrolling`/`master`/`floating`) (default: true).
 preserve_dwindle_across_modes = true
+
+# Warn before logout/reboot/shutdown when a local coding agent is mid-turn or
+# a high-signal command (migration, build, package update, transfer) is running (default: true).
+warn_before_exit = true
+
+# Optional extra foreground command names (or `prefix*` patterns) treated as busy
+# by `encore check-busy` / `encore prepare-exit`.
+busy_commands = []
 
 # Multi-window app commands merged over built-ins (Nautilus, Firefox, Folio, etc.).
 # Set an empty list `[]` to disable a built-in entry.

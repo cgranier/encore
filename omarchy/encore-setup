@@ -203,9 +203,9 @@ if [[ ! -f "$MENU_FILE" ]]; then
     cat >"$MENU_FILE" <<'EOF'
 {
   "encore": {"icon": "󰕮", "label": "Layouts", "description": "Restore or save an Encore session layout", "aliases": ["layouts"], "when": "command -v encore-menu >/dev/null && command -v encore >/dev/null", "action": "encore-menu"},
-  "system.logout": {"icon": "󰍃", "label": "Logout", "action": "timeout 20 encore prepare-exit; omarchy-system logout"},
-  "system.reboot": {"icon": "󰜉", "label": "Reboot", "alt": "system.firmware", "action": "timeout 20 encore prepare-exit; omarchy-system reboot"},
-  "system.shutdown": {"icon": "󰐥", "label": "Shutdown", "action": "timeout 20 encore prepare-exit; omarchy-system shutdown"}
+  "system.logout": {"icon": "󰍃", "label": "Logout", "action": "encore-menu exit logout"},
+  "system.reboot": {"icon": "󰜉", "label": "Reboot", "alt": "system.firmware", "action": "encore-menu exit reboot"},
+  "system.shutdown": {"icon": "󰐥", "label": "Shutdown", "action": "encore-menu exit shutdown"}
 }
 EOF
   else
@@ -265,30 +265,44 @@ except Exception as e:
 desired = [
     ("encore", '{"icon": "󰕮", "label": "Layouts", "description": "Restore or save an Encore session layout", "aliases": ["layouts"], "when": "command -v encore-menu >/dev/null && command -v encore >/dev/null", "action": "encore-menu"}'),
 ]
+legacy_upgrades = {}
 if add_power:
     desired.extend([
-        ("system.logout", '{"icon": "󰍃", "label": "Logout", "action": "timeout 20 encore prepare-exit; omarchy-system logout"}'),
-        ("system.reboot", '{"icon": "󰜉", "label": "Reboot", "alt": "system.firmware", "action": "timeout 20 encore prepare-exit; omarchy-system reboot"}'),
-        ("system.shutdown", '{"icon": "󰐥", "label": "Shutdown", "action": "timeout 20 encore prepare-exit; omarchy-system shutdown"}'),
+        ("system.logout", '{"icon": "󰍃", "label": "Logout", "action": "encore-menu exit logout"}'),
+        ("system.reboot", '{"icon": "󰜉", "label": "Reboot", "alt": "system.firmware", "action": "encore-menu exit reboot"}'),
+        ("system.shutdown", '{"icon": "󰐥", "label": "Shutdown", "action": "encore-menu exit shutdown"}'),
     ])
+    legacy_upgrades = {
+        "timeout 20 encore prepare-exit; omarchy-system logout": "encore-menu exit logout",
+        "timeout 20 encore prepare-exit; omarchy-system reboot": "encore-menu exit reboot",
+        "timeout 20 encore prepare-exit; omarchy-system shutdown": "encore-menu exit shutdown",
+    }
+
+updated = raw
+upgraded = []
+for old_act, new_act in legacy_upgrades.items():
+    if old_act in updated:
+        updated = updated.replace(old_act, new_act)
+        upgraded.append(new_act)
 
 to_add = [(k, v) for k, v in desired if k not in existing]
-if not to_add:
+if not to_add and not upgraded:
     print(f"==> {menu_path} already has all Encore entries")
     sys.exit(0)
 
-close_idx = raw.rfind("}")
-if close_idx == -1:
-    print(f"==> Skipping automatic merge of {menu_path} (no closing brace)")
-    sys.exit(0)
+if to_add:
+    close_idx = updated.rfind("}")
+    if close_idx == -1:
+        print(f"==> Skipping automatic merge of {menu_path} (no closing brace)")
+        sys.exit(0)
 
-prefix = raw[:close_idx].rstrip()
-suffix = raw[close_idx:]
-needs_comma = len(existing) > 0 and not prefix.endswith(",") and not prefix.endswith("{")
+    prefix = updated[:close_idx].rstrip()
+    suffix = updated[close_idx:]
+    needs_comma = len(existing) > 0 and not prefix.endswith(",") and not prefix.endswith("{")
 
-lines = [f'  "{k}": {v}' for k, v in to_add]
-sep = ",\n" if needs_comma else "\n"
-updated = prefix + sep + ",\n".join(lines) + "\n" + suffix
+    lines = [f'  "{k}": {v}' for k, v in to_add]
+    sep = ",\n" if needs_comma else "\n"
+    updated = prefix + sep + ",\n".join(lines) + "\n" + suffix
 
 # Validate before writing.
 json.loads(strip_jsonc(updated))
@@ -308,8 +322,8 @@ tmp = f"{menu_path}.tmp.{os.getpid()}"
 with open(tmp, "w", encoding="utf-8") as f:
     f.write(updated)
 os.replace(tmp, menu_path)
-added_keys = ", ".join(k for k, _ in to_add)
-print(f"==> Merged into {menu_path} ({added_keys}); backup at {backup}")
+changes = [k for k, _ in to_add] + ([f"upgraded {len(upgraded)} power hook(s)"] if upgraded else [])
+print(f"==> Updated {menu_path} ({', '.join(changes)}); backup at {backup}")
 PYEOF
   omarchy menu refresh >/dev/null 2>&1 || true
 elif ! grep -q '"encore"' "$MENU_FILE"; then

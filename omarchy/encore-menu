@@ -7,6 +7,7 @@
 #   encore-menu restore [name] list layouts, or restore a named layout
 #   encore-menu switch [name]  switch to a layout (close unrelated windows first)
 #   encore-menu save           go straight to the name prompt
+#   encore-menu exit <action>  warn if agents/commands are busy, then prepare-exit + omarchy-system <action>
 #
 # Everything is done by the `encore` CLI on PATH; ENCORE overrides it.
 set -uo pipefail
@@ -39,10 +40,63 @@ die() {
   exit 1
 }
 
-for tool in omarchy-menu-select omarchy-menu-input; do
-  command -v "$tool" >/dev/null || die "$tool not found: encore-menu needs Omarchy's menu."
-done
-command -v "$ENCORE" >/dev/null || die "The encore command was not found on PATH."
+require_menu_tools() {
+  local tool
+  for tool in omarchy-menu-select omarchy-menu-input; do
+    command -v "$tool" >/dev/null || die "$tool not found: encore-menu needs Omarchy's menu."
+  done
+  command -v "$ENCORE" >/dev/null || die "The encore command was not found on PATH."
+}
+
+safe_exit() {
+  local action=${1:-}
+  local verb_cap verb_lower action_icon
+  case "$action" in
+    logout)   verb_cap="Logout";   verb_lower="logout";   action_icon=$'\U000f0343' ;;
+    reboot)   verb_cap="Reboot";   verb_lower="reboot";   action_icon=$'\U000f0709' ;;
+    shutdown) verb_cap="Shutdown"; verb_lower="shutdown"; action_icon=$'\U000f0425' ;;
+    *)
+      echo "Usage: encore-menu exit <logout|reboot|shutdown>" >&2
+      exit 2
+      ;;
+  esac
+
+  if command -v "$ENCORE" >/dev/null && command -v jq >/dev/null && command -v omarchy-menu-select >/dev/null; then
+    local busy_json enabled count
+    busy_json=$("$ENCORE" check-busy --json 2>/dev/null || true)
+    enabled=$(jq -r '.enabled // false' <<<"$busy_json" 2>/dev/null || echo false)
+    count=$(jq -r '(.items // []) | length' <<<"$busy_json" 2>/dev/null || echo 0)
+    if [[ $enabled == true && $count =~ ^[0-9]+$ && $count -gt 0 ]]; then
+      local rows=()
+      local cancel_label="Cancel $verb_lower"
+      local force_label="$verb_cap anyway"
+      rows+=($'\U000f073a'$'\t'"$cancel_label"$'\t'"Keep active work running")
+      local kind program source detail item_icon
+      while IFS=$'\t' read -r kind program source detail; do
+        item_icon=$'\U000f0026'
+        [[ $kind == agent_working || $kind == agent_blocked ]] && item_icon=$'\U000f06a9'
+        rows+=("$item_icon"$'\t'"$program · $source"$'\t'"$detail")
+      done < <(jq -r '.items[]? | [.kind, .program, .source, .detail] | @tsv' <<<"$busy_json" 2>/dev/null)
+      rows+=("$action_icon"$'\t'"$force_label"$'\t'"Stop active tasks and $verb_lower")
+
+      local noun="task"
+      (( count != 1 )) && noun="tasks"
+      local heading="$count active $noun — $verb_cap anyway?"
+      local selection choice
+      selection=$(omarchy-menu-select "$heading" "${rows[@]}") || selection=""
+      choice=${selection%%$'\t'*}
+      if [[ $choice != "$force_label" ]]; then
+        notify "$verb_cap cancelled" "Active work preserved ($count active $noun)."
+        exit 0
+      fi
+    fi
+  fi
+
+  if command -v "$ENCORE" >/dev/null; then
+    timeout 20 "$ENCORE" prepare-exit --force || true
+  fi
+  exec omarchy-system "$action"
+}
 
 valid_name() {
   [[ $1 =~ ^[A-Za-z0-9_-]{1,64}$ ]]
@@ -182,8 +236,12 @@ pick() {
 }
 
 case "${1:-}" in
-  "") pick all ;;
+  "")
+    require_menu_tools
+    pick all
+    ;;
   restore)
+    require_menu_tools
     if [[ -n ${2:-} ]]; then
       valid_name "$2" || die "“$2” is not a valid layout name."
       restore "$2"
@@ -192,6 +250,7 @@ case "${1:-}" in
     fi
     ;;
   switch)
+    require_menu_tools
     if [[ -n ${2:-} ]]; then
       valid_name "$2" || die "“$2” is not a valid layout name."
       switch_layout "$2"
@@ -199,12 +258,18 @@ case "${1:-}" in
       pick switch
     fi
     ;;
-  save) save ;;
+  save)
+    require_menu_tools
+    save
+    ;;
+  exit)
+    safe_exit "${2:-}"
+    ;;
   -h | --help)
-    sed -n '2,10s/^# \{0,1\}//p' "$0"
+    sed -n '2,11s/^# \{0,1\}//p' "$0"
     ;;
   *)
-    echo "Usage: encore-menu [restore [name]|switch [name]|save]" >&2
+    echo "Usage: encore-menu [restore [name]|switch [name]|save|exit <logout|reboot|shutdown>]" >&2
     exit 2
     ;;
 esac

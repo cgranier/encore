@@ -1042,7 +1042,67 @@ impl Manager {
                             ),
                     ),
             )
-            // Card B: Exit Safety (`prepare-exit`)
+            // Card B: Pre-exit Busy Guard (`warn_before_exit`)
+            .child(
+                div()
+                    .id("card-warn-before-exit")
+                    .w_full()
+                    .min_w_0()
+                    .p_3()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .bg(if cfg.warn_before_exit {
+                        t.tint(t.accent, 0.08)
+                    } else {
+                        t.bg_light
+                    })
+                    .border_1()
+                    .border_color(if cfg.warn_before_exit {
+                        t.tint(t.accent, 0.32)
+                    } else {
+                        t.hairline()
+                    })
+                    .hover(move |s| s.border_color(t.accent))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.config.warn_before_exit = !this.config.warn_before_exit;
+                        this.config_dirty = true;
+                        this.close_warned = false;
+                        cx.notify();
+                    }))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(t.fg_bright)
+                                            .child("Warn before exit when busy"),
+                                    )
+                                    .child(tinted_pill("on logout & reboot", t.accent, t)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(t.fg_dim)
+                                    .child("Prompts before logout, reboot, or shutdown if a local coding agent is mid-turn or a migration, build, update, or file transfer is running."),
+                            ),
+                    )
+                    .child(switch_pill(cfg.warn_before_exit, t)),
+            )
+            // Card C: Exit Safety (`prepare-exit`)
             .child(
                 div()
                     .w_full()
@@ -1322,6 +1382,14 @@ impl Manager {
                 ConfigList::CaptureEnv,
                 &cfg.capture_env,
                 5000,
+                cx,
+            ))
+            .child(list_card(
+                "Extra busy-exit command patterns",
+                "Additional foreground commands (or prefix* patterns) that trigger the pre-exit warning alongside migrations, builds, package updates, and working agents.",
+                ConfigList::BusyCommands,
+                &cfg.busy_commands,
+                6000,
                 cx,
             ))
             .child(

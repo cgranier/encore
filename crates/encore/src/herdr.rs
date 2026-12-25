@@ -59,6 +59,8 @@ pub struct HcListEntry {
     pub cwd: Option<String>,
     #[serde(default)]
     pub state: String,
+    #[serde(default)]
+    pub status: Option<String>,
     #[serde(rename = "where", default)]
     pub where_label: Option<String>,
 }
@@ -91,6 +93,10 @@ pub struct HcLabels {
 pub struct HcStatus {
     #[serde(default)]
     pub app: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -386,7 +392,7 @@ pub fn command_for_pane(pane: &HerdrPane, current_cwd: Option<&str>) -> String {
     pane.resume_command.clone()
 }
 
-fn hc_output(args: &[&str]) -> Option<String> {
+pub(crate) fn hc_output(args: &[&str]) -> Option<String> {
     let out = Command::new("hc").args(args).output().ok()?;
     out.status
         .success()

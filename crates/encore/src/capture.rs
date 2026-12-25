@@ -97,7 +97,7 @@ fn read_cwd(pid: i32) -> Option<String> {
         .map(|p| p.to_string_lossy().into_owned())
 }
 
-fn read_proc(pid: i32) -> Option<Proc> {
+pub(crate) fn read_proc(pid: i32) -> Option<Proc> {
     let stat = terminal::parse_stat(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)?;
     Some(Proc {
         stat,
@@ -107,7 +107,7 @@ fn read_proc(pid: i32) -> Option<Proc> {
 }
 
 /// Direct child PIDs of `pid`, across all of its threads.
-fn read_child_pids(pid: i32) -> Vec<i32> {
+pub(crate) fn read_child_pids(pid: i32) -> Vec<i32> {
     let mut pids: Vec<i32> = Vec::new();
     if let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) {
         for task in tasks.flatten() {
@@ -125,13 +125,13 @@ fn read_child_pids(pid: i32) -> Vec<i32> {
 
 /// Direct children of `pid`, across all of its threads (a terminal may spawn
 /// its shells from a thread other than the main one).
-fn read_children(pid: i32) -> Vec<Proc> {
+pub(crate) fn read_children(pid: i32) -> Vec<Proc> {
     read_child_pids(pid).into_iter().filter_map(read_proc).collect()
 }
 
 /// Processes that may be in the foreground group `tpgid`: its leader, or,
 /// when the leader has exited, every process in that group.
-fn read_foreground_candidates(shell: &terminal::ProcStat) -> Vec<Proc> {
+pub(crate) fn read_foreground_candidates(shell: &terminal::ProcStat) -> Vec<Proc> {
     if shell.tpgid <= 0 || shell.tpgid == shell.pgrp {
         return Vec::new();
     }

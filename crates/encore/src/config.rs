@@ -188,6 +188,14 @@ pub struct Config {
     /// Preserve each workspace's `dwindle` split tree and ratios across
     /// workspace layout mode switches (`dwindle` <-> `scrolling`/`master`/`floating`).
     pub preserve_dwindle_across_modes: bool,
+    /// Warn (and pause `encore prepare-exit` / power menu exit) when a local
+    /// coding agent is actively working or a high-signal foreground command
+    /// (migration, build, package update, transfer) is running.
+    pub warn_before_exit: bool,
+    /// Extra foreground command names (or `prefix*` patterns) treated as busy
+    /// by `encore check-busy` / `encore prepare-exit` in addition to the
+    /// built-in migration/build/package/transfer commands.
+    pub busy_commands: Vec<String>,
 }
 
 impl Default for Config {
@@ -216,6 +224,8 @@ impl Default for Config {
             reattach_multiplexers: true,
             restore_herdr_sessions: true,
             preserve_dwindle_across_modes: true,
+            warn_before_exit: true,
+            busy_commands: Vec::new(),
         }
     }
 }
@@ -449,5 +459,20 @@ mod tests {
         assert!(!class_matches("foo", "foobar"));
         assert!(class_matches("foo*", "foobar"));
         assert!(class_matches("*", "anything"));
+    }
+
+    #[test]
+    fn warn_before_exit_and_busy_commands() {
+        let def = Config::default();
+        assert!(def.warn_before_exit);
+        assert!(def.busy_commands.is_empty());
+
+        let cfg = Config::parse(
+            "warn_before_exit = false\nbusy_commands = [\"my-deploy*\", \"db-sync\"]\n",
+        )
+        .unwrap();
+        assert!(!cfg.warn_before_exit);
+        assert_eq!(cfg.busy_commands, vec!["my-deploy*", "db-sync"]);
+        assert!(Config::parse("warn_before_exit = \"no\"").is_err());
     }
 }

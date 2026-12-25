@@ -88,6 +88,7 @@ enum ConfigList {
     TerminalClasses,
     CaptureEnv,
     NeverSignal,
+    BusyCommands,
 }
 
 /// What the last restore from this window did.
@@ -720,6 +721,7 @@ impl Manager {
             ConfigList::TerminalClasses => "terminal class or prefix*",
             ConfigList::CaptureEnv => "environment variable name (e.g. NVIM_APPNAME)",
             ConfigList::NeverSignal => "class or binary pattern (e.g. blender*)",
+            ConfigList::BusyCommands => "command name or prefix* (e.g. my-deploy*)",
         };
         self.open_editor(
             Editing::ConfigAdd(list),
@@ -792,6 +794,7 @@ impl Manager {
             ConfigList::TerminalClasses => &mut self.config.terminal_classes,
             ConfigList::CaptureEnv => &mut self.config.capture_env,
             ConfigList::NeverSignal => &mut self.config.never_signal,
+            ConfigList::BusyCommands => &mut self.config.busy_commands,
         };
         if !target.contains(&item) {
             target.push(item);
@@ -808,6 +811,7 @@ impl Manager {
             ConfigList::TerminalClasses => &mut self.config.terminal_classes,
             ConfigList::CaptureEnv => &mut self.config.capture_env,
             ConfigList::NeverSignal => &mut self.config.never_signal,
+            ConfigList::BusyCommands => &mut self.config.busy_commands,
         };
         if idx < target.len() {
             target.remove(idx);

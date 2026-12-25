@@ -352,8 +352,8 @@ fn check_omarchy_menu_and_hypr(cfg_home: &Path) -> Check {
             if !text.contains("\"encore\"") {
                 missing.push("menu row (`\"encore\"`)");
             }
-            if !text.contains("encore prepare-exit") {
-                missing.push("clean-exit power overrides (`encore prepare-exit`)");
+            if !text.contains("encore prepare-exit") && !text.contains("encore-menu exit") {
+                missing.push("clean-exit power overrides (`encore-menu exit` / `encore prepare-exit`)");
             }
         }
         Err(_) => missing.push("omarchy-menu.jsonc"),

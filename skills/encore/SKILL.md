@@ -43,6 +43,9 @@ encore prepare-exit --dry-run
 - `encore restore [name]` — launch missing windows from a layout (pass `--all` to relaunch even already-open classes; `--dry-run` to preview).
 - `encore switch <name>` — snapshot live session to `previous`, close unrelated windows, keep shared apps, and restore `<name>`. Use `encore switch previous` to roll back.
 - `encore list [--json]` / `encore status [--json]` / `encore doctor [--fix] [--json]` / `encore show [name]` / `encore delete <name>`.
+- `encore check-busy [--json]` — inspect local Herdr panes (`working`/`blocked`), standalone terminals, and local `tmux` panes for active agents or high-signal running commands (migrations, builds, package updates, transfers); exits `0` when idle and `2` when busy.
+- `encore prepare-exit [--dry-run] [--timeout SECS] [--check-busy] [--force]` — pre-logout/reboot hook: saves `last`, holds autosave, parks `herdr-core`, and gracefully SIGTERMs apps (with `--check-busy`, exits `2` before modifying state if busy unless `--force` or `warn_before_exit = false`).
+- `encore-menu exit <logout|reboot|shutdown>` — native Omarchy power-menu wrapper that prompts via `omarchy-menu-select` only when busy before running `encore prepare-exit --force` + `omarchy-system`.
 - `encore check-update [--force]` / `encore update` — check GitHub Releases and 1-click self-update with SHA256 verification.
 - `encore agent [prompt...]` — launch the user's default coding agent with this skill.
 - `encore-setup [--no-power-hooks] [--uninstall]` — installs/updates (or cleanly removes) the post-boot hook, `encore-watch.service`, `cgranier.encore` bar widget, floating `encore-ui` rule in `~/.config/hypr/hyprland.lua`, `omarchy-menu.jsonc` entries (with backup), agent skill links, and initial `last` snapshot.
@@ -57,6 +60,8 @@ Valid keys and their built-in defaults:
 - `reattach_multiplexers = true` — automatically reattach `tmux` and `zellij` sessions in standalone terminals.
 - `restore_herdr_sessions = true` — capture active local Herdr (`hc`) panes, park `herdr-core` on `encore prepare-exit`, and resume idle panes on restore.
 - `preserve_dwindle_across_modes = true` — remember each workspace's `dwindle` split tree and ratios when switching to `scrolling`, `master`, `monocle`, or floating workspace mode and rebuild it automatically on return.
+- `warn_before_exit = true` — warn and pause before logout/reboot/shutdown (`encore-menu exit` and `encore prepare-exit`) when a local coding agent is mid-turn or a migration/build/package update/transfer is running.
+- `busy_commands = []` — optional extra foreground command names (or `prefix*` globs) treated as busy alongside built-in high-signal commands.
 - `ignore_classes = ["encore-ui", "org.omarchy.screensaver", "org.quickshell", ...]` — exact or trailing `*` globs skipped during capture (setting replaces the built-in list).
 - `ignore_titles = ["Picture-in-Picture", "Open File*", "Save File*", ...]` — exact or trailing `*` title globs skipped during capture (setting replaces the built-in list).
 - `terminal_classes = [...]` — classes inspected for shell `cwd` and foreground processes (covers Ghostty, Foot, Kitty, Alacritty, WezTerm, Rio, Contour, Konsole by default).

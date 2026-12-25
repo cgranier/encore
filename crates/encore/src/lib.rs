@@ -4,6 +4,7 @@
 //! client, the layout model, on-disk storage, and the capture/restore logic.
 
 pub mod browser;
+pub mod busy;
 pub mod capture;
 pub mod config;
 pub mod desktop;
