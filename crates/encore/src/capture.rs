@@ -705,7 +705,8 @@ pub fn snapshot_with(name: &str, cfg: &Config) -> Result<Layout> {
 
 /// When two or more distinct Gecko profile directories are open in the same
 /// session, ensure each Gecko process's launch argv carries `--profile <dir>`
-/// so they reopen into their respective profiles instead of colliding.
+/// and `--new-instance` so they reopen into separate instances/profiles
+/// instead of colliding over Gecko's remote protocol.
 fn enrich_gecko_multi_profiles(
     windows: &mut [WindowEntry],
     gecko_profiles: &HashMap<i32, Option<std::path::PathBuf>>,
@@ -719,7 +720,7 @@ fn enrich_gecko_multi_profiles(
     }
     for w in windows.iter_mut() {
         if let Some(Some(prof)) = gecko_profiles.get(&w.pid) {
-            w.launch.argv = crate::gecko::relaunch_argv(&w.launch.argv, Some(prof));
+            w.launch.argv = crate::gecko::relaunch_argv_with_options(&w.launch.argv, Some(prof), true);
         }
     }
 }

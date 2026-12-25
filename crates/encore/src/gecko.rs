@@ -30,6 +30,10 @@ const GECKO_BINARIES: &[&str] = &[
     "zen",
     "zen-bin",
     "zen-browser",
+    "zen-twilight",
+    "zen-twilight-bin",
+    "zen-alpha",
+    "zen-beta",
     "librewolf",
     "librewolf-bin",
     "floorp",
@@ -75,6 +79,7 @@ pub fn profile_from_argv(argv: &[String]) -> Option<PathBuf> {
 /// `<profile-dir>/.parentlock` (and `places.sqlite`).
 pub fn profile_from_fd_targets<'a>(targets: impl IntoIterator<Item = &'a str>) -> Option<PathBuf> {
     let mut from_places: Option<PathBuf> = None;
+    let mut from_other_db: Option<PathBuf> = None;
     for target in targets {
         if let Some(dir) = target.strip_suffix("/.parentlock") {
             if !dir.is_empty() {
@@ -91,8 +96,18 @@ pub fn profile_from_fd_targets<'a>(targets: impl IntoIterator<Item = &'a str>) -
                 }
             }
         }
+        if from_other_db.is_none() {
+            if let Some(dir) = target
+                .strip_suffix("/cookies.sqlite")
+                .or_else(|| target.strip_suffix("/favicons.sqlite"))
+            {
+                if !dir.is_empty() {
+                    from_other_db = Some(PathBuf::from(dir));
+                }
+            }
+        }
     }
-    from_places
+    from_places.or(from_other_db)
 }
 
 /// Detect the active profile directory of a running Gecko process `pid`.
@@ -166,11 +181,24 @@ pub fn session_restore_enabled(profile_dir: &Path) -> bool {
 ///   <dir>` when `force_profile` is provided and no profile flag is already
 ///   present in `argv`.
 pub fn relaunch_argv(argv: &[String], force_profile: Option<&Path>) -> Vec<String> {
+    relaunch_argv_with_options(argv, force_profile, false)
+}
+
+/// Like [`relaunch_argv`], additionally appending `--new-instance` when
+/// `new_instance` is true (used when 2+ distinct Gecko profiles are open in
+/// the same session so the second profile never hands off to the first via
+/// Gecko's D-Bus/Wayland remote protocol).
+pub fn relaunch_argv_with_options(
+    argv: &[String],
+    force_profile: Option<&Path>,
+    new_instance: bool,
+) -> Vec<String> {
     let Some((program, args)) = argv.split_first() else {
         return Vec::new();
     };
     let mut out = vec![program.clone()];
     let mut has_profile_flag = false;
+    let mut has_isolation_flag = false;
     let mut skip_next = false;
     for a in args {
         if skip_next {
@@ -200,6 +228,12 @@ pub fn relaunch_argv(argv: &[String], force_profile: Option<&Path>) -> Vec<Strin
         {
             has_profile_flag = true;
         }
+        if matches!(
+            a.as_str(),
+            "--new-instance" | "-new-instance" | "--no-remote" | "-no-remote"
+        ) {
+            has_isolation_flag = true;
+        }
         out.push(a.clone());
     }
     if !has_profile_flag {
@@ -209,6 +243,9 @@ pub fn relaunch_argv(argv: &[String], force_profile: Option<&Path>) -> Vec<Strin
                 out.push(s.to_string());
             }
         }
+    }
+    if new_instance && !has_isolation_flag {
+        out.push("--new-instance".into());
     }
     out
 }
@@ -291,5 +328,30 @@ user_pref("browser.startup.page", 3);
             Some(Path::new("/home/u/.mozilla/firefox/work")),
         );
         assert_eq!(kept, v(&["firefox", "-P", "work"]));
+
+        // Multi-profile mode injects --new-instance (without duplicating --no-remote).
+        let multi = relaunch_argv_with_options(
+            &v(&["/opt/zen-browser-bin/zen-bin"]),
+            Some(Path::new("/home/u/.zen/work")),
+            true,
+        );
+        assert_eq!(
+            multi,
+            v(&[
+                "/opt/zen-browser-bin/zen-bin",
+                "--profile",
+                "/home/u/.zen/work",
+                "--new-instance"
+            ])
+        );
+        let multi_kept = relaunch_argv_with_options(
+            &v(&["zen-bin", "-P", "personal", "--no-remote"]),
+            Some(Path::new("/home/u/.zen/personal")),
+            true,
+        );
+        assert_eq!(
+            multi_kept,
+            v(&["zen-bin", "-P", "personal", "--no-remote"])
+        );
     }
 }

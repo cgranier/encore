@@ -697,6 +697,31 @@ pub fn handoff_leader(order: &[&WindowEntry], launched: &[bool], k: usize) -> Op
     (0..k).find(|&j| launched[j] && order[j].pid == pid)
 }
 
+/// Whether two saved layout entries share the same window class or initial
+/// class (such as two distinct Zen/Firefox browser profiles or two separate
+/// editor processes).
+fn same_class_entries(a: &WindowEntry, b: &WindowEntry) -> bool {
+    (!a.class.is_empty() && a.class == b.class)
+        || (!a.initial_class.is_empty() && a.initial_class == b.initial_class)
+}
+
+/// Earliest earlier candidate `j < k` that shares `order[k]`'s window class
+/// and was already launched during this restore, but whose window has not yet
+/// been observed (`!up[j]`).
+///
+/// Waiting for `j`'s window to map into `known` before launching `k` (or
+/// installing a class-matched temporary `HandoffRule` for `k`) prevents `k`
+/// from stealing `j`'s window or hijacking `j` onto `k`'s workspace — e.g.
+/// when restoring two Zen or Firefox profiles onto different workspaces.
+fn prior_unmapped_same_class(
+    order: &[&WindowEntry],
+    started: &[bool],
+    up: &[bool],
+    k: usize,
+) -> Option<usize> {
+    (0..k).find(|&j| started[j] && !up[j] && same_class_entries(order[j], order[k]))
+}
+
 /// Whether a non-secondary leader entry shares its recorded process with at
 /// least one active secondary window in `layout`.
 ///
@@ -1833,6 +1858,48 @@ fn restore_inner(
             && (cmd.contains("footclient")
                 || cmd.contains("--single-instance")
                 || cmd.contains("--gtk-single-instance=true"));
+        // If an earlier launched candidate in this same restore shares our
+        // window class (e.g. a second Zen/Firefox profile on another workspace)
+        // and hasn't mapped yet, wait for its window to enter `known` BEFORE
+        // installing any class-matched `HandoffRule` or launching `w`.
+        if leader.is_none()
+            && !w.secondary
+            && !opts.dry_run
+            && (w.launch.terminal.is_none() || is_single_instance_terminal)
+        {
+            while let Some(j) = prior_unmapped_same_class(&candidates, &started, &up, k) {
+                if let (Some(known), Some(waiter)) = (known.as_mut(), waiter.as_mut()) {
+                    on_progress(RestoreEvent::WaitingHandoff {
+                        label: label(candidates[j]),
+                    });
+                    if let Some(addr) = wait_for_window(
+                        &Expect::of(candidates[j], false),
+                        known,
+                        HANDOFF_WINDOW_TIMEOUT,
+                        waiter,
+                    ) {
+                        let landed_in_place = hypr::clients()
+                            .ok()
+                            .and_then(|cs| cs.into_iter().find(|c| c.address == addr))
+                            .is_some_and(|c| {
+                                on_workspace(
+                                    candidates[j].workspace_id,
+                                    &candidates[j].workspace_name,
+                                    &c,
+                                )
+                            });
+                        if landed_in_place && !leader_has_secondary(layout, candidates[j]) {
+                            let j_idx = index_of(layout, candidates[j]);
+                            if !assigned.iter().any(|(e, _)| *e == j_idx) {
+                                assigned.push((j_idx, addr));
+                                skip_fixup.insert(j_idx);
+                            }
+                        }
+                    }
+                }
+                up[j] = true;
+            }
+        }
         let needs_running_check = leader.is_none()
             && !w.secondary
             && !opts.dry_run
@@ -1916,11 +1983,18 @@ fn restore_inner(
                 }
                 let entry_idx = index_of(layout, w);
                 if let Some(addr) = found_addr {
-                    // Only skip fixup when the temporary rule placed it and
-                    // this isn't a multi-window leader whose first mapped
-                    // window may belong to a sibling secondary entry (e.g. a
-                    // prewarmed Chromium session restore).
-                    if handoff_rule.is_some() && !leader_has_secondary(layout, w) {
+                    // Only skip fixup when the temporary rule actually placed
+                    // the window onto `w`'s target workspace and this isn't a
+                    // multi-window leader whose first mapped window may belong
+                    // to a sibling secondary entry.
+                    let landed_in_place = hypr::clients()
+                        .ok()
+                        .and_then(|cs| cs.into_iter().find(|c| c.address == addr))
+                        .is_some_and(|c| on_workspace(w.workspace_id, &w.workspace_name, &c));
+                    if handoff_rule.is_some()
+                        && landed_in_place
+                        && !leader_has_secondary(layout, w)
+                    {
                         assigned.push((entry_idx, addr));
                         skip_fixup.insert(entry_idx);
                     }
@@ -4425,5 +4499,32 @@ mod tests {
         clamp_floating_effects(&mut effects, &w, &[laptop]);
         assert!(effects.contains(&Effect::Size(1468, 936)));
         assert!(effects.contains(&Effect::Center));
+    }
+
+    #[test]
+    fn prior_unmapped_same_class_serializes_multi_profile_browsers() {
+        let mut zen_a = entry("zen", "Profile A - Zen Browser", 1, "1");
+        zen_a.pid = 1001;
+        let mut foot = entry("foot", "~", 2, "2");
+        foot.pid = 1002;
+        let mut zen_b = entry("zen", "Profile B - Zen Browser", 3, "3");
+        zen_b.pid = 1003;
+
+        let order = [&zen_a, &foot, &zen_b];
+        // Zen A launched, not yet mapped; Foot launched, not yet mapped -> Zen B waits on Zen A (idx 0).
+        assert_eq!(
+            prior_unmapped_same_class(&order, &[true, true, false], &[false, false, false], 2),
+            Some(0)
+        );
+        // Foot does not wait on Zen A (different class).
+        assert_eq!(
+            prior_unmapped_same_class(&order, &[true, false, false], &[false, false, false], 1),
+            None
+        );
+        // Once Zen A has mapped (`up[0] = true`), Zen B proceeds without waiting.
+        assert_eq!(
+            prior_unmapped_same_class(&order, &[true, true, false], &[true, false, false], 2),
+            None
+        );
     }
 }
