@@ -157,7 +157,16 @@ pub fn is_coding_agent(program: &str) -> bool {
     let norm = terminal::unwrap_program_name(program).to_ascii_lowercase();
     matches!(
         norm.as_str(),
-        "agy" | "antigravity" | "claude" | "claude-code" | "codex" | "opencode" | "pi" | "aider"
+        "agy"
+            | "antigravity"
+            | "claude"
+            | "claude-code"
+            | "codex"
+            | "grok"
+            | "grok-cli"
+            | "opencode"
+            | "pi"
+            | "aider"
     )
 }
 

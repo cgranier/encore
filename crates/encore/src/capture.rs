@@ -240,6 +240,10 @@ fn terminal_hint(
                 fg.argv = vec!["agy".into(), "--resume".into(), sid];
             } else if norm == "claude" {
                 fg.argv = vec!["claude".into(), "--resume".into(), sid];
+            } else if norm == "codex" {
+                fg.argv = vec!["codex".into(), "resume".into(), sid];
+            } else if norm == "grok" || norm == "grok-cli" {
+                fg.argv = vec!["grok".into(), "--resume".into(), sid];
             }
         }
     }

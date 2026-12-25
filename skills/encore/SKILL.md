@@ -85,7 +85,7 @@ Layouts live in `~/.local/state/encore/layouts/<name>.json` (mode `0600`). Rotat
   - Check `journalctl --user -u encore-watch.service -n 50` for `system suspending` / `system resumed from sleep` / reflow lines.
 - **Herdr panes don't resume after reboot**:
   - Verify `hc server status` reports running, `restore_herdr_sessions = true`, and panes are local (`hc ls --json` addresses without `/`). Encore intentionally never touches remote machine panes.
-  - For `agy` and `claude`, Encore reads live process state (`/proc/<pid>/fd` presence locks and `~/.claude/sessions/<pid>.json`) so each pane resumes with `--resume <id>`.
+  - For `agy`, `claude`, `codex`, and `grok`, Encore reads live process state (`/proc/<pid>/fd` locks/rollouts/events and session files, respecting Omarchy account homes) so each pane resumes with its exact `--resume <id>` / `codex resume <id>`.
 - **Bar widget or menu entry missing**:
   - Run `encore-setup` (idempotent; backs up `~/.config/omarchy/extensions/omarchy-menu.jsonc` before merging), then re-run `encore doctor`.
 

@@ -26,7 +26,7 @@ Hyprland does not persist sessions across reboots, logouts, or compositor crashe
   - **Tiling & tabs**: Rebuilds `dwindle` split trees atomically (and preserves your `dwindle` split tree & ratios automatically across workspace mode switches like `dwindle ↔ scrolling / master / floating`), restores `master` primary windows, restores `scrolling` column widths, and re-stacks Hyprland tabbed window groups (`Client.grouped`).
   - **Browsers & web apps**: Handles Chromium-family browsers (Chrome, Chromium, Brave, Vivaldi, Opera, Edge, Helium) + Firefox/Zen, per-window `--app=` web apps, multi-profile `--profile-directory=`, and automatic clean-exit marking so tabs reopen without the *"Restore pages?"* prompt.
   - **Terminals & multiplexers**: Reopens Alacritty, kitty, Ghostty, foot/footclient, WezTerm, Rio, Contour, Ptyxis, Konsole, and GNOME Console in each shell's active working directory, and auto-reattaches `tmux` and `zellij` sessions.
-  - **Herdr sessions**: Captures active local `herdr-core` (`hc`) panes (`agy`, `claude`, `codex`, `opencode`, `tmux`, `zellij`), cleanly parks `herdr-core` on `encore prepare-exit`, and resumes idle panes after reboot.
+  - **Herdr sessions**: Captures active local `herdr-core` (`hc`) panes (`agy`, `claude`, `codex`, `grok`, `pi`, `opencode`, `tmux`, `zellij`) with exact per-pane session IDs, cleanly parks `herdr-core` on `encore prepare-exit`, and resumes idle panes after reboot.
   - **Packaged apps**: Resolves Flatpak, AppImage, Snap, Steam games, D-Bus-activated apps, Nix wrappers, and multi-window apps (`--new-window`).
 
 ## Quick Install (Arch Linux / Omarchy)

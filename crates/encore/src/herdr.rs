@@ -201,18 +201,38 @@ pub fn agy_session_id_from_fd_targets<'a>(
     from_db
 }
 
-/// Inspect `/proc/<pid>/fd` of a running `agy` process to find its exact
-/// active conversation ID.
-pub fn detect_agy_session_id(pid: i32) -> Option<String> {
+/// Read symlink targets of `/proc/<pid>/fd/*`.
+fn read_fd_targets(pid: i32) -> Option<Vec<String>> {
     if pid <= 0 {
         return None;
     }
     let dir = std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
-    let targets: Vec<String> = dir
-        .flatten()
-        .filter_map(|e| std::fs::read_link(e.path()).ok())
-        .filter_map(|p| p.into_os_string().into_string().ok())
-        .collect();
+    Some(
+        dir.flatten()
+            .filter_map(|e| std::fs::read_link(e.path()).ok())
+            .filter_map(|p| p.into_os_string().into_string().ok())
+            .collect(),
+    )
+}
+
+/// Read a single environment variable from `/proc/<pid>/environ`.
+fn read_proc_env_var(pid: i32, key: &str) -> Option<String> {
+    if pid <= 0 {
+        return None;
+    }
+    let raw = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+    let prefix = format!("{key}=");
+    raw.split(|&b| b == 0).find_map(|entry| {
+        let s = std::str::from_utf8(entry).ok()?;
+        let val = s.strip_prefix(&prefix)?;
+        (!val.is_empty()).then(|| val.to_string())
+    })
+}
+
+/// Inspect `/proc/<pid>/fd` of a running `agy` process to find its exact
+/// active conversation ID.
+pub fn detect_agy_session_id(pid: i32) -> Option<String> {
+    let targets = read_fd_targets(pid)?;
     agy_session_id_from_fd_targets(targets.iter().map(String::as_str))
 }
 
@@ -227,22 +247,138 @@ pub fn parse_claude_session_file(json: &str) -> Option<String> {
     valid_session_id(&parsed.session_id).then_some(parsed.session_id)
 }
 
-/// Inspect `~/.claude/sessions/<pid>.json` for a running `claude` process.
+/// Inspect `$CLAUDE_CONFIG_DIR/sessions/<pid>.json` (or `~/.claude/sessions/<pid>.json`)
+/// for a running `claude` process.
 pub fn detect_claude_session_id(pid: i32) -> Option<String> {
     if pid <= 0 {
         return None;
     }
-    let home = std::env::var("HOME").ok()?;
-    let path = Path::new(&home)
-        .join(".claude")
+    let base = read_proc_env_var(pid, "CLAUDE_CONFIG_DIR").or_else(|| {
+        std::env::var("HOME")
+            .ok()
+            .map(|h| Path::new(&h).join(".claude").to_string_lossy().into_owned())
+    })?;
+    let path = Path::new(&base)
         .join("sessions")
         .join(format!("{pid}.json"));
     let text = std::fs::read_to_string(path).ok()?;
     parse_claude_session_file(&text)
 }
 
+fn looks_like_uuid(s: &str) -> bool {
+    let parts: Vec<&str> = s.split('-').collect();
+    if parts.len() != 5 {
+        return false;
+    }
+    let lens = [8, 4, 4, 4, 12];
+    parts
+        .iter()
+        .zip(lens)
+        .all(|(p, n)| p.len() == n && p.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// Extract the active OpenAI Codex thread ID from `/proc/<pid>/fd/*` targets.
+///
+/// Active Codex threads hold an open lock in `.../thread-writer-locks/<uuid>.lock`
+/// (ignoring hidden dotfiles like `.coordination.lock`) and/or a rollout log in
+/// `.../sessions/.../rollout-...-<uuid>.jsonl`.
+pub fn codex_session_id_from_fd_targets<'a>(
+    targets: impl IntoIterator<Item = &'a str>,
+) -> Option<String> {
+    let mut from_rollout: Option<String> = None;
+    for target in targets {
+        if let Some(rest) = target.rsplit_once("/thread-writer-locks/").map(|(_, r)| r) {
+            if !rest.starts_with('.') {
+                if let Some(id) = rest.strip_suffix(".lock") {
+                    if valid_session_id(id) {
+                        return Some(id.to_string());
+                    }
+                }
+            }
+        }
+        if from_rollout.is_none() && target.contains("/sessions/") {
+            if let Some(fname) = target.rsplit('/').next() {
+                if let Some(stem) = fname
+                    .strip_prefix("rollout-")
+                    .and_then(|s| s.strip_suffix(".jsonl"))
+                {
+                    // Rollout filenames end with `-<36-char-uuid>`.
+                    if stem.len() >= 36 {
+                        let tail = &stem[stem.len() - 36..];
+                        if looks_like_uuid(tail) {
+                            from_rollout = Some(tail.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    from_rollout
+}
+
+/// Inspect `/proc/<pid>/fd` of a running `codex` process for its active thread ID.
+pub fn detect_codex_session_id(pid: i32) -> Option<String> {
+    let targets = read_fd_targets(pid)?;
+    codex_session_id_from_fd_targets(targets.iter().map(String::as_str))
+}
+
+/// Extract the active Grok CLI session ID from `/proc/<pid>/fd/*` targets.
+///
+/// Live `grok` processes keep `.../sessions/<encoded-cwd>/<uuid>/events.jsonl` open.
+pub fn grok_session_id_from_fd_targets<'a>(
+    targets: impl IntoIterator<Item = &'a str>,
+) -> Option<String> {
+    for target in targets {
+        if let Some(rest) = target.rsplit_once("/sessions/").map(|(_, r)| r) {
+            if let Some(before_events) = rest.strip_suffix("/events.jsonl") {
+                if let Some((_, id)) = before_events.rsplit_once('/') {
+                    if valid_session_id(id) {
+                        return Some(id.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Parse `~/.grok/active_sessions.json` and find the session ID owned by `pid`.
+pub fn parse_grok_active_sessions(json: &str, pid: i32) -> Option<String> {
+    #[derive(Deserialize)]
+    struct GrokActive {
+        #[serde(default)]
+        session_id: String,
+        #[serde(default)]
+        pid: i32,
+    }
+    let list: Vec<GrokActive> = serde_json::from_str(json).ok()?;
+    list.into_iter()
+        .find(|e| e.pid == pid && valid_session_id(&e.session_id))
+        .map(|e| e.session_id)
+}
+
+/// Inspect `/proc/<pid>/fd` (falling back to `$GROK_HOME/active_sessions.json`
+/// or `~/.grok/active_sessions.json`) for a running `grok` process.
+pub fn detect_grok_session_id(pid: i32) -> Option<String> {
+    if pid <= 0 {
+        return None;
+    }
+    if let Some(targets) = read_fd_targets(pid) {
+        if let Some(id) = grok_session_id_from_fd_targets(targets.iter().map(String::as_str)) {
+            return Some(id);
+        }
+    }
+    let base = read_proc_env_var(pid, "GROK_HOME").or_else(|| {
+        std::env::var("HOME")
+            .ok()
+            .map(|h| Path::new(&h).join(".grok").to_string_lossy().into_owned())
+    })?;
+    let text = std::fs::read_to_string(Path::new(&base).join("active_sessions.json")).ok()?;
+    parse_grok_active_sessions(&text, pid)
+}
+
 /// Best-effort live session ID lookup for supported CLI coding agents (`agy`,
-/// `claude`) by inspecting the running process's open state.
+/// `claude`, `codex`, `grok`) by inspecting the running process's open state.
 pub fn detect_agent_session_id(
     program: &str,
     status_app: Option<&str>,
@@ -254,6 +390,10 @@ pub fn detect_agent_session_id(
         detect_agy_session_id(pid)
     } else if norm == "claude" || app == "claude" || app == "claude-code" {
         detect_claude_session_id(pid)
+    } else if norm == "codex" || app == "codex" || app == "openai-codex" {
+        detect_codex_session_id(pid)
+    } else if norm == "grok" || norm == "grok-cli" || app == "grok" {
+        detect_grok_session_id(pid)
     } else {
         None
     }
@@ -329,16 +469,39 @@ pub fn build_resume_command_with_session(
     }
 
     // OpenAI Codex CLI (`codex`)
-    if norm == "codex" || app == "codex" {
-        if let Some(pos) = argv.iter().position(|a| a == "resume") {
-            if let Some(sid) = argv
-                .get(pos + 1)
-                .filter(|v| !v.is_empty() && !v.starts_with('-'))
-            {
-                return Some(format!("codex resume {}", shell_quote(sid)));
-            }
+    if norm == "codex" || app == "codex" || app == "openai-codex" {
+        if let Some(sid) = live_id.map(str::to_string).or_else(|| {
+            argv.iter().position(|a| a == "resume").and_then(|pos| {
+                argv.get(pos + 1)
+                    .filter(|v| !v.is_empty() && !v.starts_with('-'))
+                    .cloned()
+            })
+        }) {
+            return Some(format!("codex resume {}", shell_quote(&sid)));
         }
         return Some("codex resume --last".into());
+    }
+
+    // Grok CLI (`grok`)
+    if norm == "grok" || norm == "grok-cli" || app == "grok" {
+        if let Some(sid) = live_id
+            .map(str::to_string)
+            .or_else(|| flag_value(argv, &["--resume", "-r", "--session-id", "-s"]))
+        {
+            return Some(format!("grok --resume {}", shell_quote(&sid)));
+        }
+        return Some("grok --continue".into());
+    }
+
+    // Pi coding agent (`pi`)
+    if norm == "pi" || app == "pi" {
+        if let Some(sid) = live_id
+            .map(str::to_string)
+            .or_else(|| flag_value(argv, &["--session-id", "--session"]))
+        {
+            return Some(format!("pi --session {}", shell_quote(&sid)));
+        }
+        return Some("pi --continue".into());
     }
 
     // OpenCode (`opencode`)
@@ -414,11 +577,10 @@ pub fn capture_panes(
     let locals = parse_hc_ls(&ls_json);
     let mut panes = Vec::new();
     for entry in locals {
-        // Fast skip: if `hc ls` already says it's sitting at a plain shell, no
-        // need to spawn `hc get`.
-        if is_shell_name(&entry.agent) {
-            continue;
-        }
+        // Always query `hc get` for local live panes: `hc ls` keeps `"agent": "bash"`
+        // for programs that don't emit a Herdr status report (e.g. `codex`, `tmux`,
+        // `zellij`, `pi`, or allowlisted foreground CLIs). Plain idle shells are
+        // filtered out once `detail.foreground` is read.
         let Some(detail_json) = hc_output(&["get", &entry.address, "--json"]) else {
             continue;
         };
@@ -428,7 +590,16 @@ pub fn capture_panes(
         let Some(fg) = detail.foreground else {
             continue;
         };
-        let norm = terminal::unwrap_program_name(&fg.name);
+        let prog_name = fg
+            .argv
+            .first()
+            .map(|a| terminal::unwrap_program_name(a))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| terminal::unwrap_program_name(&fg.name));
+        if is_shell_name(prog_name) && is_shell_name(&fg.name) {
+            continue;
+        }
+        let norm = terminal::unwrap_program_name(prog_name);
         let tmux_slice: &[(i32, String)] = if norm == "tmux" || fg.name.starts_with("tmux:") {
             tmux_cache.get_or_insert_with(&read_tmux).as_slice()
         } else {
@@ -440,9 +611,9 @@ pub fn capture_panes(
             None
         };
         let status_app = detail.status.as_ref().and_then(|s| s.app.as_deref());
-        let detected_session = detect_agent_session_id(&fg.name, status_app, fg.pid);
+        let detected_session = detect_agent_session_id(prog_name, status_app, fg.pid);
         let Some(resume_command) = build_resume_command_with_session(
-            &fg.name,
+            prog_name,
             status_app,
             &fg.argv,
             fg.pid,
@@ -457,7 +628,7 @@ pub fn capture_panes(
             address: detail.address,
             where_label: detail.labels.where_label.or(entry.where_label),
             cwd: fg.cwd.or(detail.cwd).or(entry.cwd),
-            program: fg.name,
+            program: prog_name.to_string(),
             resume_command,
             disabled: false,
         });
@@ -782,6 +953,102 @@ mod tests {
             )
             .as_deref(),
             Some("opencode --session oc-7")
+        );
+    }
+
+    #[test]
+    fn extracts_codex_grok_and_pi_session_ids_and_resume_commands() {
+        // Codex thread-writer-locks takes precedence and ignores dotfiles.
+        let codex_fds = [
+            "/home/u/.codex/thread-writer-locks/.coordination.lock",
+            "/home/u/.codex/sessions/2026/12/24/rollout-2026-12-24T12-46-13-01a2a929-1b57-7791-8bbe-89d7fc120dd6.jsonl",
+            "/home/u/.codex/thread-writer-locks/01a2a929-1b57-7791-8bbe-89d7fc120dd6.lock",
+        ];
+        assert_eq!(
+            codex_session_id_from_fd_targets(codex_fds).as_deref(),
+            Some("01a2a929-1b57-7791-8bbe-89d7fc120dd6")
+        );
+        // Falls back to rollout filename UUID when no lock FD is open.
+        assert_eq!(
+            codex_session_id_from_fd_targets([
+                "/home/u/.codex/sessions/2026/12/24/rollout-2026-12-24T12-46-13-01a2a929-1b57-7791-8bbe-89d7fc120dd6.jsonl",
+            ])
+            .as_deref(),
+            Some("01a2a929-1b57-7791-8bbe-89d7fc120dd6")
+        );
+
+        // Grok events.jsonl FD & active_sessions.json PID lookup.
+        assert_eq!(
+            grok_session_id_from_fd_targets([
+                "/home/u/.grok/sessions/%2Fhome%2Fu%2Fproj/01a2aeea-1c0d-7e82-8d69-0fa57ebb029d/events.jsonl",
+            ])
+            .as_deref(),
+            Some("01a2aeea-1c0d-7e82-8d69-0fa57ebb029d")
+        );
+        let active_json = r#"[
+            {"session_id": "01a2a91d-e318-71f2-a472-47169ef20736", "pid": 1234},
+            {"session_id": "01a2aeea-1c0d-7e82-8d69-0fa57ebb029d", "pid": 5678}
+        ]"#;
+        assert_eq!(
+            parse_grok_active_sessions(active_json, 5678).as_deref(),
+            Some("01a2aeea-1c0d-7e82-8d69-0fa57ebb029d")
+        );
+        assert_eq!(parse_grok_active_sessions(active_json, 9999), None);
+
+        let cfg = Config::default();
+        assert_eq!(
+            build_resume_command_with_session(
+                "codex",
+                None,
+                &v(&["/usr/lib/openai-codex/bin/codex"]),
+                1,
+                &cfg,
+                &[],
+                None,
+                Some("01a2a929-1b57-7791-8bbe-89d7fc120dd6"),
+            )
+            .as_deref(),
+            Some("codex resume 01a2a929-1b57-7791-8bbe-89d7fc120dd6")
+        );
+        assert_eq!(
+            build_resume_command_with_session(
+                "grok",
+                Some("grok"),
+                &v(&["/usr/lib/grok-cli/grok"]),
+                1,
+                &cfg,
+                &[],
+                None,
+                Some("01a2aeea-1c0d-7e82-8d69-0fa57ebb029d"),
+            )
+            .as_deref(),
+            Some("grok --resume 01a2aeea-1c0d-7e82-8d69-0fa57ebb029d")
+        );
+        assert_eq!(
+            build_resume_command(
+                "grok",
+                Some("grok"),
+                &v(&["grok"]),
+                1,
+                &cfg,
+                &[],
+                None,
+            )
+            .as_deref(),
+            Some("grok --continue")
+        );
+        assert_eq!(
+            build_resume_command(
+                "pi",
+                None,
+                &v(&["pi"]),
+                1,
+                &cfg,
+                &[],
+                None,
+            )
+            .as_deref(),
+            Some("pi --continue")
         );
     }
 }
