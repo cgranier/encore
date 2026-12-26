@@ -17,6 +17,7 @@ BarWidget {
   readonly property string uiCommand: String(setting("uiCommand", "encore-ui"))
   readonly property string clickBehavior: String(setting("clickBehavior", "popup"))
   readonly property int refreshSeconds: Math.max(5, Number(setting("refreshIntervalSec", 15)) || 15)
+  readonly property int hoverDuration: typeof Style.duration === "function" ? Style.duration(150) : 150
 
   property bool popupOpen: false
   property string layoutName: ""
@@ -80,9 +81,35 @@ BarWidget {
     }
   }
 
-  Commons.Translations {
-    id: strings
-    directory: Qt.resolvedUrl("i18n")
+  // A static Commons.Translations declaration prevents older Omarchy 4
+  // shells from loading the entire widget, even when it isn't visible.
+  readonly property var strings: {
+    if (typeof Commons.Translations !== "undefined") {
+      const component = Qt.createComponent("qs.Commons", "Translations", Component.PreferSynchronous, root)
+      if (component.status === Component.Ready)
+        return component.createObject(root, { directory: Qt.resolvedUrl("i18n") }) || english
+    }
+    return english
+  }
+
+  FileView {
+    id: english
+    path: root.strings === english ? Qt.resolvedUrl("i18n/en.json") : ""
+    blockAllReads: true
+    preload: false
+    readonly property var catalog: {
+      if (!path) return {}
+      try { return JSON.parse(text()) } catch (e) { return {} }
+    }
+    function t(key) { return catalog[key] || key }
+    function tn(key, n) {
+      const forms = catalog[key]
+      return forms ? (n === 1 ? forms.one : forms.other) : key
+    }
+  }
+
+  function formatNumber(n) {
+    return typeof Commons.I18n === "undefined" ? String(n) : Commons.I18n.formatNumber(n)
   }
 
   function close() {
@@ -109,7 +136,7 @@ BarWidget {
   }
 
   function formatWindows(n) {
-    return strings.tn("window", n).arg(Commons.I18n.formatNumber(n))
+    return strings.tn("window", n).arg(formatNumber(n))
   }
 
   function iconForClass(cls) {
@@ -254,8 +281,8 @@ BarWidget {
     }
 
     var counts = []
-    if (root.savedCount > 0) counts.push(strings.t("counts.saved").arg(Commons.I18n.formatNumber(root.savedCount)))
-    if (root.backupCount > 0) counts.push(strings.tn("counts.backup", root.backupCount).arg(Commons.I18n.formatNumber(root.backupCount)))
+    if (root.savedCount > 0) counts.push(strings.t("counts.saved").arg(formatNumber(root.savedCount)))
+    if (root.backupCount > 0) counts.push(strings.tn("counts.backup", root.backupCount).arg(formatNumber(root.backupCount)))
     if (root.hasSkipped) counts.push(strings.t("counts.skipped"))
     counts.push(statusLabel())
     lines.push(counts.join(" · "))
@@ -613,7 +640,7 @@ BarWidget {
         implicitHeight: prevContent.implicitHeight + Style.space(12)
 
         Behavior on color {
-          ColorAnimation { duration: Style.duration(150); easing.type: Easing.OutCubic }
+          ColorAnimation { duration: root.hoverDuration; easing.type: Easing.OutCubic }
         }
 
         MouseArea {
@@ -828,7 +855,7 @@ BarWidget {
             implicitHeight: rowCol.implicitHeight + Style.space(12)
 
             Behavior on color {
-              ColorAnimation { duration: Style.duration(150); easing.type: Easing.OutCubic }
+              ColorAnimation { duration: root.hoverDuration; easing.type: Easing.OutCubic }
             }
 
             Column {
@@ -870,7 +897,7 @@ BarWidget {
                 Text {
                   id: metaText
                   textFormat: Text.PlainText
-                  text: Commons.I18n.formatNumber(modelData.windows) + "w · " + root.formatSavedTime(modelData.savedLocal)
+                  text: root.formatNumber(modelData.windows) + "w · " + root.formatSavedTime(modelData.savedLocal)
                   color: Qt.alpha(Commons.Color.popups.text, 0.65)
                   font.family: Style.font.family
                   font.pixelSize: Style.font.caption
@@ -895,7 +922,7 @@ BarWidget {
 
                 Text {
                   textFormat: Text.PlainText
-                  text: modelData.workspaces > 0 ? (Commons.I18n.formatNumber(modelData.workspaces) + " ws") : ""
+                  text: modelData.workspaces > 0 ? (root.formatNumber(modelData.workspaces) + " ws") : ""
                   color: Qt.alpha(Commons.Color.popups.text, 0.5)
                   font.family: Style.font.family
                   font.pixelSize: Style.font.caption
@@ -929,7 +956,7 @@ BarWidget {
               implicitHeight: switchLbl.implicitHeight + Style.space(4)
 
               Behavior on color {
-                ColorAnimation { duration: Style.duration(150); easing.type: Easing.OutCubic }
+                ColorAnimation { duration: root.hoverDuration; easing.type: Easing.OutCubic }
               }
 
               Text {
@@ -976,7 +1003,7 @@ BarWidget {
               rightMargin: Style.space(8)
             }
             textFormat: Text.PlainText
-            text: (root.showBackups ? "▾ " : "▸ ") + strings.tn("section.backups", root.backupEntries.length).arg(Commons.I18n.formatNumber(root.backupEntries.length))
+            text: (root.showBackups ? "▾ " : "▸ ") + strings.tn("section.backups", root.backupEntries.length).arg(root.formatNumber(root.backupEntries.length))
             color: Qt.alpha(Commons.Color.popups.text, 0.72)
             font.family: Style.font.family
             font.pixelSize: Style.font.caption
@@ -1035,7 +1062,7 @@ BarWidget {
               Text {
                 id: bMetaText
                 textFormat: Text.PlainText
-                text: Commons.I18n.formatNumber(modelData.windows) + "w · " + root.formatSavedTime(modelData.savedLocal)
+                text: root.formatNumber(modelData.windows) + "w · " + root.formatSavedTime(modelData.savedLocal)
                 color: Qt.alpha(Commons.Color.popups.text, 0.6)
                 font.family: Style.font.family
                 font.pixelSize: Style.font.caption
@@ -1087,7 +1114,7 @@ BarWidget {
             implicitHeight: actionText.implicitHeight + Style.space(10)
 
             Behavior on color {
-              ColorAnimation { duration: Style.duration(150); easing.type: Easing.OutCubic }
+              ColorAnimation { duration: root.hoverDuration; easing.type: Easing.OutCubic }
             }
 
             Text {
