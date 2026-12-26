@@ -474,6 +474,23 @@ pub fn should_capture(c: &hypr::Client, cfg: &Config) -> bool {
         && (cfg.capture_special_workspaces || !is_special_workspace(&c.workspace.name))
 }
 
+#[derive(Hash, PartialEq, Eq)]
+enum LaunchGroup {
+    Process(i32),
+    BrowserNormal(i32),
+}
+
+fn launch_group(w: &WindowEntry) -> Option<LaunchGroup> {
+    if w.launch.terminal.is_some() {
+        return None;
+    }
+    match &w.launch.browser {
+        Some(BrowserWindow::Normal) => Some(LaunchGroup::BrowserNormal(w.pid)),
+        Some(_) => None,
+        None => Some(LaunchGroup::Process(w.pid)),
+    }
+}
+
 /// Mark windows another entry already relaunches. Terminal windows and
 /// browser web app windows are each relaunched on their own. Of the normal
 /// windows of a browser process only the first is launched (the browser's
@@ -482,23 +499,9 @@ pub fn should_capture(c: &hypr::Client, cfg: &Config) -> bool {
 /// app's new-window command (see [`crate::new_window::assign`]). Independent
 /// of where web app and normal windows sit in the list.
 pub fn mark_secondary(windows: &mut [WindowEntry]) {
-    #[derive(Hash, PartialEq, Eq)]
-    enum Key {
-        Process(i32),
-        BrowserNormal(i32),
-    }
     let mut seen = HashSet::new();
     for w in windows.iter_mut() {
-        let key = if w.launch.terminal.is_some() {
-            None
-        } else {
-            match &w.launch.browser {
-                Some(BrowserWindow::Normal) => Some(Key::BrowserNormal(w.pid)),
-                Some(_) => None,
-                None => Some(Key::Process(w.pid)),
-            }
-        };
-        w.secondary = key.is_some_and(|k| !seen.insert(k));
+        w.secondary = launch_group(w).is_some_and(|k| !seen.insert(k));
     }
 }
 
@@ -837,6 +840,20 @@ pub fn filter_to_workspace(mut layout: Layout, ws_id: i32) -> Result<Layout> {
     if layout.windows.is_empty() {
         anyhow::bail!("workspace {ws_id} has no capturable windows");
     }
+    // The window responsible for launching a process may be on another
+    // workspace. Keep existing leaders even if sorting put them last, then
+    // promote one retained window per group that lost its leader.
+    let mut leaders: HashSet<_> = layout
+        .windows
+        .iter()
+        .filter(|w| !w.secondary)
+        .filter_map(launch_group)
+        .collect();
+    for w in &mut layout.windows {
+        if w.secondary && launch_group(w).is_some_and(|key| leaders.insert(key)) {
+            w.secondary = false;
+        }
+    }
     let used_mons: HashSet<String> = layout
         .windows
         .iter()
@@ -1040,6 +1057,53 @@ mod tests {
             url_source: UrlSource::Process,
             profile: None,
         })
+    }
+
+    #[test]
+    fn workspace_template_can_launch_the_windows_it_keeps() {
+        use crate::restore::Method;
+
+        let mut full = crate::store::testutil::layout("work", &[]);
+        full.windows = vec![
+            window("chromium", 7, Some(BrowserWindow::Normal)),
+            window("notes", 8, None),
+            window("chrome-x.com__-Default", 7, x_app()),
+            window("chromium", 7, Some(BrowserWindow::Normal)),
+            window("chromium", 7, Some(BrowserWindow::Normal)),
+            window("notes", 8, None),
+        ];
+        for (i, w) in full.windows.iter_mut().enumerate() {
+            w.workspace_id = if i < 2 { 1 } else { 2 };
+        }
+        mark_secondary(&mut full.windows);
+        let template = filter_to_workspace(full, 2).unwrap();
+        let methods: Vec<_> = template
+            .windows
+            .iter()
+            .map(crate::restore::method)
+            .collect();
+        assert_eq!(
+            methods,
+            [
+                Method::WebApp,
+                Method::Browser,
+                Method::BrowserSession,
+                Method::Replay
+            ]
+        );
+    }
+
+    #[test]
+    fn workspace_template_keeps_the_original_leader_even_when_sorted_last() {
+        let mut full = crate::store::testutil::layout("work", &["code", "code"]);
+        full.windows[1].pid = full.windows[0].pid;
+        mark_secondary(&mut full.windows);
+        crate::new_window::assign(&mut full.windows, &Config::default());
+        full.windows.reverse();
+        let template = filter_to_workspace(full, 1).unwrap();
+        assert!(template.windows[0].secondary);
+        assert!(template.windows[0].launch.new_window.is_some());
+        assert!(!template.windows[1].secondary);
     }
 
     #[test]
