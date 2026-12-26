@@ -199,9 +199,14 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::Save { name, ws } => {
-            let name = name.unwrap_or_else(|| store::AUTO.to_string());
             let layout = match ws {
                 Some(spec) => {
+                    let Some(name) = name else {
+                        anyhow::bail!(
+                            "`encore save --ws` saves a single-workspace template and requires a layout name (e.g. `encore save dev-ws --ws`) so it does not overwrite `{}`",
+                            store::AUTO
+                        );
+                    };
                     let ws_id = if spec == "active" {
                         None
                     } else {
@@ -211,7 +216,10 @@ fn main() -> Result<()> {
                     };
                     capture::snapshot_workspace(&name, ws_id, &config::Config::load()?)?
                 }
-                None => capture::snapshot(&name)?,
+                None => {
+                    let name = name.unwrap_or_else(|| store::AUTO.to_string());
+                    capture::snapshot(&name)?
+                }
             };
             let path = store::save(&layout)?;
             println!(
@@ -636,7 +644,13 @@ fn prepare_exit(
     check_busy: bool,
     force: bool,
 ) -> Result<PrepareExitOutcome> {
-    let cfg = config::Config::load()?;
+    let cfg = match config::Config::load() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("encore: {e:#}; continuing prepare-exit with built-in defaults");
+            config::Config::default()
+        }
+    };
 
     // 0. Pre-exit busy check: always surface active tasks when `warn_before_exit`
     //    is enabled (unless `--force`), and abort cleanly before modifying any
@@ -1014,7 +1028,13 @@ fn watch(debounce: Duration) -> Result<()> {
             }
         }
         let was_ending = w.ending();
-        let due = !sleeping && w.poll_session(now, ending, guard::restore_status);
+        // Hold autosave while a wake or dock/undock reflow is pending; otherwise
+        // the 2 s autosave debounce fires before the 3–4 s reflow window and
+        // overwrites the target monitor profile with the scrambled layout.
+        let reflow_pending = wake_reflow_at.is_some() || mon_tracker.pending();
+        let due = !sleeping
+            && !reflow_pending
+            && w.poll_session(now, ending, guard::restore_status);
         if w.ending() != was_ending {
             if w.ending() {
                 eprintln!("encore: the session is ending (prepare-exit); not saving");

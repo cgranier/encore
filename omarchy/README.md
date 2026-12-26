@@ -89,12 +89,12 @@ encore prepare-exit --dry-run
 Add these three rows inside `~/.config/omarchy/extensions/omarchy-menu.jsonc` (include `icon`, `label`, and `alt` on `system.reboot`, since Omarchy normalizes each user row before merging):
 
 ```jsonc
-"system.logout":   {"icon":"󰍃","label":"Logout","action":"timeout 20 encore prepare-exit; omarchy-system logout"},
-"system.reboot":   {"icon":"󰜉","label":"Reboot","alt":"system.firmware","action":"timeout 20 encore prepare-exit; omarchy-system reboot"},
-"system.shutdown": {"icon":"󰐥","label":"Shutdown","action":"timeout 20 encore prepare-exit; omarchy-system shutdown"},
+"system.logout":   {"icon":"󰍃","label":"Logout","action":"encore-menu exit logout"},
+"system.reboot":   {"icon":"󰜉","label":"Reboot","alt":"system.firmware","action":"encore-menu exit reboot"},
+"system.shutdown": {"icon":"󰐥","label":"Shutdown","action":"encore-menu exit shutdown"},
 ```
 
-Then run `omarchy menu refresh`. Because the command uses `;`, Omarchy's power action always runs even if `encore` is missing or hits `timeout`.
+Then run `omarchy menu refresh`. `encore-menu exit` checks for active coding agents or high-signal running commands (`encore check-busy`) and prompts via Omarchy's menu only when busy, then runs `timeout 20 encore prepare-exit --force` and `omarchy-system <action>` so power actions still succeed even if `encore` is unavailable.
 
 ---
 

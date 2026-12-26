@@ -115,6 +115,13 @@ impl MonitorTracker {
         }
     }
 
+    /// True while a monitor connect/disconnect settle window is active.
+    /// Callers hold autosave during this window so the scrambled pre-reflow
+    /// layout cannot overwrite the target monitor profile before reflow runs.
+    pub fn pending(&self) -> bool {
+        self.pending_since.is_some()
+    }
+
     pub fn next_deadline(&self, now: Instant) -> Option<Duration> {
         let since = self.pending_since?;
         Some((since + self.settle).saturating_duration_since(now))
@@ -866,14 +873,18 @@ mod tests {
     fn monitor_tracker_debounces_and_detects_topology_changes() {
         let t0 = Instant::now();
         let mut mt = MonitorTracker::new(Some("eDP-1".into()), 3 * S);
+        assert!(!mt.pending());
         assert!(!mt.due(t0));
         mt.on_event(t0, "openwindow");
+        assert!(!mt.pending());
         assert!(!mt.due(t0 + 5 * S));
         mt.on_event(t0 + S, "monitoraddedv2");
+        assert!(mt.pending());
         assert!(!mt.due(t0 + 3 * S));
         assert!(mt.due(t0 + 4 * S));
         // Same topology -> no reflow.
         assert_eq!(mt.settle_key(Some("eDP-1".into())), None);
+        assert!(!mt.pending());
         // New topology -> returns new key.
         mt.on_event(t0 + 10 * S, "monitoradded");
         assert!(mt.due(t0 + 13 * S));

@@ -22,6 +22,7 @@ sha256sums=('SKIP')
 package() {
   bsdtar -xf "${srcdir}/encore-session-${pkgver}-${pkgrel}-x86_64.pkg.tar.zst" \
     --exclude='.BUILDINFO' \
+    --exclude='.INSTALL' \
     --exclude='.MTREE' \
     --exclude='.PKGINFO' \
     -C "${pkgdir}"

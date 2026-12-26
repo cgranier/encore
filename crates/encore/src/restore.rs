@@ -310,6 +310,42 @@ pub fn effects_for(
     Ok(rules)
 }
 
+/// Extract `(size, global_pos, center)` for [`hypr::apply_window_state`] from
+/// placement `effects`.
+///
+/// [`effects_for`] emits monitor-local coordinates in `Effect::Move` because
+/// Hyprland's `exec` and `window_rule` `move` rules are monitor-relative.
+/// `hl.dsp.window.move({ x, y, relative = false })` takes **global** compositor
+/// coordinates, so add the target monitor's origin back here.
+pub fn floating_apply_args(
+    w: &WindowEntry,
+    effects: &[Effect],
+    saved_monitors: &[MonitorInfo],
+    live_monitors: &[hypr::Monitor],
+) -> (Option<(i32, i32)>, Option<(i32, i32)>, bool) {
+    let size = effects.iter().find_map(|e| match e {
+        Effect::Size(sw, sh) => Some((*sw, *sh)),
+        _ => None,
+    });
+    let origin = live_monitors
+        .iter()
+        .find(|m| m.name == w.monitor)
+        .map(|m| (m.x, m.y))
+        .or_else(|| {
+            saved_monitors
+                .iter()
+                .find(|m| m.name == w.monitor)
+                .map(|m| (m.x, m.y))
+        })
+        .unwrap_or((0, 0));
+    let pos = effects.iter().find_map(|e| match e {
+        Effect::Move(lx, ly) => Some((origin.0 + *lx, origin.1 + *ly)),
+        _ => None,
+    });
+    let center = effects.contains(&Effect::Center);
+    (size, pos, center)
+}
+
 /// The inline rule list for `exec`, e.g. `workspace 3 silent; float`.
 pub fn exec_rules(effects: &[Effect]) -> String {
     effects
@@ -1403,17 +1439,24 @@ pub fn switch_with_progress(
 
     // Snapshot the outgoing session to `previous` so 1-click switch-back works
     // (including toggling back and forth via `encore switch previous`).
+    // Bail before closing any windows if saving the rollback snapshot fails.
     if save_previous {
         if opts.dry_run {
             println!("# save current live session to `{}`", crate::store::PREVIOUS);
-        } else if let Ok(prev) = crate::capture::snapshot_with(crate::store::PREVIOUS, &cfg) {
+        } else {
+            let prev = crate::capture::snapshot_with(crate::store::PREVIOUS, &cfg).map_err(|e| {
+                anyhow::anyhow!(
+                    "could not capture rollback snapshot `{}` before closing windows (re-run with --no-save-previous to proceed anyway): {e:#}",
+                    crate::store::PREVIOUS
+                )
+            })?;
             if crate::watch::launchable_count(&prev) > 0 {
-                if let Err(e) = crate::store::save(&prev) {
-                    report.notes.push((
-                        crate::store::PREVIOUS.into(),
-                        format!("could not save rollback snapshot: {e:#}"),
-                    ));
-                }
+                crate::store::save(&prev).map_err(|e| {
+                    anyhow::anyhow!(
+                        "could not save rollback snapshot `{}` before closing windows (re-run with --no-save-previous to proceed anyway): {e:#}",
+                        crate::store::PREVIOUS
+                    )
+                })?;
             }
         }
     }
@@ -1489,15 +1532,8 @@ pub fn switch_with_progress(
         let mut effects =
             effects_for(w, &layout.monitors, connected.as_deref()).unwrap_or_default();
         clamp_floating_effects(&mut effects, w, &live_monitors);
-        let size = effects.iter().find_map(|e| match e {
-            Effect::Size(sw, sh) => Some((*sw, *sh)),
-            _ => None,
-        });
-        let pos = effects.iter().find_map(|e| match e {
-            Effect::Move(x, y) => Some((*x, *y)),
-            _ => None,
-        });
-        let center = effects.contains(&Effect::Center);
+        let (size, pos, center) =
+            floating_apply_args(w, &effects, &layout.monitors, &live_monitors);
         match hypr::apply_window_state(
             &c.address,
             &ws,
@@ -1576,15 +1612,8 @@ pub fn reflow_to_layout(layout: &Layout) -> Result<Report> {
             let mut effects =
                 effects_for(w, &layout.monitors, connected.as_deref()).unwrap_or_default();
             clamp_floating_effects(&mut effects, w, &live_monitors);
-            let size = effects.iter().find_map(|e| match e {
-                Effect::Size(sw, sh) => Some((*sw, *sh)),
-                _ => None,
-            });
-            let pos = effects.iter().find_map(|e| match e {
-                Effect::Move(x, y) => Some((*x, *y)),
-                _ => None,
-            });
-            let center = effects.contains(&Effect::Center);
+            let (size, pos, center) =
+                floating_apply_args(w, &effects, &layout.monitors, &live_monitors);
             if hypr::apply_window_state(
                 &c.address,
                 &ws,
@@ -2462,15 +2491,8 @@ fn fix_placement(
                     let mut effects =
                         effects_for(w, &layout.monitors, connected.as_deref()).unwrap_or_default();
                     clamp_floating_effects(&mut effects, w, live_monitors);
-                    let size = effects.iter().find_map(|e| match e {
-                        Effect::Size(sw, sh) => Some((*sw, *sh)),
-                        _ => None,
-                    });
-                    let pos = effects.iter().find_map(|e| match e {
-                        Effect::Move(x, y) => Some((*x, *y)),
-                        _ => None,
-                    });
-                    let center = effects.contains(&Effect::Center);
+                    let (size, pos, center) =
+                        floating_apply_args(w, &effects, &layout.monitors, live_monitors);
                     match hypr::apply_window_state(
                         &address,
                         &workspace,
@@ -4582,5 +4604,61 @@ mod tests {
             prior_unmapped_same_class(&order, &[true, true, false], &[true, false, false], 2),
             None
         );
+    }
+
+    #[test]
+    fn floating_apply_args_converts_local_move_to_global_on_offset_monitor() {
+        let saved_mon = MonitorInfo {
+            id: 0,
+            name: "eDP-1".into(),
+            width: 2400,
+            height: 1600,
+            x: 0,
+            y: 440,
+            scale: 1.6,
+            transform: 0,
+            active_workspace_id: Some(1),
+            active_workspace_name: Some("1".into()),
+            focused: true,
+        };
+        let live_mon = hypr::Monitor {
+            id: 0,
+            name: "eDP-1".into(),
+            width: 2400,
+            height: 1600,
+            x: 0,
+            y: 440,
+            scale: 1.6,
+            transform: 0,
+            active_workspace: hypr::WorkspaceRef {
+                id: 1,
+                name: "1".into(),
+            },
+            special_workspace: hypr::WorkspaceRef {
+                id: 0,
+                name: String::new(),
+            },
+            focused: true,
+        };
+        let w = WindowEntry {
+            class: "encore-ui".into(),
+            workspace_id: 2,
+            workspace_name: "2".into(),
+            monitor: "eDP-1".into(),
+            floating: true,
+            at: [210, 560],
+            size: [1080, 720],
+            ..Default::default()
+        };
+        let connected = vec!["eDP-1".to_string()];
+        let effects = effects_for(&w, &[saved_mon.clone()], Some(&connected)).unwrap();
+        // Exec rule receives monitor-local coordinates (560 - 440 = 120).
+        assert!(effects.contains(&Effect::Move(210, 120)));
+        // apply_window_state receives global coordinates (210, 560).
+        let (size, pos, center) =
+            floating_apply_args(&w, &effects, &[saved_mon], &[live_mon]);
+        assert_eq!(size, Some((1080, 720)));
+        assert_eq!(pos, Some((210, 560)));
+        assert!(!center);
     }
 }

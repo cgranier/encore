@@ -742,6 +742,36 @@ pub fn restore_panes(hint: &HerdrHint, dry_run: bool, report: &mut crate::restor
     }
 }
 
+/// Parse the output of `hc server status` (JSON when piped, plain text on a
+/// TTY) to determine whether `herdr-core` is actually running.
+///
+/// Never matches `"running"` as a blind substring (piped JSON contains the key
+/// `"keeps_running_after_logout"`, which would otherwise false-positive).
+pub fn parse_server_running(output: &str) -> bool {
+    let trimmed = output.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with('{') {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            if val.get("error").is_some() {
+                return false;
+            }
+            if val.get("pid").and_then(|v| v.as_i64()).is_some_and(|p| p > 0) {
+                return true;
+            }
+            return val
+                .pointer("/core/id")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.is_empty());
+        }
+        return false;
+    }
+    // Plain-text fallback (TTY output: `core <name> (<id>) running, pid <N>, ...`).
+    let lower = trimmed.to_ascii_lowercase();
+    lower.contains(" running") && !lower.contains("not running")
+}
+
 /// Cleanly park a running `herdr-core` server before logout/reboot/shutdown
 /// (`hc server stop`). Returns `None` if `hc` is not installed or no core is
 /// running.
@@ -751,7 +781,7 @@ pub fn park_server(dry_run: bool) -> Option<Result<String, String>> {
         return None;
     }
     let text = String::from_utf8_lossy(&status.stdout);
-    if !text.contains("running") {
+    if !parse_server_running(&text) {
         return None;
     }
     if dry_run {
@@ -1050,5 +1080,21 @@ mod tests {
             .as_deref(),
             Some("pi --continue")
         );
+    }
+
+    #[test]
+    fn parses_hc_server_status_json_without_substring_false_positives() {
+        let running_json = r#"{"core":{"id":"1a9e7bfa","name":"host"},"keeps_running_after_logout":true,"live":5,"pid":1914}"#;
+        assert!(parse_server_running(running_json));
+
+        let stopped_error_json = r#"{"error":{"kind":"unavailable","message":"not running"},"keeps_running_after_logout":false}"#;
+        assert!(!parse_server_running(stopped_error_json));
+
+        let stopped_zero_pid = r#"{"keeps_running_after_logout":true,"pid":0}"#;
+        assert!(!parse_server_running(stopped_zero_pid));
+
+        assert!(parse_server_running("core host (1a9e7bfa) running, pid 1914, up 42s"));
+        assert!(!parse_server_running("herdr-core is not running"));
+        assert!(!parse_server_running(""));
     }
 }

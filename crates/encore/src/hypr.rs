@@ -862,8 +862,10 @@ pub const TICK: &str = "_tick";
 /// Stream events from `.socket2.sock`. Ends when Hyprland exits.
 pub struct Events {
     reader: BufReader<UnixStream>,
-    /// Bytes of a line that was cut short by a read timeout.
-    pending: String,
+    /// Bytes of a line that was cut short by a read timeout (stored as raw
+    /// bytes so invalid UTF-8 from truncated window titles never crashes the
+    /// watcher).
+    pending: Vec<u8>,
 }
 
 impl Events {
@@ -872,10 +874,15 @@ impl Events {
         let path = socket_dir()?.join(".socket2.sock");
         let stream = UnixStream::connect(&path)
             .with_context(|| format!("connecting to {}", path.display()))?;
+        Self::from_stream(stream, tick)
+    }
+
+    /// Wrap an existing Unix stream (used by `connect` and unit tests).
+    pub fn from_stream(stream: UnixStream, tick: std::time::Duration) -> Result<Self> {
         stream.set_read_timeout(Some(tick.max(std::time::Duration::from_millis(1))))?;
         Ok(Self {
             reader: BufReader::new(stream),
-            pending: String::new(),
+            pending: Vec::new(),
         })
     }
 
@@ -894,11 +901,24 @@ impl Iterator for Events {
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-            match self.reader.read_line(&mut self.pending) {
-                Ok(0) => return None,
+            match self.reader.read_until(b'\n', &mut self.pending) {
+                Ok(0) => {
+                    if self.pending.is_empty() {
+                        return None;
+                    }
+                    let raw = std::mem::take(&mut self.pending);
+                    let decoded = String::from_utf8_lossy(&raw);
+                    let line = decoded.trim_end_matches(['\r', '\n']);
+                    let (name, data) = line.split_once(">>").unwrap_or((line, ""));
+                    return Some(Ok(Event {
+                        name: name.to_string(),
+                        data: data.to_string(),
+                    }));
+                }
                 Ok(_) => {
-                    let line = std::mem::take(&mut self.pending);
-                    let line = line.trim_end();
+                    let raw = std::mem::take(&mut self.pending);
+                    let decoded = String::from_utf8_lossy(&raw);
+                    let line = decoded.trim_end_matches(['\r', '\n']);
                     let (name, data) = line.split_once(">>").unwrap_or((line, ""));
                     return Some(Ok(Event {
                         name: name.to_string(),
@@ -926,6 +946,22 @@ impl Iterator for Events {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn events_survive_invalid_utf8_lines() {
+        let (mut tx, rx) = UnixStream::pair().unwrap();
+        tx.write_all(b"windowtitle>>0x1,truncated\xff\xfe\nopenwindow>>0x2,1,foot,ok\n")
+            .unwrap();
+        drop(tx);
+        let mut events = Events::from_stream(rx, std::time::Duration::from_millis(50)).unwrap();
+        let e1 = events.next().unwrap().unwrap();
+        assert_eq!(e1.name, "windowtitle");
+        assert!(e1.data.starts_with("0x1,truncated"));
+        let e2 = events.next().unwrap().unwrap();
+        assert_eq!(e2.name, "openwindow");
+        assert_eq!(e2.data, "0x2,1,foot,ok");
+        assert!(events.next().is_none());
+    }
 
     /// Decode a Lua short string literal (the subset `lua_string` emits).
     fn lua_decode(lit: &str) -> String {

@@ -232,8 +232,7 @@ pub fn run_self_update() -> Result<()> {
     let arch = std::env::consts::ARCH;
     let pkg_name = format!("encore-session-{latest}-1-{arch}.pkg.tar.zst");
     let base_url = format!("https://github.com/{REPO}/releases/download/v{latest}");
-    let tmp_dir = std::env::temp_dir().join(format!("encore-update-{}", std::process::id()));
-    fs::create_dir_all(&tmp_dir).context("creating temporary update directory")?;
+    let tmp_dir = create_private_update_dir().context("creating private update directory")?;
 
     let pkg_path = tmp_dir.join(&pkg_name);
     let sums_path = tmp_dir.join("SHA256SUMS");
@@ -298,9 +297,44 @@ pub fn run_self_update() -> Result<()> {
     }
 
     println!("==> Running encore-setup");
-    let _ = Command::new("encore-setup").status();
+    let setup = Command::new("encore-setup")
+        .status()
+        .context("running encore-setup")?;
+    if !setup.success() {
+        bail!("package installed, but `encore-setup` exited with {setup}; run `encore-setup` manually");
+    }
     println!("Updated Encore to v{latest}!");
     Ok(())
+}
+
+/// Create an exclusive `0o700` directory with an unpredictable name inside
+/// `$XDG_RUNTIME_DIR` (falling back to `temp_dir`) so another local user cannot
+/// pre-create or race the downloaded package before `pkexec pacman -U`.
+fn create_private_update_dir() -> Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let parent = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(std::env::temp_dir);
+
+    let pid = std::process::id();
+    for attempt in 0..32u64 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let candidate = parent.join(format!("encore-update-{pid}-{nanos:x}-{attempt}"));
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        match builder.create(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    bail!("could not allocate a unique private update directory")
 }
 
 fn cmd_exists(bin: &str) -> bool {

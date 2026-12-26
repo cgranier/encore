@@ -9,18 +9,20 @@
 #   6. Bundled Agent Skill links (~/.agents/skills/encore)
 #   7. Immediate initial session snapshot if `last` does not exist yet
 #
-# Usage: encore-setup [--no-power-hooks] [--uninstall]
+# Usage: encore-setup [--no-power-hooks] [--power-hooks] [--uninstall]
 set -euo pipefail
 
-ADD_POWER_HOOKS=1
+ADD_POWER_HOOKS=""
 UNINSTALL=0
 for arg in "$@"; do
   case "$arg" in
     --no-power-hooks) ADD_POWER_HOOKS=0 ;;
+    --power-hooks) ADD_POWER_HOOKS=1 ;;
     --uninstall) UNINSTALL=1 ;;
     -h|--help)
-      echo "Usage: encore-setup [--no-power-hooks] [--uninstall]"
-      echo "  --no-power-hooks  Skip adding encore prepare-exit wrappers to Logout/Reboot/Shutdown"
+      echo "Usage: encore-setup [--no-power-hooks|--power-hooks] [--uninstall]"
+      echo "  --no-power-hooks  Skip adding encore-menu exit wrappers to Logout/Reboot/Shutdown (remembered across updates)"
+      echo "  --power-hooks     Re-enable encore-menu exit wrappers for Logout/Reboot/Shutdown"
       echo "  --uninstall       Cleanly remove Encore's hooks, watcher, bar widget, window rule, and menu rows"
       exit 0
       ;;
@@ -33,10 +35,13 @@ done
 
 CFG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
 STATE_HOME="${XDG_STATE_HOME:-$HOME/.local/state}"
+NO_POWER_MARKER="${STATE_HOME}/encore/no-power-hooks"
 PLUGIN_DIR="${CFG_HOME}/omarchy/plugins/cgranier.encore"
 HYPR_LUA="${CFG_HOME}/hypr/hyprland.lua"
 MENU_FILE="${CFG_HOME}/omarchy/extensions/omarchy-menu.jsonc"
 POST_BOOT_HOOK="${CFG_HOME}/omarchy/hooks/post-boot.d/post-boot-restore.sh"
+HAS_OMARCHY=0
+command -v omarchy >/dev/null 2>&1 && HAS_OMARCHY=1
 
 # Copy a config file to a timestamped backup and keep at most the 5 newest.
 backup_and_rotate() {
@@ -142,16 +147,30 @@ PYEOF
   fi
 
   echo "==> Removing Encore agent skill links"
-  rm -f "$HOME/.agents/skills/encore" "$HOME/.gemini/config/skills/encore"
+  rm -f "$HOME/.agents/skills/encore" "$HOME/.gemini/config/skills/encore" "$NO_POWER_MARKER"
   if command -v omarchy-agent-skills-link >/dev/null 2>&1; then
     omarchy-agent-skills-link >/dev/null 2>&1 || true
   fi
 
-  echo "==> Restarting Omarchy shell"
-  omarchy restart shell >/dev/null 2>&1 || true
+  if [[ "$HAS_OMARCHY" -eq 1 ]]; then
+    echo "==> Restarting Omarchy shell"
+    omarchy restart shell >/dev/null 2>&1 || true
+  fi
   echo "Done! Encore integration has been removed."
   echo "Your saved layouts remain untouched in ${STATE_HOME}/encore (delete manually if desired)."
   exit 0
+fi
+
+# Persist `--no-power-hooks` opt-out so future `encore update` runs respect it.
+if [[ "$ADD_POWER_HOOKS" == "0" ]]; then
+  mkdir -p -m 700 "$(dirname "$NO_POWER_MARKER")"
+  : >"$NO_POWER_MARKER"
+elif [[ "$ADD_POWER_HOOKS" == "1" ]]; then
+  rm -f "$NO_POWER_MARKER"
+elif [[ -e "$NO_POWER_MARKER" ]]; then
+  ADD_POWER_HOOKS=0
+else
+  ADD_POWER_HOOKS=1
 fi
 
 SHARE="${ENCORE_SHARE:-/usr/share/encore/omarchy}"
@@ -160,26 +179,31 @@ if [[ ! -d "$SHARE" ]]; then
   if [[ -d "$SCRIPT_DIR/cgranier.encore" ]]; then
     SHARE="$SCRIPT_DIR"
   else
-    echo "encore-setup: cannot find Omarchy integration files in $SHARE" >&2
+    echo "encore-setup: cannot find integration files in $SHARE" >&2
     exit 1
   fi
 fi
-
-echo "==> Installing post-boot restore hook"
-omarchy hook install post-boot "$SHARE/post-boot-restore.sh"
 
 echo "==> Enabling and restarting encore-watch.service"
 systemctl --user daemon-reload
 systemctl --user enable --now encore-watch.service
 systemctl --user restart encore-watch.service
 
-echo "==> Installing cgranier.encore bar widget plugin"
-rm -rf "$PLUGIN_DIR"
-mkdir -p "$(dirname "$PLUGIN_DIR")"
-cp -r "$SHARE/cgranier.encore" "$PLUGIN_DIR"
-omarchy plugin validate "$PLUGIN_DIR"
-omarchy-shell shell rescanPlugins >/dev/null 2>&1 || true
-omarchy plugin enable cgranier.encore --section right >/dev/null 2>&1 || true
+if [[ "$HAS_OMARCHY" -eq 1 ]]; then
+  echo "==> Installing post-boot restore hook"
+  omarchy hook install post-boot "$SHARE/post-boot-restore.sh"
+
+  echo "==> Installing cgranier.encore bar widget plugin"
+  rm -rf "$PLUGIN_DIR"
+  mkdir -p "$(dirname "$PLUGIN_DIR")"
+  cp -r "$SHARE/cgranier.encore" "$PLUGIN_DIR"
+  omarchy plugin validate "$PLUGIN_DIR"
+  omarchy-shell shell rescanPlugins >/dev/null 2>&1 || true
+  omarchy plugin enable cgranier.encore --section right >/dev/null 2>&1 || true
+else
+  echo "==> Omarchy not detected; skipping Omarchy post-boot hook, bar widget, and menu setup"
+  echo "    (On standalone Hyprland, trigger \`encore restore\` from exec-once in hyprland.conf.)"
+fi
 
 if [[ -f "$HYPR_LUA" ]] && ! grep -q 'encore-ui' "$HYPR_LUA"; then
   echo "==> Adding floating window rule for encore-ui to $HYPR_LUA"
@@ -196,6 +220,7 @@ EOF
   fi
 fi
 
+if [[ "$HAS_OMARCHY" -eq 1 ]]; then
 mkdir -p "$(dirname "$MENU_FILE")"
 if [[ ! -f "$MENU_FILE" ]]; then
   echo "==> Creating $MENU_FILE with Encore menu entries"
@@ -336,6 +361,7 @@ elif ! grep -q '"encore"' "$MENU_FILE"; then
   echo "==> Note: $MENU_FILE already exists without an \"encore\" row."
   echo "    Paste the \"encore\" line from $SHARE/omarchy-menu.jsonc into it."
 fi
+fi
 
 echo "==> Installing Encore agent skill (for agy, claude, codex, opencode)"
 SKILL_SRC=""
@@ -365,8 +391,10 @@ if [[ ! -f "$LAST_LAYOUT" ]] && [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]] && c
   encore save last >/dev/null 2>&1 || true
 fi
 
-echo "==> Restarting Omarchy shell so the updated bar widget loads"
-omarchy restart shell >/dev/null 2>&1 || true
+if [[ "$HAS_OMARCHY" -eq 1 ]]; then
+  echo "==> Restarting Omarchy shell so the updated bar widget loads"
+  omarchy restart shell >/dev/null 2>&1 || true
+fi
 
 if [[ "$FRESH_SETUP" -eq 1 ]] && command -v notify-send >/dev/null 2>&1; then
   notify-send -a Encore "Encore is active" \

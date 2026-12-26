@@ -65,10 +65,22 @@ elif [[ -f "$LAYOUTS/last.json" ]]; then
       "The last $unstable restores ended within a minute. The layout is kept as last-skipped; run 'encore restore last-skipped' to try again."
   else
     write_atomic "$ATTEMPTS" "$((unstable + 1))"
-    # Clear the counter once this session has survived from boot (start the
-    # timer immediately so a long restore does not double the window).
+    # Account for `post_boot_delay_secs` from config.toml so a >=60s initial
+    # delay does not clear the crash-loop counter before apps even launch.
+    delay_secs=0
+    cfg_file="${XDG_CONFIG_HOME:-$HOME/.config}/encore/config.toml"
+    if [[ -f "$cfg_file" ]]; then
+      parsed_delay=$(sed -n 's/^[[:space:]]*post_boot_delay_secs[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$cfg_file" | tail -n1)
+      if [[ $parsed_delay =~ ^[0-9]+$ ]]; then
+        delay_secs=$parsed_delay
+        (( delay_secs > 300 )) && delay_secs=300
+      fi
+    fi
+    stable_wait=$(( STABLE_AFTER + delay_secs ))
+    # Clear the counter once this session has survived STABLE_AFTER s past the
+    # post-boot delay (start immediately so slow launches don't double-count).
     setsid -f bash -c 'sleep "$1"; hyprctl -j version >/dev/null 2>&1 && rm -f "$2"' \
-      _ "$STABLE_AFTER" "$ATTEMPTS" </dev/null >/dev/null 2>&1
+      _ "$stable_wait" "$ATTEMPTS" </dev/null >/dev/null 2>&1
 
     # Omarchy's browser prewarm service starts at the same time as post-boot
     # hooks (`sleep 2` in autostart.lua). If `last` contains a Chromium-family
