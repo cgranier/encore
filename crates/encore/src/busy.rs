@@ -548,6 +548,25 @@ fn proc_display_name(p: &terminal::Proc) -> &str {
         .unwrap_or(p.stat.comm.as_str())
 }
 
+/// Whether a live child process of a coding agent looks like an active tool
+/// invocation rather than a persistent stdio MCP server / helper daemon.
+///
+/// Persistent MCP servers and helper runtimes (`UnrealInsightsMCP -mcp-proxy`,
+/// `npm exec ...-mcp`, `node_repl`, etc.) inherit the parent agent's POSIX
+/// session and controlling terminal (`child.session == parent.session &&
+/// child.tty_nr == parent.tty_nr`), whereas active tool executions (`bash`,
+/// `bwrap`, pty tool runners) start in a new session or on a different/detached
+/// terminal.
+pub fn is_active_agent_tool_child(parent: &terminal::ProcStat, child: &terminal::Proc) -> bool {
+    if parent.session > 0
+        && child.stat.session == parent.session
+        && child.stat.tty_nr == parent.tty_nr
+    {
+        return false;
+    }
+    true
+}
+
 fn find_live_agent_child(
     fg_name: &str,
     fg_pid: i32,
@@ -556,6 +575,7 @@ fn find_live_agent_child(
     if !is_coding_agent(fg_name) {
         return None;
     }
+    let parent = capture::read_proc(fg_pid)?;
     capture::read_child_pids(fg_pid)
         .into_iter()
         .find_map(|cpid| {
@@ -566,7 +586,8 @@ fn find_live_agent_child(
             if info.exited() {
                 return None;
             }
-            capture::read_proc(cpid)
+            let child = capture::read_proc(cpid)?;
+            is_active_agent_tool_child(&parent.stat, &child).then_some(child)
         })
 }
 
@@ -919,5 +940,41 @@ mod tests {
         assert_eq!(panes[1].target, "dev:1.1");
         assert_eq!(panes[1].pane_pid, 4202);
         assert_eq!(panes[1].current_command, "rails");
+    }
+
+    #[test]
+    fn agent_tool_child_ignores_persistent_mcp_servers_and_catches_active_tools() {
+        let mk = |pid: i32, pgrp: i32, session: i32, tty_nr: i32, argv: &[&str]| terminal::Proc {
+            stat: terminal::ProcStat {
+                pid,
+                comm: argv[0].into(),
+                ppid: 100,
+                pgrp,
+                session,
+                tty_nr,
+                tpgid: 100,
+            },
+            argv: args(argv),
+            cwd: None,
+        };
+        let parent = mk(100, 100, 90, 34844, &["claude"]).stat;
+        // Persistent MCP servers share the parent's session and controlling tty.
+        let mcp_proxy = mk(101, 100, 90, 34844, &["UnrealInsightsMCP", "-mcp-proxy"]);
+        let npm_mcp = mk(102, 102, 90, 34844, &["npm", "exec", "@shopify/dev-mcp@latest"]);
+        assert!(!is_active_agent_tool_child(&parent, &mcp_proxy));
+        assert!(!is_active_agent_tool_child(&parent, &npm_mcp));
+
+        // Active tool calls spawn in a new session or on a new/detached tty.
+        let tool_new_pty = mk(201, 201, 201, 34858, &["bash", "-c", "cargo test"]);
+        let tool_detached = mk(202, 202, 202, 0, &["bwrap", "--", "bash", "-c", "ls"]);
+        assert!(is_active_agent_tool_child(&parent, &tool_new_pty));
+        assert!(is_active_agent_tool_child(&parent, &tool_detached));
+
+        // When persistent MCP servers precede an active tool child, scanning all
+        // children skips the MCP servers and returns the real tool child.
+        let picked = [mcp_proxy, npm_mcp, tool_new_pty]
+            .into_iter()
+            .find(|c| is_active_agent_tool_child(&parent, c));
+        assert_eq!(picked.map(|p| p.stat.pid), Some(201));
     }
 }
