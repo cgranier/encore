@@ -591,6 +591,145 @@ fn find_live_agent_child(
         })
 }
 
+fn scan_herdr_busy(
+    cfg: &Config,
+    self_ancestors: &HashSet<i32>,
+    seen_pids: &mut HashSet<i32>,
+    items: &mut Vec<BusyItem>,
+) {
+    if let Some(ls_json) = herdr::hc_output(&["ls", "--json"]) {
+        let entries = herdr::parse_hc_ls(&ls_json);
+        let herdr_items =
+            detect_herdr_busy(&entries, &cfg.busy_commands, self_ancestors, |addr| {
+                herdr::hc_output(&["get", addr, "--json"]).and_then(|j| herdr::parse_hc_get(&j))
+            });
+        for item in herdr_items {
+            if let Some(pid) = item.pid {
+                seen_pids.insert(pid);
+            }
+            items.push(item);
+        }
+    }
+}
+
+fn scan_terminal_clients(
+    cfg: &Config,
+    clients: &[hypr::Client],
+    self_ancestors: &HashSet<i32>,
+    seen_pids: &mut HashSet<i32>,
+    items: &mut Vec<BusyItem>,
+) {
+    let home = std::env::var("HOME").ok();
+    let mut claimed: HashSet<i32> = HashSet::new();
+    for c in clients {
+        if c.pid <= 0 {
+            continue;
+        }
+        if herdr::is_herdr_window(&c.class, &c.initial_class, &[]) {
+            continue;
+        }
+        if !cfg.is_terminal(&c.class) && !cfg.is_terminal(&c.initial_class) {
+            continue;
+        }
+        let children = capture::read_children(c.pid);
+        let shells = terminal::shells(&children);
+        if shells.is_empty() {
+            continue;
+        }
+        let candidates: Vec<Vec<terminal::Proc>> = shells
+            .iter()
+            .map(|s| capture::read_foreground_candidates(&s.stat))
+            .collect();
+        let foregrounds: Vec<Option<&terminal::Proc>> = shells
+            .iter()
+            .zip(&candidates)
+            .map(|(s, cand)| terminal::pick_foreground(&s.stat, cand))
+            .collect();
+        let shell = terminal::pick_shell_excluding(
+            &shells,
+            &c.title,
+            &foregrounds,
+            home.as_deref(),
+            Some(&mut claimed),
+        );
+        if let Some(s) = shell {
+            claimed.insert(s.stat.pid);
+        }
+        let fg = shell
+            .and_then(|s| shells.iter().position(|x| x.stat.pid == s.stat.pid))
+            .and_then(|i| foregrounds[i])
+            .or(shell);
+        let Some(fg) = fg else {
+            continue;
+        };
+        if seen_pids.contains(&fg.stat.pid) {
+            continue;
+        }
+        let fg_name = proc_display_name(fg);
+        let live_child_proc = find_live_agent_child(fg_name, fg.stat.pid, self_ancestors);
+        let live_child_ref = live_child_proc
+            .as_ref()
+            .map(|p| (proc_display_name(p), p.argv.as_slice()));
+
+        let ws = if c.workspace.id > 0 {
+            format!("WS {}", c.workspace.id)
+        } else if !c.workspace.name.is_empty() {
+            c.workspace.name.clone()
+        } else {
+            "terminal".into()
+        };
+        let term_label = if !c.class.is_empty() {
+            c.class.as_str()
+        } else {
+            "terminal"
+        };
+        let source = format!("{ws} · {term_label}");
+
+        if let Some(item) = classify_terminal_foreground(
+            &source,
+            fg_name,
+            &fg.argv,
+            fg.stat.pid,
+            live_child_ref,
+            &cfg.busy_commands,
+            self_ancestors,
+        ) {
+            if let Some(pid) = item.pid {
+                seen_pids.insert(pid);
+            }
+            items.push(item);
+        }
+    }
+}
+
+/// Inspect a specific subset of live Hyprland windows (for example, the windows
+/// `encore switch` is about to close) for active agents or high-signal
+/// foreground commands.
+///
+/// Only checks Herdr panes if one of `clients` is a Herdr window, and never
+/// inspects unrelated windows that will be kept open.
+pub fn detect_for_clients(cfg: &Config, clients: &[hypr::Client]) -> BusyReport {
+    let self_pid = std::process::id() as i32;
+    let self_ancestors: HashSet<i32> = quit::ancestors(self_pid, quit::read_proc)
+        .into_iter()
+        .collect();
+    let mut items = Vec::new();
+    let mut seen_pids: HashSet<i32> = HashSet::new();
+
+    if clients
+        .iter()
+        .any(|c| herdr::is_herdr_window(&c.class, &c.initial_class, &[]))
+    {
+        scan_herdr_busy(cfg, &self_ancestors, &mut seen_pids, &mut items);
+    }
+    scan_terminal_clients(cfg, clients, &self_ancestors, &mut seen_pids, &mut items);
+
+    BusyReport {
+        enabled: cfg.warn_before_exit,
+        items,
+    }
+}
+
 /// Inspect the live desktop (local Herdr panes, standalone terminal windows,
 /// and local `tmux` panes) for active agents and high-signal foreground
 /// commands.
@@ -604,103 +743,11 @@ pub fn detect(cfg: &Config) -> BusyReport {
     let mut seen_pids: HashSet<i32> = HashSet::new();
 
     // 1. Local Herdr panes (never remote machines).
-    if let Some(ls_json) = herdr::hc_output(&["ls", "--json"]) {
-        let entries = herdr::parse_hc_ls(&ls_json);
-        let herdr_items =
-            detect_herdr_busy(&entries, &cfg.busy_commands, &self_ancestors, |addr| {
-                herdr::hc_output(&["get", addr, "--json"]).and_then(|j| herdr::parse_hc_get(&j))
-            });
-        for item in herdr_items {
-            if let Some(pid) = item.pid {
-                seen_pids.insert(pid);
-            }
-            items.push(item);
-        }
-    }
+    scan_herdr_busy(cfg, &self_ancestors, &mut seen_pids, &mut items);
 
     // 2. Standalone terminal windows via Hyprland + /proc.
     if let Ok(clients) = hypr::clients() {
-        let home = std::env::var("HOME").ok();
-        let mut claimed: HashSet<i32> = HashSet::new();
-        for c in &clients {
-            if c.pid <= 0 {
-                continue;
-            }
-            if herdr::is_herdr_window(&c.class, &c.initial_class, &[]) {
-                continue;
-            }
-            if !cfg.is_terminal(&c.class) && !cfg.is_terminal(&c.initial_class) {
-                continue;
-            }
-            let children = capture::read_children(c.pid);
-            let shells = terminal::shells(&children);
-            if shells.is_empty() {
-                continue;
-            }
-            let candidates: Vec<Vec<terminal::Proc>> = shells
-                .iter()
-                .map(|s| capture::read_foreground_candidates(&s.stat))
-                .collect();
-            let foregrounds: Vec<Option<&terminal::Proc>> = shells
-                .iter()
-                .zip(&candidates)
-                .map(|(s, cand)| terminal::pick_foreground(&s.stat, cand))
-                .collect();
-            let shell = terminal::pick_shell_excluding(
-                &shells,
-                &c.title,
-                &foregrounds,
-                home.as_deref(),
-                Some(&mut claimed),
-            );
-            if let Some(s) = shell {
-                claimed.insert(s.stat.pid);
-            }
-            let fg = shell
-                .and_then(|s| shells.iter().position(|x| x.stat.pid == s.stat.pid))
-                .and_then(|i| foregrounds[i])
-                .or(shell);
-            let Some(fg) = fg else {
-                continue;
-            };
-            if seen_pids.contains(&fg.stat.pid) {
-                continue;
-            }
-            let fg_name = proc_display_name(fg);
-            let live_child_proc = find_live_agent_child(fg_name, fg.stat.pid, &self_ancestors);
-            let live_child_ref = live_child_proc
-                .as_ref()
-                .map(|p| (proc_display_name(p), p.argv.as_slice()));
-
-            let ws = if c.workspace.id > 0 {
-                format!("WS {}", c.workspace.id)
-            } else if !c.workspace.name.is_empty() {
-                c.workspace.name.clone()
-            } else {
-                "terminal".into()
-            };
-            let term_label = if !c.class.is_empty() {
-                c.class.as_str()
-            } else {
-                "terminal"
-            };
-            let source = format!("{ws} · {term_label}");
-
-            if let Some(item) = classify_terminal_foreground(
-                &source,
-                fg_name,
-                &fg.argv,
-                fg.stat.pid,
-                live_child_ref,
-                &cfg.busy_commands,
-                &self_ancestors,
-            ) {
-                if let Some(pid) = item.pid {
-                    seen_pids.insert(pid);
-                }
-                items.push(item);
-            }
-        }
+        scan_terminal_clients(cfg, &clients, &self_ancestors, &mut seen_pids, &mut items);
     }
 
     // 3. Local `tmux` panes (processes live under `tmux: server`, not the

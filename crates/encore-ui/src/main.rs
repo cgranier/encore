@@ -178,6 +178,9 @@ struct Manager {
     editing: Option<Editing>,
     confirm_delete: Option<String>,
     confirm_switch: Option<String>,
+    confirm_switch_busy: Vec<encore::busy::BusyItem>,
+    confirm_save_overwrite: Option<String>,
+    confirm_prune: bool,
     close_warned: bool,
     /// Rows with expanded command preview.
     expanded: HashSet<(String, usize)>,
@@ -243,6 +246,9 @@ impl Manager {
             editing: None,
             confirm_delete: None,
             confirm_switch: None,
+            confirm_switch_busy: Vec::new(),
+            confirm_save_overwrite: None,
+            confirm_prune: false,
             close_warned: false,
             expanded: HashSet::new(),
             inspecting: HashSet::new(),
@@ -452,6 +458,9 @@ impl Manager {
             self.close_editor(window, cx);
             self.confirm_delete = None;
             self.confirm_switch = None;
+            self.confirm_switch_busy.clear();
+            self.confirm_save_overwrite = None;
+            self.confirm_prune = false;
             self.selected_workspace = None;
             self.highlighted = None;
         }
@@ -478,10 +487,49 @@ impl Manager {
             cx.notify();
             return;
         }
-        match capture::snapshot(name).and_then(|l| store::save(&l)) {
+        if edit::auto_layout(name).is_some() {
+            self.set_status(
+                format!("`{name}` is managed automatically by Encore; choose a different name"),
+                false,
+            );
+            cx.notify();
+            return;
+        }
+        if self.layouts.iter().any(|l| l.name == name) {
+            self.confirm_save_overwrite = Some(name.to_string());
+            self.close_editor(window, cx);
+            cx.notify();
+            return;
+        }
+        self.write_snapshot_named(name, Some(window), cx);
+    }
+
+    fn confirm_save_overwrite_now(&mut self, cx: &mut Context<Self>) {
+        let Some(name) = self.confirm_save_overwrite.take() else {
+            return;
+        };
+        self.write_snapshot_named(&name, None, cx);
+    }
+
+    fn write_snapshot_named(
+        &mut self,
+        name: &str,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let saved = capture::snapshot(name).and_then(|mut l| {
+            if let Ok(prev) = store::load(name) {
+                encore::model::carry_over_edits(&prev, &mut l);
+            }
+            store::save(&l)
+        });
+        match saved {
             Ok(_) => {
                 self.drafts.remove(name);
-                self.close_editor(window, cx);
+                self.confirm_save_overwrite = None;
+                if let Some(window) = window {
+                    self.close_editor(window, cx);
+                }
                 self.load_layouts();
                 self.refresh_live_state();
                 self.select_name(name);
@@ -501,15 +549,12 @@ impl Manager {
         if edit::auto_layout(&name).is_some() {
             return;
         }
-        let prev_hooks = self
-            .layouts
-            .iter()
-            .find(|l| l.name == name)
-            .map(|l| (l.on_enter.clone(), l.on_leave.clone()));
+        let prev = store::load(&name)
+            .ok()
+            .or_else(|| self.layouts.iter().find(|l| l.name == name).cloned());
         let saved = capture::snapshot(&name).and_then(|mut l| {
-            if let Some((enter, leave)) = prev_hooks {
-                l.on_enter = enter;
-                l.on_leave = leave;
+            if let Some(prev) = &prev {
+                encore::model::carry_over_edits(prev, &mut l);
             }
             store::save(&l)
         });
@@ -742,6 +787,8 @@ impl Manager {
     ) {
         self.editing = Some(what);
         self.confirm_delete = None;
+        self.confirm_save_overwrite = None;
+        self.confirm_prune = false;
         self.input
             .update(cx, |input, cx| input.set(text, placeholder, cx));
         window.focus(&self.input.focus_handle(cx));
@@ -1236,6 +1283,7 @@ impl Manager {
 
     fn restore_selected(&mut self, cx: &mut Context<Self>) {
         self.confirm_switch = None;
+        self.confirm_switch_busy.clear();
         self.run_layout_op(false, cx);
     }
 
@@ -1245,7 +1293,30 @@ impl Manager {
         };
         if self.confirm_switch.as_deref() == Some(name.as_str()) {
             self.confirm_switch = None;
+            self.confirm_switch_busy.clear();
         } else {
+            self.refresh_live_state();
+            let busy_items = self
+                .current()
+                .filter(|_| self.config.warn_before_exit)
+                .map(|layout| {
+                    let (to_close, _) = restore::plan_switch_actions(
+                        layout,
+                        &self.live_clients,
+                        &self.config,
+                    );
+                    let closing: Vec<hypr::Client> = to_close
+                        .iter()
+                        .filter_map(|&i| self.live_clients.get(i).cloned())
+                        .collect();
+                    if closing.is_empty() {
+                        Vec::new()
+                    } else {
+                        encore::busy::detect_for_clients(&self.config, &closing).items
+                    }
+                })
+                .unwrap_or_default();
+            self.confirm_switch_busy = busy_items;
             self.confirm_switch = Some(name);
         }
         cx.notify();
@@ -1253,6 +1324,7 @@ impl Manager {
 
     fn confirm_switch_now(&mut self, cx: &mut Context<Self>) {
         self.confirm_switch = None;
+        self.confirm_switch_busy.clear();
         self.run_layout_op(true, cx);
     }
 
@@ -1331,18 +1403,34 @@ impl Manager {
         cx.notify();
     }
 
-    fn prune_stale_backups(&mut self, cx: &mut Context<Self>) {
-        let to_prune: Vec<String> = self
-            .layouts
+    fn prunable_backup_names(&self) -> Vec<String> {
+        self.layouts
             .iter()
             .filter(|l| {
                 l.name == "last-skipped"
                     || (1..=store::BACKUPS).any(|n| l.name == store::backup_name(n))
             })
             .map(|l| l.name.clone())
-            .collect();
+            .collect()
+    }
+
+    fn request_prune_backups(&mut self, cx: &mut Context<Self>) {
+        if self.prunable_backup_names().is_empty() {
+            self.confirm_prune = false;
+            self.set_status("no backup generations to clear", true);
+        } else {
+            self.confirm_delete = None;
+            self.confirm_save_overwrite = None;
+            self.confirm_prune = !self.confirm_prune;
+        }
+        cx.notify();
+    }
+
+    fn prune_stale_backups(&mut self, cx: &mut Context<Self>) {
+        self.confirm_prune = false;
+        let to_prune = self.prunable_backup_names();
         if to_prune.is_empty() {
-            self.set_status("no backup generations to prune", true);
+            self.set_status("no backup generations to clear", true);
             cx.notify();
             return;
         }
@@ -1355,7 +1443,7 @@ impl Manager {
         }
         self.load_layouts();
         self.refresh_live_state();
-        self.set_status(format!("pruned {removed} backup layout(s)"), true);
+        self.set_status(format!("deleted {removed} backup layout(s)"), true);
         cx.notify();
     }
 
@@ -1382,6 +1470,7 @@ impl Manager {
             stagger: Duration::from_millis(self.config.restore_stagger_ms),
             missing_only: is_switch || !self.restore_all,
             arrange: self.restore_arrange,
+            force: is_switch,
             ..Default::default()
         };
         self.restoring = true;
@@ -1560,8 +1649,16 @@ impl Manager {
     fn on_escape_action(&mut self, _: &EscapeAction, window: &mut Window, cx: &mut Context<Self>) {
         if self.editing.is_some() {
             self.close_editor(window, cx);
-        } else if self.confirm_delete.is_some() {
+        } else if self.confirm_delete.is_some()
+            || self.confirm_save_overwrite.is_some()
+            || self.confirm_prune
+            || self.confirm_switch.is_some()
+        {
             self.confirm_delete = None;
+            self.confirm_save_overwrite = None;
+            self.confirm_prune = false;
+            self.confirm_switch = None;
+            self.confirm_switch_busy.clear();
             cx.notify();
         } else if !self.filter_query.is_empty() {
             self.filter_query.clear();
@@ -1963,10 +2060,10 @@ impl Manager {
                                         .when(has_prunable, |d| {
                                             d.child(small_button(
                                                 "prune-backups",
-                                                "Prune",
+                                                "Clear backups",
                                                 t,
                                                 cx.listener(|this, _, _, cx| {
-                                                    this.prune_stale_backups(cx)
+                                                    this.request_prune_backups(cx)
                                                 }),
                                             ))
                                         }),
@@ -2013,6 +2110,87 @@ impl Manager {
                             "Cancel",
                             t,
                             cx.listener(|this, _, window, cx| this.cancel_edit(window, cx)),
+                        )),
+                )
+                .into_any_element();
+        }
+
+        if let Some(target_name) = self.confirm_save_overwrite.clone() {
+            return bar
+                .child(div().text_xs().text_color(t.yellow).child(format!(
+                    "Overwrite existing layout `{target_name}`? Hooks, command overrides, and disabled flags on matching windows will be preserved."
+                )))
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("saveas-overwrite-confirm")
+                                .flex_shrink_0()
+                                .text_xs()
+                                .px_2()
+                                .py(px(2.))
+                                .rounded_sm()
+                                .bg(t.accent)
+                                .text_color(t.bg)
+                                .cursor_pointer()
+                                .hover(|s| s.opacity(0.85))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.confirm_save_overwrite_now(cx)
+                                }))
+                                .child("Overwrite"),
+                        )
+                        .child(small_button(
+                            "saveas-overwrite-cancel",
+                            "Cancel",
+                            t,
+                            cx.listener(|this, _, _, cx| {
+                                this.confirm_save_overwrite = None;
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .into_any_element();
+        }
+
+        if self.confirm_prune {
+            let names = self.prunable_backup_names();
+            return bar
+                .child(div().text_xs().text_color(t.red).child(format!(
+                    "Delete all {} backup layout(s) ({})? Current `last` is kept; this cannot be undone.",
+                    names.len(),
+                    names.join(", ")
+                )))
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("prune-confirm")
+                                .flex_shrink_0()
+                                .text_xs()
+                                .px_2()
+                                .py(px(2.))
+                                .rounded_sm()
+                                .bg(t.red)
+                                .text_color(t.bg)
+                                .cursor_pointer()
+                                .hover(|s| s.opacity(0.85))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.prune_stale_backups(cx)
+                                }))
+                                .child("Delete backups"),
+                        )
+                        .child(small_button(
+                            "prune-cancel",
+                            "Cancel",
+                            t,
+                            cx.listener(|this, _, _, cx| {
+                                this.confirm_prune = false;
+                                cx.notify();
+                            }),
                         )),
                 )
                 .into_any_element();
@@ -3983,12 +4161,17 @@ impl Manager {
                                     false,
                                     cx.listener(|this, _, _, cx| {
                                         this.confirm_switch = None;
+                                        this.confirm_switch_busy.clear();
                                         cx.notify();
                                     }),
                                 ))
                                 .child(button(
                                     "confirm-switch",
-                                    "Confirm Switch",
+                                    if self.confirm_switch_busy.is_empty() {
+                                        "Confirm Switch"
+                                    } else {
+                                        "Switch Anyway"
+                                    },
                                     t,
                                     true,
                                     false,
@@ -3997,6 +4180,30 @@ impl Manager {
                                     }),
                                 )),
                         )
+                        .when(!self.confirm_switch_busy.is_empty(), |d| {
+                            let summary = self
+                                .confirm_switch_busy
+                                .iter()
+                                .take(3)
+                                .map(|b| format!("{} ({})", b.program, b.source))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            let extra = self.confirm_switch_busy.len().saturating_sub(3);
+                            let line = if extra > 0 {
+                                format!(
+                                    "Active work in closing windows: {summary}, +{extra} more"
+                                )
+                            } else {
+                                format!("Active work in closing windows: {summary}")
+                            };
+                            d.child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(t.yellow)
+                                    .child(line),
+                            )
+                        })
                         .when(!preview.close.is_empty(), |d| {
                             d.child(
                                 div()

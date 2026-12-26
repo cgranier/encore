@@ -108,6 +108,10 @@ enum Cmd {
         /// Skip running per-layout on_enter / on_leave hooks
         #[arg(long)]
         no_hooks: bool,
+        /// Proceed even if a window being closed has an active agent or
+        /// high-signal foreground command
+        #[arg(long, short = 'f')]
+        force: bool,
     },
     /// List saved layouts
     List {
@@ -199,7 +203,7 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::Save { name, ws } => {
-            let layout = match ws {
+            let mut layout = match ws {
                 Some(spec) => {
                     let Some(name) = name else {
                         anyhow::bail!(
@@ -221,6 +225,11 @@ fn main() -> Result<()> {
                     capture::snapshot(&name)?
                 }
             };
+            if layout_kind(&layout.name) == "saved" {
+                if let Ok(prev) = store::load(&layout.name) {
+                    encore::model::carry_over_edits(&prev, &mut layout);
+                }
+            }
             let path = store::save(&layout)?;
             println!(
                 "saved {} windows to {}",
@@ -293,6 +302,7 @@ fn main() -> Result<()> {
                 arrange: !no_arrange,
                 arrange_on_screen: !no_arrange_on_screen,
                 run_hooks: !no_hooks,
+                force: false,
             };
             let report = restore::restore(&layout, &opts)?;
             print_restore_report(&name, &report, dry_run);
@@ -307,6 +317,7 @@ fn main() -> Result<()> {
             no_arrange,
             no_arrange_on_screen,
             no_hooks,
+            force,
         } => {
             let cfg = config::Config::load().unwrap_or_default();
             let layout = store::load(&name)?;
@@ -324,6 +335,7 @@ fn main() -> Result<()> {
                 arrange: !no_arrange,
                 arrange_on_screen: !no_arrange_on_screen,
                 run_hooks: !no_hooks,
+                force,
             };
             let report = restore::switch(&layout, &opts, !no_save_previous)?;
             print_restore_report(&name, &report, dry_run);
@@ -644,11 +656,14 @@ fn prepare_exit(
     check_busy: bool,
     force: bool,
 ) -> Result<PrepareExitOutcome> {
-    let cfg = match config::Config::load() {
-        Ok(c) => c,
+    let (cfg, config_broken) = match config::Config::load() {
+        Ok(c) => (c, false),
         Err(e) => {
-            eprintln!("encore: {e:#}; continuing prepare-exit with built-in defaults");
-            config::Config::default()
+            eprintln!(
+                "encore: {e:#}; saving `{}` and pausing autosave, but skipping Herdr park and app signals so custom `never_signal` rules are not bypassed",
+                store::AUTO
+            );
+            (config::Config::default(), true)
         }
     };
 
@@ -715,7 +730,7 @@ fn prepare_exit(
 
     let snap = capture::snapshot_with(store::AUTO, &cfg)?;
     let instance = guard::hyprland_instance();
-    let mut ok = true;
+    let mut ok = !config_broken;
 
     // 1. The final snapshot, unless that would replace a good `last` with a
     //    worse one.
@@ -784,6 +799,20 @@ fn prepare_exit(
         }
     }
 
+    let finish = |ok: bool| {
+        if ok {
+            PrepareExitOutcome::Ok
+        } else {
+            PrepareExitOutcome::PartialFailure
+        }
+    };
+    if config_broken {
+        println!(
+            "skipping Herdr park and app SIGTERM because config.toml could not be parsed (fix config.toml to restore custom `never_signal` rules)"
+        );
+        return Ok(finish(ok));
+    }
+
     // 3. Cleanly park herdr-core (if running) so kept local panes shut down
     //    gracefully instead of dying unexpectedly on logout/reboot.
     if cfg.restore_herdr_sessions {
@@ -803,13 +832,6 @@ fn prepare_exit(
     for s in &plan.skip {
         println!("skip {}: {}", label(s.pid, &s.name, &s.classes), s.reason);
     }
-    let finish = |ok: bool| {
-        if ok {
-            PrepareExitOutcome::Ok
-        } else {
-            PrepareExitOutcome::PartialFailure
-        }
-    };
     if dry_run {
         for t in &plan.signal {
             println!(
@@ -930,10 +952,14 @@ fn watch(debounce: Duration) -> Result<()> {
         }
         while let Ok(entering_sleep) = sleep_rx.try_recv() {
             if entering_sleep {
+                let reflow_pending = wake_reflow_at.is_some() || mon_tracker.pending();
                 sleeping = true;
                 wake_reflow_at = None;
                 eprintln!("encore: system suspending; pausing autosave until wake");
-                if !ending() && guard::restore_status() != guard::RestoreStatus::Active {
+                if !reflow_pending
+                    && !ending()
+                    && guard::restore_status() != guard::RestoreStatus::Active
+                {
                     autosave(&mut w, &ending);
                 }
             } else {

@@ -76,6 +76,9 @@ pub struct Options {
     pub arrange_on_screen: bool,
     /// Execute optional `on_enter` / `on_leave` layout hook commands.
     pub run_hooks: bool,
+    /// Proceed with `encore switch` even if a window being closed has an
+    /// active coding agent or high-signal foreground command.
+    pub force: bool,
 }
 
 impl Default for Options {
@@ -89,6 +92,7 @@ impl Default for Options {
             arrange: true,
             arrange_on_screen: true,
             run_hooks: true,
+            force: false,
         }
     }
 }
@@ -1151,19 +1155,44 @@ pub fn restore_with_progress(
 /// into `live` to close gracefully, and `reposition_pairs` are
 /// `(entry_index, live_index)` pairs of kept windows that should be moved to
 /// their saved workspace/state.
-fn floating_geometry_differs(w: &WindowEntry, c: &Client) -> bool {
+fn floating_geometry_differs(
+    w: &WindowEntry,
+    c: &Client,
+    saved_monitors: &[MonitorInfo],
+    live_monitors: &[hypr::Monitor],
+) -> bool {
     if !w.floating || !c.floating {
         return false;
     }
-    (c.at[0] - w.at[0]).abs() > 4
-        || (c.at[1] - w.at[1]).abs() > 4
-        || (c.size[0] - w.size[0]).abs() > 4
-        || (c.size[1] - w.size[1]).abs() > 4
+    let connected: Option<Vec<String>> = (!live_monitors.is_empty())
+        .then(|| live_monitors.iter().map(|m| m.name.clone()).collect());
+    let mut effects = effects_for(w, saved_monitors, connected.as_deref()).unwrap_or_default();
+    clamp_floating_effects(&mut effects, w, live_monitors);
+    let (exp_size, exp_pos, center) =
+        floating_apply_args(w, &effects, saved_monitors, live_monitors);
+    let (ew, eh) = exp_size.unwrap_or((w.size[0], w.size[1]));
+    if (c.size[0] - ew).abs() > 4 || (c.size[1] - eh).abs() > 4 {
+        return true;
+    }
+    if center {
+        return false;
+    }
+    let (ex, ey) = exp_pos.unwrap_or((w.at[0], w.at[1]));
+    (c.at[0] - ex).abs() > 4 || (c.at[1] - ey).abs() > 4
 }
 
 pub fn plan_switch_actions(
     layout: &Layout,
     live: &[Client],
+    cfg: &crate::config::Config,
+) -> (Vec<usize>, Vec<(usize, usize)>) {
+    plan_switch_actions_with_monitors(layout, live, &[], cfg)
+}
+
+pub fn plan_switch_actions_with_monitors(
+    layout: &Layout,
+    live: &[Client],
+    live_monitors: &[hypr::Monitor],
     cfg: &crate::config::Config,
 ) -> (Vec<usize>, Vec<(usize, usize)>) {
     let entries: Vec<(usize, &WindowEntry)> = layout
@@ -1183,7 +1212,10 @@ pub fn plan_switch_actions(
             let wrong_ws = !same_workspace(w, c.workspace.id, &c.workspace.name);
             let wrong_state =
                 c.floating != w.floating || c.pinned != w.pinned || c.fullscreen != w.fullscreen;
-            if wrong_ws || wrong_state || floating_geometry_differs(w, c) {
+            if wrong_ws
+                || wrong_state
+                || floating_geometry_differs(w, c, &layout.monitors, live_monitors)
+            {
                 reposition.push((entry_idx, live_idx));
             }
         }
@@ -1426,6 +1458,49 @@ pub fn switch_with_progress(
     let connected: Option<Vec<String>> = (!live_monitors.is_empty())
         .then(|| live_monitors.iter().map(|m| m.name.clone()).collect());
 
+    let (to_close, to_reposition) =
+        plan_switch_actions_with_monitors(layout, &live, &live_monitors, &cfg);
+
+    // Refuse to close windows running an active agent or high-signal command
+    // unless `--force` was passed (checked before running `on_leave` or
+    // overwriting `previous` so an aborted switch leaves the session untouched).
+    if !to_close.is_empty() && !opts.force && cfg.warn_before_exit {
+        let closing: Vec<Client> = to_close.iter().map(|&i| live[i].clone()).collect();
+        let busy = crate::busy::detect_for_clients(&cfg, &closing);
+        if busy.is_busy() {
+            if opts.dry_run {
+                println!(
+                    "# warning: {} active task(s) in windows that would close (pass --force to proceed):",
+                    busy.items.len()
+                );
+                for item in &busy.items {
+                    println!(
+                        "#   [{}] {} · {} — {}",
+                        item.kind.short_label(),
+                        item.program,
+                        item.source,
+                        item.detail
+                    );
+                }
+            } else {
+                let mut msg = format!(
+                    "refusing to switch: {} active task(s) in windows that would close (finish them first or re-run with --force):",
+                    busy.items.len()
+                );
+                for item in &busy.items {
+                    msg.push_str(&format!(
+                        "\n  [{}] {} · {} — {}",
+                        item.kind.short_label(),
+                        item.program,
+                        item.source,
+                        item.detail
+                    ));
+                }
+                anyhow::bail!("{msg}");
+            }
+        }
+    }
+
     // Run `on_leave` of the outgoing active layout (if any and distinct).
     if opts.run_hooks {
         if let Some(prev_name) = crate::store::restored().filter(|n| n != &layout.name) {
@@ -1460,8 +1535,6 @@ pub fn switch_with_progress(
             }
         }
     }
-
-    let (to_close, to_reposition) = plan_switch_actions(layout, &live, &cfg);
 
     // 1. Gracefully close unrelated windows.
     if !to_close.is_empty() {
@@ -1608,7 +1681,11 @@ pub fn reflow_to_layout(layout: &Layout) -> Result<Report> {
         let wrong_mon = !w.monitor.is_empty() && cur_mon != w.monitor;
         let wrong_state =
             c.floating != w.floating || c.pinned != w.pinned || c.fullscreen != w.fullscreen;
-        if wrong_ws || wrong_mon || wrong_state || floating_geometry_differs(w, c) {
+        if wrong_ws
+            || wrong_mon
+            || wrong_state
+            || floating_geometry_differs(w, c, &layout.monitors, &live_monitors)
+        {
             let mut effects =
                 effects_for(w, &layout.monitors, connected.as_deref()).unwrap_or_default();
             clamp_floating_effects(&mut effects, w, &live_monitors);
@@ -4660,5 +4737,61 @@ mod tests {
         assert_eq!(size, Some((1080, 720)));
         assert_eq!(pos, Some((210, 560)));
         assert!(!center);
+    }
+
+    #[test]
+    fn floating_geometry_differs_accounts_for_shifted_monitor_origin() {
+        let saved_mon = MonitorInfo {
+            id: 0,
+            name: "eDP-1".into(),
+            width: 2400,
+            height: 1600,
+            x: 0,
+            y: 0,
+            scale: 1.6,
+            transform: 0,
+            active_workspace_id: Some(1),
+            active_workspace_name: Some("1".into()),
+            focused: true,
+        };
+        // Live monitor shifted down to y=440 after docking.
+        let live_mon = hypr::Monitor {
+            id: 0,
+            name: "eDP-1".into(),
+            width: 2400,
+            height: 1600,
+            x: 0,
+            y: 440,
+            scale: 1.6,
+            transform: 0,
+            active_workspace: hypr::WorkspaceRef {
+                id: 1,
+                name: "1".into(),
+            },
+            special_workspace: hypr::WorkspaceRef {
+                id: 0,
+                name: String::new(),
+            },
+            focused: true,
+        };
+        let w = WindowEntry {
+            class: "encore-ui".into(),
+            workspace_id: 2,
+            workspace_name: "2".into(),
+            monitor: "eDP-1".into(),
+            floating: true,
+            at: [210, 120],
+            size: [1080, 720],
+            ..Default::default()
+        };
+        // Live window sits at the matching local offset on the shifted monitor (y = 440 + 120 = 560).
+        let mut c = client("0x1", "encore-ui", "Encore", 2, "2");
+        c.floating = true;
+        c.at = [210, 560];
+        c.size = [1080, 720];
+        assert!(!floating_geometry_differs(&w, &c, &[saved_mon.clone()], &[live_mon.clone()]));
+        // Live window still at the old global y=120 DOES differ from the shifted monitor target.
+        c.at = [210, 120];
+        assert!(floating_geometry_differs(&w, &c, &[saved_mon], &[live_mon]));
     }
 }

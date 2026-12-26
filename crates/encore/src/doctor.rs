@@ -560,8 +560,7 @@ fn check_herdr() -> Check {
     if !cmd_exists("hc") {
         return Check::info("Herdr integration", "`hc` not installed (optional)");
     }
-    let status = cmd_stdout("hc", &["server", "status"]).unwrap_or_default();
-    if !herdr::parse_server_running(&status) {
+    if !herdr::server_running() {
         return Check::info(
             "Herdr integration",
             "`hc` installed, herdr-core server not currently running",

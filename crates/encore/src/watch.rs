@@ -98,6 +98,7 @@ pub struct MonitorTracker {
     settle: Duration,
     current_key: Option<String>,
     pending_since: Option<Instant>,
+    saw_remove: bool,
 }
 
 impl MonitorTracker {
@@ -106,12 +107,16 @@ impl MonitorTracker {
             settle,
             current_key: initial_key,
             pending_since: None,
+            saw_remove: false,
         }
     }
 
     pub fn on_event(&mut self, now: Instant, event: &str) {
         if is_monitor_event(event) {
             self.pending_since = Some(now);
+            if matches!(event, "monitorremoved" | "monitorremovedv2") {
+                self.saw_remove = true;
+            }
         }
     }
 
@@ -133,15 +138,21 @@ impl MonitorTracker {
     }
 
     /// Record the freshly observed monitor key once settled. Returns
-    /// `Some(new_key)` only when the topology actually changed from a
-    /// previously known key.
+    /// `Some(new_key)` when the topology changed from a previously known key,
+    /// OR when a monitor dropped and reconnected within the settle window (so
+    /// windows displaced onto another output during the drop are reflowed back
+    /// before autosave can overwrite the profile).
     pub fn settle_key(&mut self, new_key: Option<String>) -> Option<String> {
+        let saw_remove = std::mem::take(&mut self.saw_remove);
         self.pending_since = None;
-        if new_key.is_some() && new_key != self.current_key {
+        if let Some(key) = new_key {
             let had_prev = self.current_key.is_some();
-            self.current_key = new_key.clone();
-            if had_prev {
-                return new_key;
+            let changed = self.current_key.as_deref() != Some(key.as_str());
+            if changed {
+                self.current_key = Some(key.clone());
+            }
+            if had_prev && (changed || saw_remove) {
+                return Some(key);
             }
         }
         None
@@ -892,6 +903,21 @@ mod tests {
             mt.settle_key(Some("DP-1_eDP-1".into())).as_deref(),
             Some("DP-1_eDP-1")
         );
+        // Transient drop + reconnect within the settle window (same final key)
+        // still triggers reflow so displaced windows move back.
+        mt.on_event(t0 + 20 * S, "monitorremovedv2");
+        mt.on_event(t0 + 21 * S, "monitoraddedv2");
+        assert!(mt.pending());
+        assert!(!mt.due(t0 + 23 * S));
+        assert!(mt.due(t0 + 24 * S));
+        assert_eq!(
+            mt.settle_key(Some("DP-1_eDP-1".into())).as_deref(),
+            Some("DP-1_eDP-1")
+        );
+        // Subsequent stray monitoradded with unchanged key does NOT reflow.
+        mt.on_event(t0 + 30 * S, "monitoraddedv2");
+        assert!(mt.due(t0 + 33 * S));
+        assert_eq!(mt.settle_key(Some("DP-1_eDP-1".into())), None);
     }
 
     #[test]

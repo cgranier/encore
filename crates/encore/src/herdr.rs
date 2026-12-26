@@ -555,7 +555,62 @@ pub fn command_for_pane(pane: &HerdrPane, current_cwd: Option<&str>) -> String {
     pane.resume_command.clone()
 }
 
+/// Path to the local `herdr-core` Unix control socket, when discoverable from
+/// `$HC_SOCKET` or `$XDG_RUNTIME_DIR/herdr-core/<session>.sock`.
+pub fn socket_path() -> Option<std::path::PathBuf> {
+    if let Ok(sock) = std::env::var("HC_SOCKET") {
+        let trimmed = sock.trim();
+        if !trimmed.is_empty() {
+            return Some(std::path::PathBuf::from(trimmed));
+        }
+    }
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty())?;
+    let session = std::env::var("HC_SESSION")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "default".to_string());
+    Some(
+        std::path::PathBuf::from(runtime_dir)
+            .join("herdr-core")
+            .join(format!("{session}.sock")),
+    )
+}
+
+/// Probe whether `herdr-core` is currently listening without invoking `hc`
+/// (on Linux, `hc server status` and `hc ls` auto-start a stopped core).
+///
+/// Returns `Some(true)` if the socket accepts a connection, `Some(false)` if
+/// the socket path is known and not listening, or `None` if neither
+/// `$HC_SOCKET` nor `$XDG_RUNTIME_DIR` is set.
+pub fn socket_listening() -> Option<bool> {
+    let sock = socket_path()?;
+    Some(std::os::unix::net::UnixStream::connect(&sock).is_ok())
+}
+
+/// Whether a local `herdr-core` server is currently running, without
+/// auto-starting a stopped daemon.
+pub fn server_running() -> bool {
+    if let Some(listening) = socket_listening() {
+        if !listening {
+            return false;
+        }
+    }
+    let Ok(status) = Command::new("hc").args(["server", "status"]).output() else {
+        return false;
+    };
+    if !status.status.success() {
+        return false;
+    }
+    parse_server_running(&String::from_utf8_lossy(&status.stdout))
+}
+
 pub(crate) fn hc_output(args: &[&str]) -> Option<String> {
+    // Avoid auto-starting a stopped `herdr-core` daemon when probing live
+    // panes for capture or busy detection.
+    if socket_listening() == Some(false) {
+        return None;
+    }
     let out = Command::new("hc").args(args).output().ok()?;
     out.status
         .success()
@@ -774,14 +829,9 @@ pub fn parse_server_running(output: &str) -> bool {
 
 /// Cleanly park a running `herdr-core` server before logout/reboot/shutdown
 /// (`hc server stop`). Returns `None` if `hc` is not installed or no core is
-/// running.
+/// running (without auto-starting a stopped core).
 pub fn park_server(dry_run: bool) -> Option<Result<String, String>> {
-    let status = Command::new("hc").args(["server", "status"]).output().ok()?;
-    if !status.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&status.stdout);
-    if !parse_server_running(&text) {
+    if !server_running() {
         return None;
     }
     if dry_run {

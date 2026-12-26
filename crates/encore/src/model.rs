@@ -109,6 +109,67 @@ pub fn monitor_profile_key_from_names<'a>(names: impl IntoIterator<Item = &'a st
     Some(joined)
 }
 
+/// Preserve user-authored layout edits from `prev` when saving a fresh live
+/// snapshot over an existing named layout:
+/// - Copies `on_enter` and `on_leave` hooks when unset in `next`.
+/// - Copies per-window `launch.command` overrides and `disabled` flags onto
+///   the best-matching window in `next`.
+pub fn carry_over_edits(prev: &Layout, next: &mut Layout) {
+    if next.on_enter.is_none() {
+        next.on_enter = prev.on_enter.clone();
+    }
+    if next.on_leave.is_none() {
+        next.on_leave = prev.on_leave.clone();
+    }
+    let same_class = |a: &WindowEntry, b: &WindowEntry| -> bool {
+        (!a.class.is_empty() && a.class.eq_ignore_ascii_case(&b.class))
+            || (!a.initial_class.is_empty()
+                && a.initial_class.eq_ignore_ascii_case(&b.initial_class))
+    };
+    let mut claimed = vec![false; next.windows.len()];
+    for pw in &prev.windows {
+        if pw.launch.command.is_none() && !pw.disabled {
+            continue;
+        }
+        let mut best: Option<(usize, u32)> = None;
+        for (idx, nw) in next.windows.iter().enumerate() {
+            if claimed[idx] || !same_class(pw, nw) {
+                continue;
+            }
+            let mut score = 1u32;
+            if pw.workspace_id == nw.workspace_id && pw.workspace_name == nw.workspace_name {
+                score += 8;
+            }
+            if pw.launch.effective_cwd().is_some()
+                && pw.launch.effective_cwd() == nw.launch.effective_cwd()
+            {
+                score += 4;
+            }
+            if !pw.title.is_empty() && pw.title == nw.title {
+                score += 2;
+            }
+            if pw.launch.argv.first().is_some() && pw.launch.argv.first() == nw.launch.argv.first() {
+                score += 2;
+            }
+            if !pw.monitor.is_empty() && pw.monitor == nw.monitor {
+                score += 1;
+            }
+            if best.is_none_or(|(_, best_score)| score > best_score) {
+                best = Some((idx, score));
+            }
+        }
+        if let Some((idx, _)) = best {
+            claimed[idx] = true;
+            if next.windows[idx].launch.command.is_none() {
+                next.windows[idx].launch.command = pw.launch.command.clone();
+            }
+            if pw.disabled {
+                next.windows[idx].disabled = true;
+            }
+        }
+    }
+}
+
 /// Stable monitor profile key derived from a layout's recorded monitors.
 pub fn monitor_profile_key(monitors: &[MonitorInfo]) -> Option<String> {
     monitor_profile_key_from_names(monitors.iter().map(|m| m.name.as_str()))
@@ -694,5 +755,31 @@ mod tests {
             Some("HDMI-A-1")
         );
         assert_eq!(monitor_profile_key_from_names([]), None);
+    }
+
+    #[test]
+    fn carry_over_edits_preserves_hooks_command_overrides_and_disabled() {
+        let mut prev: Layout = serde_json::from_str(OLD_LAYOUT).unwrap();
+        prev.name = "work".into();
+        prev.on_enter = Some("notify-send entered".into());
+        prev.on_leave = Some("notify-send left".into());
+        prev.windows[0].launch.command = Some("foot --title custom".into());
+        prev.windows[0].disabled = true;
+
+        let mut next: Layout = serde_json::from_str(OLD_LAYOUT).unwrap();
+        next.name = "work".into();
+        next.on_enter = None;
+        next.on_leave = None;
+        next.windows[0].launch.command = None;
+        next.windows[0].disabled = false;
+
+        carry_over_edits(&prev, &mut next);
+        assert_eq!(next.on_enter.as_deref(), Some("notify-send entered"));
+        assert_eq!(next.on_leave.as_deref(), Some("notify-send left"));
+        assert_eq!(
+            next.windows[0].launch.command.as_deref(),
+            Some("foot --title custom")
+        );
+        assert!(next.windows[0].disabled);
     }
 }
