@@ -219,8 +219,8 @@ import json, os, re, shutil, sys, time
 menu_path = sys.argv[1]
 add_power = sys.argv[2] == "1"
 
-def strip_jsonc(text):
-    # Strip // line comments outside string literals, plus trailing commas.
+def mask_comments(text):
+    # Preserve offsets so we can insert punctuation into the original text.
     out = []
     i, n = 0, len(text)
     in_str = False
@@ -243,13 +243,15 @@ def strip_jsonc(text):
                 i += 1
             elif ch == "/" and i + 1 < n and text[i + 1] == "/":
                 while i < n and text[i] != "\n":
+                    out.append(" ")
                     i += 1
             else:
                 out.append(ch)
                 i += 1
-    cleaned = "".join(out)
-    cleaned = re.sub(r",(\s*[}\]])", r"\1", cleaned)
-    return cleaned
+    return "".join(out)
+
+def strip_jsonc(text):
+    return re.sub(r",(\s*[}\]])", r"\1", mask_comments(text))
 
 with open(menu_path, "r", encoding="utf-8") as f:
     raw = f.read()
@@ -291,18 +293,22 @@ if not to_add and not upgraded:
     sys.exit(0)
 
 if to_add:
-    close_idx = updated.rfind("}")
+    masked = mask_comments(updated)
+    close_idx = masked.rfind("}")
     if close_idx == -1:
         print(f"==> Skipping automatic merge of {menu_path} (no closing brace)")
         sys.exit(0)
 
-    prefix = updated[:close_idx].rstrip()
+    # Put the separator after the last value, before any trailing // comment.
+    content = masked[:close_idx].rstrip()
+    prefix = updated[:close_idx]
+    if existing and not content.endswith(","):
+        end = len(content)
+        prefix = prefix[:end] + "," + prefix[end:]
     suffix = updated[close_idx:]
-    needs_comma = len(existing) > 0 and not prefix.endswith(",") and not prefix.endswith("{")
 
     lines = [f'  "{k}": {v}' for k, v in to_add]
-    sep = ",\n" if needs_comma else "\n"
-    updated = prefix + sep + ",\n".join(lines) + "\n" + suffix
+    updated = prefix.rstrip() + "\n" + ",\n".join(lines) + "\n" + suffix
 
 # Validate before writing.
 json.loads(strip_jsonc(updated))
