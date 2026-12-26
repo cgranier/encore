@@ -88,8 +88,42 @@ pub fn record_restored(name: &str) -> Result<()> {
 /// `record_restored` with the state dir passed in.
 pub fn record_restored_in(state: &Path, name: &str) -> Result<()> {
     validate(name)?;
-    ensure_dir(state)?;
+    let _lock = lock_restored(state)?;
+    write_restored(state, name)
+}
+
+fn lock_restored(state: &Path) -> Result<File> {
+    let file = crate::guard::open_lock(state, "restored.lock")?;
+    file.lock().context("locking the restored layout name")?;
+    Ok(file)
+}
+
+fn write_restored(state: &Path, name: &str) -> Result<()> {
     write_atomic(&state.join(RESTORED), format!("{name}\n").as_bytes())
+}
+
+// Call only after a successful rename or deletion. Read the marker directly:
+// restored_in would already hide it because the old file no longer exists.
+fn update_restored(layouts: &Path, from: &str, to: Option<&str>) -> Result<()> {
+    // Standalone layout directories need not have an associated state dir.
+    let Some(state) = layouts.parent().filter(|_| layouts.ends_with("layouts")) else {
+        return Ok(());
+    };
+    let path = state.join(RESTORED);
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    // Serialize the comparison and update with concurrent restores.
+    let _lock = lock_restored(state)?;
+    match fs::read_to_string(&path) {
+        Ok(name) if name.trim() == from => match to {
+            Some(name) => write_restored(state, name),
+            None => Ok(fs::remove_file(path)?),
+        },
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// The layout restored last, if one was recorded and it is still saved.
@@ -295,7 +329,11 @@ pub fn delete(name: &str) -> Result<()> {
 
 pub fn delete_in(dir: &Path, name: &str) -> Result<()> {
     let path = path_in(dir, name)?;
-    fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))
+    fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+    if let Err(e) = update_restored(dir, name, None) {
+        eprintln!("encore: clearing restored layout name failed: {e:#}");
+    }
+    Ok(())
 }
 
 /// Rename layout `from` to `to`: the file, and the `name` stored inside it.
@@ -329,6 +367,9 @@ pub fn rename_in(dir: &Path, from: &str, to: &str) -> Result<PathBuf> {
         // Do not leave the layout under both names.
         let _ = fs::remove_file(&dst);
         return Err(e).with_context(|| format!("removing {}", src.display()));
+    }
+    if let Err(e) = update_restored(dir, from, Some(to)) {
+        eprintln!("encore: updating restored layout name failed: {e:#}");
     }
     Ok(dst)
 }
@@ -513,6 +554,37 @@ mod tests {
         assert_eq!(restored_in(state).as_deref(), Some("play"));
         // A layout deleted since is not shown.
         delete_in(&layouts, "play").unwrap();
+        assert_eq!(restored_in(state), None);
+    }
+
+    #[test]
+    fn restored_follows_a_rename_and_does_not_follow_name_reuse() {
+        let tmp = TempDir::new();
+        let state = tmp.path();
+        let layouts = state.join("layouts");
+        save_in(&layouts, &layout("work", &["kitty"])).unwrap();
+        record_restored_in(state, "work").unwrap();
+
+        rename_in(&layouts, "work", "desk").unwrap();
+        assert_eq!(restored_in(state).as_deref(), Some("desk"));
+        save_in(&layouts, &layout("work", &["firefox"])).unwrap();
+        assert_eq!(restored_in(state).as_deref(), Some("desk"));
+
+        assert!(rename_in(&layouts, "desk", "work").is_err());
+        rename_in(&layouts, "work", "play").unwrap();
+        delete_in(&layouts, "play").unwrap();
+        assert_eq!(restored_in(state).as_deref(), Some("desk"));
+    }
+
+    #[test]
+    fn restored_stays_clear_when_a_deleted_name_is_reused() {
+        let tmp = TempDir::new();
+        let state = tmp.path();
+        let layouts = state.join("layouts");
+        save_in(&layouts, &layout("work", &["kitty"])).unwrap();
+        record_restored_in(state, "work").unwrap();
+        delete_in(&layouts, "work").unwrap();
+        save_in(&layouts, &layout("work", &["firefox"])).unwrap();
         assert_eq!(restored_in(state), None);
     }
 
