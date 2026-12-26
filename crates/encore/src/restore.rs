@@ -1173,25 +1173,29 @@ pub fn preview_switch(
     live: &[Client],
     cfg: &crate::config::Config,
 ) -> SwitchPreview {
-    let entries: Vec<(usize, &WindowEntry)> = layout
-        .windows
-        .iter()
-        .enumerate()
-        .filter(|(_, w)| !w.disabled)
-        .collect();
-    let entry_refs: Vec<&WindowEntry> = entries.iter().map(|(_, w)| *w).collect();
-    let matches = match_present(&entry_refs, live);
+    let entries: Vec<_> = layout.windows.iter().filter(|w| !w.disabled).collect();
+    let matches = match_present(&entries, live);
     let mut matched_live: HashSet<usize> = HashSet::new();
     let mut keep = Vec::new();
-    let mut launch = Vec::new();
-    for ((_, w), m) in entries.into_iter().zip(matches) {
+    for (w, m) in entries.iter().zip(matches) {
         if let Some(live_idx) = m {
             matched_live.insert(live_idx);
             keep.push(label(w));
-        } else if !w.secondary {
-            launch.push(label(w));
         }
     }
+    // As in restore_inner, match only launch candidates for --missing.
+    // A session-restored browser window can be kept without consuming the
+    // only live match for the browser's launch command.
+    let candidates: Vec<_> = entries
+        .into_iter()
+        .filter(|w| skip_reason(w).is_none())
+        .collect();
+    let launch = match_present(&candidates, live)
+        .into_iter()
+        .zip(candidates)
+        .filter(|(m, _)| m.is_none())
+        .map(|(_, w)| label(w))
+        .collect();
     let close = live
         .iter()
         .enumerate()
@@ -4158,6 +4162,42 @@ mod tests {
         let mut c = client("0x1", "kitty", "", 1, "1");
         c.mapped = false;
         assert!(correspond(&p, &[], &[c]).is_empty());
+    }
+
+    #[test]
+    fn switch_preview_only_lists_windows_restore_will_launch() {
+        let mut target = crate::store::testutil::layout(
+            "work",
+            &["code", "code", "editor", "empty", "shared", "disabled"],
+        );
+        target.windows[1].secondary = true;
+        target.windows[1].title = "project".into();
+        target.windows[2].secondary = true;
+        target.windows[2].launch.command = Some("editor --new".into());
+        target.windows[3].launch.argv.clear();
+        target.windows[4].secondary = true;
+        target.windows[5].disabled = true;
+        let cfg = crate::config::Config::default();
+        crate::new_window::assign(&mut target.windows, &cfg);
+        let live = [client("0x1", "code", "code window", 1, "1")];
+        let preview = preview_switch(&target, &live, &cfg);
+        assert_eq!(preview.keep, ["code (code window)"]);
+        assert_eq!(preview.launch, ["code (project)", "editor (editor window)"]);
+    }
+
+    #[test]
+    fn switch_preview_does_not_double_count_a_running_browser() {
+        let mut target = crate::store::testutil::layout("work", &["chromium", "chromium"]);
+        for w in &mut target.windows {
+            w.pid = 7;
+            w.launch.browser = Some(BrowserWindow::Normal);
+        }
+        target.windows[1].secondary = true;
+        target.windows[1].title = "Mail".into();
+        let live = [client("0x1", "chromium", "Mail", 1, "1")];
+        let preview = preview_switch(&target, &live, &crate::config::Config::default());
+        assert_eq!(preview.keep, ["chromium (Mail)"]);
+        assert!(preview.launch.is_empty(), "{:?}", preview.launch);
     }
 
     #[test]
