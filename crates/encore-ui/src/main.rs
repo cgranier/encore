@@ -1379,6 +1379,7 @@ impl Manager {
             return;
         }
         let opts = restore::Options {
+            stagger: Duration::from_millis(self.config.restore_stagger_ms),
             missing_only: is_switch || !self.restore_all,
             arrange: self.restore_arrange,
             ..Default::default()

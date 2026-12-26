@@ -80,8 +80,8 @@ elif [[ -f "$LAYOUTS/last.json" ]]; then
 
     trim_log "$RESTORE_LOG"
     {
-      echo "=== $(date '+%F %T %z') encore restore last"
-      encore restore last
+      echo "=== $(date '+%F %T %z') encore restore last --post-boot"
+      encore restore last --post-boot
       rc=$?
       echo "=== exit status $rc"
     } >>"$RESTORE_LOG" 2>&1

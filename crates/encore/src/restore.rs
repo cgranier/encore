@@ -57,6 +57,9 @@ pub struct Options {
     pub dry_run: bool,
     /// Pause between launches so apps don't all start at once.
     pub stagger: Duration,
+    /// Optional initial wait before launching the first window (e.g. letting a
+    /// local backend or gateway service start up after login).
+    pub initial_delay: Duration,
     /// Launch only the windows that have no live counterpart. The default:
     /// restoring into a session that still has some of the windows must not
     /// open them twice. Off with `--all`.
@@ -80,6 +83,7 @@ impl Default for Options {
         Self {
             dry_run: false,
             stagger: Duration::from_millis(250),
+            initial_delay: Duration::ZERO,
             missing_only: true,
             fixup: Duration::from_secs(20),
             arrange: true,
@@ -1090,6 +1094,18 @@ pub fn restore_with_progress(
         Some(crate::guard::RestoreGuard::acquire()?)
     };
     let mut report = Report::default();
+    if !opts.initial_delay.is_zero() {
+        let secs = opts.initial_delay.as_secs_f64();
+        if opts.dry_run {
+            println!("# waiting {secs:.0}s before first launch");
+        } else {
+            thread::sleep(opts.initial_delay);
+            report.notes.push((
+                "initial delay".into(),
+                format!("waited {secs:.0}s before launching"),
+            ));
+        }
+    }
     restore_inner(layout, opts, false, &mut on_progress, &mut report)?;
     Ok(report)
 }

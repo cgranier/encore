@@ -196,6 +196,13 @@ pub struct Config {
     /// by `encore check-busy` / `encore prepare-exit` in addition to the
     /// built-in migration/build/package/transfer commands.
     pub busy_commands: Vec<String>,
+    /// Default milliseconds to wait between window launches during restore or
+    /// switch when `--stagger` is not passed on the CLI (default: 250).
+    pub restore_stagger_ms: u64,
+    /// Optional delay in seconds before the post-boot hook launches the first
+    /// window (useful for apps that depend on a local backend/gateway service
+    /// finishing startup after login; default: 0).
+    pub post_boot_delay_secs: u64,
 }
 
 impl Default for Config {
@@ -226,6 +233,8 @@ impl Default for Config {
             preserve_dwindle_across_modes: true,
             warn_before_exit: true,
             busy_commands: Vec::new(),
+            restore_stagger_ms: 250,
+            post_boot_delay_secs: 0,
         }
     }
 }
@@ -474,5 +483,17 @@ mod tests {
         assert!(!cfg.warn_before_exit);
         assert_eq!(cfg.busy_commands, vec!["my-deploy*", "db-sync"]);
         assert!(Config::parse("warn_before_exit = \"no\"").is_err());
+    }
+
+    #[test]
+    fn restore_timing_defaults_and_overrides() {
+        let def = Config::default();
+        assert_eq!(def.restore_stagger_ms, 250);
+        assert_eq!(def.post_boot_delay_secs, 0);
+
+        let cfg = Config::parse("restore_stagger_ms = 1500\npost_boot_delay_secs = 25\n").unwrap();
+        assert_eq!(cfg.restore_stagger_ms, 1500);
+        assert_eq!(cfg.post_boot_delay_secs, 25);
+        assert!(Config::parse("restore_stagger_ms = -1").is_err());
     }
 }

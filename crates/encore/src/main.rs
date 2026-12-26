@@ -39,9 +39,18 @@ enum Cmd {
         /// Print the dispatch commands instead of running them
         #[arg(long)]
         dry_run: bool,
-        /// Milliseconds to wait between launches
-        #[arg(long, default_value_t = 250)]
-        stagger: u64,
+        /// Milliseconds to wait between launches (default: `restore_stagger_ms`
+        /// in config.toml, or 250)
+        #[arg(long)]
+        stagger: Option<u64>,
+        /// Seconds to wait before launching the first window (overrides
+        /// `post_boot_delay_secs` when set)
+        #[arg(long, value_name = "SECS")]
+        delay: Option<u64>,
+        /// Apply `post_boot_delay_secs` from config.toml before launching
+        /// (used by the post-boot hook)
+        #[arg(long)]
+        post_boot: bool,
         /// Launch every window of the layout, also those already open. By
         /// default only windows that are not open are launched (compared
         /// by class)
@@ -77,9 +86,10 @@ enum Cmd {
         /// Print what would close, move, and launch without changing anything
         #[arg(long)]
         dry_run: bool,
-        /// Milliseconds to wait between launches
-        #[arg(long, default_value_t = 250)]
-        stagger: u64,
+        /// Milliseconds to wait between launches (default: `restore_stagger_ms`
+        /// in config.toml, or 250)
+        #[arg(long)]
+        stagger: Option<u64>,
         /// Do not overwrite the "previous" rollback snapshot before switching
         #[arg(long)]
         no_save_previous: bool,
@@ -215,6 +225,8 @@ fn main() -> Result<()> {
             ws,
             dry_run,
             stagger,
+            delay,
+            post_boot,
             all,
             missing: _,
             fixup,
@@ -223,6 +235,7 @@ fn main() -> Result<()> {
             no_arrange_on_screen,
             no_hooks,
         } => {
+            let cfg = config::Config::load().unwrap_or_default();
             let name = name.unwrap_or_else(|| store::AUTO.to_string());
             let mut layout = store::load(&name)?;
             let stamping_ws = ws.is_some();
@@ -253,9 +266,16 @@ fn main() -> Result<()> {
                 };
                 layout = restore::remap_to_workspace(&layout, target_id, &target_name, target_mon);
             }
+            let stagger_ms = stagger.unwrap_or(cfg.restore_stagger_ms);
+            let delay_secs = delay.unwrap_or(if post_boot {
+                cfg.post_boot_delay_secs
+            } else {
+                0
+            });
             let opts = restore::Options {
                 dry_run,
-                stagger: Duration::from_millis(stagger),
+                stagger: Duration::from_millis(stagger_ms),
+                initial_delay: Duration::from_secs(delay_secs.min(300)),
                 missing_only: !all && !stamping_ws,
                 fixup: if no_fixup {
                     Duration::ZERO
@@ -280,10 +300,13 @@ fn main() -> Result<()> {
             no_arrange_on_screen,
             no_hooks,
         } => {
+            let cfg = config::Config::load().unwrap_or_default();
             let layout = store::load(&name)?;
+            let stagger_ms = stagger.unwrap_or(cfg.restore_stagger_ms);
             let opts = restore::Options {
                 dry_run,
-                stagger: Duration::from_millis(stagger),
+                stagger: Duration::from_millis(stagger_ms),
+                initial_delay: Duration::ZERO,
                 missing_only: true,
                 fixup: if no_fixup {
                     Duration::ZERO

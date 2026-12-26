@@ -171,15 +171,29 @@ fn check_config() -> Check {
         );
     }
     match config::Config::load_from(&path) {
-        Ok(cfg) => Check::ok(
-            "Config",
-            format!(
-                "valid ({}) · monitor profiles={}, herdr={}",
-                path.display(),
-                if cfg.auto_monitor_profiles { "on" } else { "off" },
-                if cfg.restore_herdr_sessions { "on" } else { "off" }
-            ),
-        ),
+        Ok(cfg) => {
+            let mut extras = Vec::new();
+            if cfg.restore_stagger_ms != 250 {
+                extras.push(format!("stagger={}ms", cfg.restore_stagger_ms));
+            }
+            if cfg.post_boot_delay_secs > 0 {
+                extras.push(format!("post-boot delay={}s", cfg.post_boot_delay_secs));
+            }
+            let extra_str = if extras.is_empty() {
+                String::new()
+            } else {
+                format!(" · {}", extras.join(", "))
+            };
+            Check::ok(
+                "Config",
+                format!(
+                    "valid ({}) · monitor profiles={}, herdr={}{extra_str}",
+                    path.display(),
+                    if cfg.auto_monitor_profiles { "on" } else { "off" },
+                    if cfg.restore_herdr_sessions { "on" } else { "off" }
+                ),
+            )
+        }
         Err(e) => Check::fail(
             "Config",
             format!("invalid TOML: {e:#}"),

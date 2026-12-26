@@ -62,6 +62,8 @@ Valid keys and their built-in defaults:
 - `preserve_dwindle_across_modes = true` — remember each workspace's `dwindle` split tree and ratios when switching to `scrolling`, `master`, `monocle`, or floating workspace mode and rebuild it automatically on return.
 - `warn_before_exit = true` — warn and pause before logout/reboot/shutdown (`encore-menu exit` and `encore prepare-exit`) when a local coding agent is mid-turn or a migration/build/package update/transfer is running.
 - `busy_commands = []` — optional extra foreground command names (or `prefix*` globs) treated as busy alongside built-in high-signal commands.
+- `restore_stagger_ms = 250` — default delay in milliseconds between window launches during restore/switch (overridden by CLI `--stagger`).
+- `post_boot_delay_secs = 0` — optional initial delay in seconds before `post-boot-restore.sh` (`encore restore --post-boot`) launches the first window, useful for apps depending on a slow local gateway/daemon.
 - `ignore_classes = ["encore-ui", "org.omarchy.screensaver", "org.quickshell", ...]` — exact or trailing `*` globs skipped during capture (setting replaces the built-in list).
 - `ignore_titles = ["Picture-in-Picture", "Open File*", "Save File*", ...]` — exact or trailing `*` title globs skipped during capture (setting replaces the built-in list).
 - `terminal_classes = [...]` — classes inspected for shell `cwd` and foreground processes (covers Ghostty, Foot, Kitty, Alacritty, WezTerm, Rio, Contour, Konsole by default).

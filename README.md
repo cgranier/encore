@@ -89,7 +89,9 @@ encore restore [name] [flags]     # Launch missing windows from a saved layout
   --ws [id]                       #   Stamp template onto active (or target) workspace
   --all                           #   Launch every window, even those already open
   --dry-run                       #   Print rules & commands without executing
-  --stagger <ms>                  #   Delay between launches (default: 250)
+  --stagger <ms>                  #   Delay between launches (default: restore_stagger_ms or 250)
+  --delay <secs>                  #   Initial wait before launching the first window
+  --post-boot                     #   Apply post_boot_delay_secs from config.toml before launching
   --fixup <secs> | --no-fixup     #   Placement fallback window (default: 20s)
   --no-arrange                    #   Skip rebuilding workspace tiling
   --no-arrange-on-screen          #   Skip rebuilding the currently visible workspace
@@ -171,6 +173,14 @@ warn_before_exit = true
 # Optional extra foreground command names (or `prefix*` patterns) treated as busy
 # by `encore check-busy` / `encore prepare-exit`.
 busy_commands = []
+
+# Default milliseconds to wait between window launches during restore/switch
+# when `--stagger` is not passed on the CLI (default: 250).
+restore_stagger_ms = 250
+
+# Optional delay in seconds before the post-boot hook launches the first window
+# (helpful for apps waiting on a local backend/gateway service after login; default: 0).
+post_boot_delay_secs = 0
 
 # Multi-window app commands merged over built-ins (Nautilus, Firefox, Folio, etc.).
 # Set an empty list `[]` to disable a built-in entry.

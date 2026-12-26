@@ -852,6 +852,9 @@ pub fn filter_to_workspace(mut layout: Layout, ws_id: i32) -> Result<Layout> {
     for w in &mut layout.windows {
         if w.secondary && launch_group(w).is_some_and(|key| leaders.insert(key)) {
             w.secondary = false;
+            // Clear any secondary new-window helper so the promoted leader
+            // replays its primary argv (e.g. an editor's captured project dir).
+            w.launch.new_window = None;
         }
     }
     let used_mons: HashSet<String> = layout
@@ -1104,6 +1107,20 @@ mod tests {
         assert!(template.windows[0].secondary);
         assert!(template.windows[0].launch.new_window.is_some());
         assert!(!template.windows[1].secondary);
+
+        // When the original leader lives on another workspace and a secondary
+        // editor window is promoted, its `new_window` helper is cleared so the
+        // promoted leader replays its primary argv (captured project folder).
+        let mut split = crate::store::testutil::layout("work", &["code", "code"]);
+        split.windows[1].pid = split.windows[0].pid;
+        split.windows[0].workspace_id = 1;
+        split.windows[1].workspace_id = 2;
+        mark_secondary(&mut split.windows);
+        crate::new_window::assign(&mut split.windows, &Config::default());
+        assert!(split.windows[1].launch.new_window.is_some());
+        let ws2 = filter_to_workspace(split, 2).unwrap();
+        assert!(!ws2.windows[0].secondary);
+        assert!(ws2.windows[0].launch.new_window.is_none());
     }
 
     #[test]
