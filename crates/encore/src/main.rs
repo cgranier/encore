@@ -987,7 +987,7 @@ fn watch(debounce: Duration) -> Result<()> {
             && !ending()
             && guard::restore_status() != guard::RestoreStatus::Active
             && restore::has_pending_restore()
-            && (ev.name == "openwindow" || ev.name.is_empty())
+            && matches!(ev.name.as_str(), "openwindow" | "closewindow" | hypr::TICK)
         {
             if let Some((layout_name, rep)) = restore::reconcile_pending_restore() {
                 if !rep.moved.is_empty()

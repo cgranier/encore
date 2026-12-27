@@ -651,16 +651,35 @@ pub fn correspond(pending: &[Pending], before: &[Client], now: &[Client]) -> Vec
 /// ambiguous multi-window classes (such as 2+ reopened Chrome windows with
 /// distinct saved titles) while a window still shows a transient/unmatched
 /// title during startup.
+fn is_same_seen_client(seen: &Client, live: &Client) -> bool {
+    if seen.address != live.address {
+        return false;
+    }
+    if seen.pid > 0 && live.pid > 0 && seen.pid != live.pid {
+        return false;
+    }
+    if !seen.initial_class.is_empty()
+        && !live.initial_class.is_empty()
+        && !seen.initial_class.eq_ignore_ascii_case(&live.initial_class)
+    {
+        return false;
+    }
+    true
+}
+
 pub fn correspond_with_options(
     pending: &[Pending],
     before: &[Client],
     now: &[Client],
     defer_ambiguous_fallback: bool,
 ) -> Vec<Placement> {
-    let old: HashSet<&str> = before.iter().map(|c| c.address.as_str()).collect();
     let fresh: Vec<&Client> = now
         .iter()
-        .filter(|c| c.mapped && !c.class.is_empty() && !old.contains(c.address.as_str()))
+        .filter(|c| {
+            c.mapped
+                && !c.class.is_empty()
+                && !before.iter().any(|old| is_same_seen_client(old, c))
+        })
         .collect();
     let mut used = vec![false; pending.len()];
     let mut handled = vec![false; fresh.len()];
@@ -1186,6 +1205,23 @@ fn floating_geometry_differs(
     }
     let (ex, ey) = exp_pos.unwrap_or((w.at[0], w.at[1]));
     (c.at[0] - ex).abs() > 4 || (c.at[1] - ey).abs() > 4
+}
+
+/// Whether a window that already mapped onto its target workspace still needs
+/// [`hypr::apply_window_state`] because its floating mode, pin, fullscreen
+/// state, or floating position/size differs from the saved layout (e.g. a
+/// same-process browser secondary window that reopened at the leader's
+/// floating coordinates).
+pub fn needs_in_place_state_apply(
+    w: &WindowEntry,
+    c: &Client,
+    saved_monitors: &[MonitorInfo],
+    live_monitors: &[hypr::Monitor],
+) -> bool {
+    c.floating != w.floating
+        || c.pinned != w.pinned
+        || c.fullscreen != w.fullscreen
+        || floating_geometry_differs(w, c, saved_monitors, live_monitors)
 }
 
 pub fn plan_switch_actions(
@@ -2124,7 +2160,15 @@ fn restore_inner(
                     let landed_in_place = hypr::clients()
                         .ok()
                         .and_then(|cs| cs.into_iter().find(|c| c.address == addr))
-                        .is_some_and(|c| on_workspace(w.workspace_id, &w.workspace_name, &c));
+                        .is_some_and(|c| {
+                            on_workspace(w.workspace_id, &w.workspace_name, &c)
+                                && !needs_in_place_state_apply(
+                                    w,
+                                    &c,
+                                    &layout.monitors,
+                                    &live_monitors,
+                                )
+                        });
                     if handoff_rule.is_some()
                         && landed_in_place
                         && !leader_has_secondary(layout, w)
@@ -2192,13 +2236,35 @@ fn restore_inner(
         restore_groups(layout, &assigned, on_progress, report);
         if !outcome.unresolved.is_empty() {
             if let Some(instance) = crate::guard::hyprland_instance() {
+                let live_snapshot = hypr::clients().unwrap_or_default();
+                let assigned_identities: Vec<AssignedIdentity> = assigned
+                    .iter()
+                    .map(|(entry, addr)| {
+                        let pid = live_snapshot
+                            .iter()
+                            .find(|c| &c.address == addr)
+                            .map(|c| c.pid)
+                            .unwrap_or(0);
+                        AssignedIdentity {
+                            entry: *entry,
+                            address: addr.clone(),
+                            pid,
+                        }
+                    })
+                    .collect();
                 let tx = PendingRestore {
                     instance,
                     expires_at: unix_now_secs().saturating_add(PENDING_RESTORE_TTL.as_secs()),
                     layout: layout.clone(),
                     unresolved: outcome.unresolved,
                     assigned: assigned.clone(),
-                    seen_addresses: outcome.seen_addresses,
+                    assigned_identities,
+                    seen_addresses: outcome
+                        .seen_clients
+                        .iter()
+                        .map(|s| s.address.clone())
+                        .collect(),
+                    seen_clients: outcome.seen_clients,
                     arrange: opts.arrange,
                     arrange_on_screen: opts.arrange_on_screen,
                 };
@@ -2475,10 +2541,27 @@ fn index_of(layout: &Layout, w: &WindowEntry) -> usize {
 /// other windows that its own session restore reopens, or an app's that it
 /// reopened by itself). Returns the window found for each entry, as (entry
 /// index, address).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SeenClient {
+    pub address: String,
+    #[serde(default)]
+    pub pid: i32,
+    #[serde(default)]
+    pub initial_class: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AssignedIdentity {
+    pub entry: usize,
+    pub address: String,
+    #[serde(default)]
+    pub pid: i32,
+}
+
 struct FixupOutcome {
     resolved: Vec<(usize, String)>,
     unresolved: Vec<usize>,
-    seen_addresses: Vec<String>,
+    seen_clients: Vec<SeenClient>,
 }
 
 /// Bounded, instance-scoped transaction persisted when `encore restore`
@@ -2493,7 +2576,11 @@ pub struct PendingRestore {
     pub layout: Layout,
     pub unresolved: Vec<usize>,
     pub assigned: Vec<(usize, String)>,
+    #[serde(default)]
+    pub assigned_identities: Vec<AssignedIdentity>,
     pub seen_addresses: Vec<String>,
+    #[serde(default)]
+    pub seen_clients: Vec<SeenClient>,
     pub arrange: bool,
     pub arrange_on_screen: bool,
 }
@@ -2589,9 +2676,19 @@ fn workspace_ready_for_reconcile(
         if w.floating || w.disabled || !same_workspace(w, ws_id, ws_name) {
             continue;
         }
-        let still_there = live
+        let expected_pid = tx
+            .assigned_identities
             .iter()
-            .any(|c| c.address == *addr && c.mapped && !c.floating && on_workspace(ws_id, ws_name, c));
+            .find(|a| a.entry == *idx && a.address == *addr)
+            .map(|a| a.pid)
+            .unwrap_or(0);
+        let still_there = live.iter().any(|c| {
+            c.address == *addr
+                && c.mapped
+                && !c.floating
+                && on_workspace(ws_id, ws_name, c)
+                && (expected_pid <= 0 || c.pid <= 0 || c.pid == expected_pid)
+        });
         if !still_there {
             return false;
         }
@@ -2630,18 +2727,43 @@ pub fn reconcile_pending_restore() -> Option<(String, Report)> {
     let connected: Option<Vec<String>> = (!live_monitors.is_empty())
         .then(|| live_monitors.iter().map(|m| m.name.clone()).collect());
 
-    let mut seen: Vec<Client> = tx
-        .seen_addresses
-        .iter()
-        .map(|addr| Client {
-            address: addr.clone(),
-            ..Default::default()
-        })
-        .collect();
-    for (_, addr) in &tx.assigned {
+    let mut seen: Vec<Client> = if !tx.seen_clients.is_empty() {
+        tx.seen_clients
+            .iter()
+            .map(|s| Client {
+                address: s.address.clone(),
+                pid: s.pid,
+                initial_class: s.initial_class.clone(),
+                ..Default::default()
+            })
+            .collect()
+    } else {
+        tx.seen_addresses
+            .iter()
+            .map(|addr| Client {
+                address: addr.clone(),
+                ..Default::default()
+            })
+            .collect()
+    };
+    for (entry, addr) in &tx.assigned {
         if !seen.iter().any(|c| &c.address == addr) {
+            let pid = tx
+                .assigned_identities
+                .iter()
+                .find(|a| a.entry == *entry && &a.address == addr)
+                .map(|a| a.pid)
+                .unwrap_or(0);
+            let initial_class = tx
+                .layout
+                .windows
+                .get(*entry)
+                .map(|w| w.initial_class.clone())
+                .unwrap_or_default();
             seen.push(Client {
                 address: addr.clone(),
+                pid,
+                initial_class,
                 ..Default::default()
             });
         }
@@ -2685,9 +2807,55 @@ pub fn reconcile_pending_restore() -> Option<(String, Report)> {
                 address,
             } => {
                 let entry = pending[i].entry;
-                tx.assigned.push((entry, address.clone()));
-                tx.seen_addresses.push(address);
-                newly_resolved.push(entry);
+                let w = &tx.layout.windows[entry];
+                let live_client = live.iter().find(|c| c.address == address);
+                let mut ok = true;
+                if live_client.is_some_and(|c| {
+                    needs_in_place_state_apply(w, c, &tx.layout.monitors, &live_monitors)
+                }) {
+                    let mut effects = effects_for(w, &tx.layout.monitors, connected.as_deref())
+                        .unwrap_or_default();
+                    clamp_floating_effects(&mut effects, w, &live_monitors);
+                    let (size, pos, center) =
+                        floating_apply_args(w, &effects, &tx.layout.monitors, &live_monitors);
+                    if hypr::apply_window_state(
+                        &address,
+                        &pending[i].selector,
+                        w.floating,
+                        size,
+                        pos,
+                        center,
+                        w.pinned,
+                        w.fullscreen,
+                    )
+                    .is_ok()
+                    {
+                        report
+                            .moved
+                            .push((pending[i].label.clone(), pending[i].selector.clone()));
+                    } else {
+                        ok = false;
+                    }
+                }
+                if ok {
+                    let pid = live_client.map(|c| c.pid).unwrap_or(0);
+                    let initial_class = live_client
+                        .map(|c| c.initial_class.clone())
+                        .unwrap_or_else(|| w.initial_class.clone());
+                    tx.assigned.push((entry, address.clone()));
+                    tx.assigned_identities.push(AssignedIdentity {
+                        entry,
+                        address: address.clone(),
+                        pid,
+                    });
+                    tx.seen_addresses.push(address.clone());
+                    tx.seen_clients.push(SeenClient {
+                        address,
+                        pid,
+                        initial_class,
+                    });
+                    newly_resolved.push(entry);
+                }
             }
             Placement::Move {
                 pending: i,
@@ -2696,6 +2864,7 @@ pub fn reconcile_pending_restore() -> Option<(String, Report)> {
             } => {
                 let entry = pending[i].entry;
                 let w = &tx.layout.windows[entry];
+                let live_client = live.iter().find(|c| c.address == address);
                 let mut effects =
                     effects_for(w, &tx.layout.monitors, connected.as_deref()).unwrap_or_default();
                 clamp_floating_effects(&mut effects, w, &live_monitors);
@@ -2713,8 +2882,22 @@ pub fn reconcile_pending_restore() -> Option<(String, Report)> {
                 )
                 .is_ok()
                 {
+                    let pid = live_client.map(|c| c.pid).unwrap_or(0);
+                    let initial_class = live_client
+                        .map(|c| c.initial_class.clone())
+                        .unwrap_or_else(|| w.initial_class.clone());
                     tx.assigned.push((entry, address.clone()));
-                    tx.seen_addresses.push(address);
+                    tx.assigned_identities.push(AssignedIdentity {
+                        entry,
+                        address: address.clone(),
+                        pid,
+                    });
+                    tx.seen_addresses.push(address.clone());
+                    tx.seen_clients.push(SeenClient {
+                        address,
+                        pid,
+                        initial_class,
+                    });
                     report.moved.push((pending[i].label.clone(), workspace));
                     newly_resolved.push(entry);
                 }
@@ -2817,7 +3000,14 @@ fn fix_placement(
         return FixupOutcome {
             resolved: Vec::new(),
             unresolved: Vec::new(),
-            seen_addresses: before.into_iter().map(|c| c.address).collect(),
+            seen_clients: before
+                .into_iter()
+                .map(|c| SeenClient {
+                    address: c.address,
+                    pid: c.pid,
+                    initial_class: c.initial_class,
+                })
+                .collect(),
         };
     }
     on_progress(RestoreEvent::Fixup {
@@ -2874,12 +3064,48 @@ fn fix_placement(
                     pending: i,
                     address,
                 } => {
-                    done[i] = true;
-                    resolved.push((pending[i].entry, address.clone()));
-                    seen.push(Client {
+                    let w = &layout.windows[pending[i].entry];
+                    let live_client = now.iter().find(|c| c.address == address);
+                    if live_client.is_some_and(|c| {
+                        needs_in_place_state_apply(w, c, &layout.monitors, live_monitors)
+                    }) {
+                        let mut effects = effects_for(w, &layout.monitors, connected.as_deref())
+                            .unwrap_or_default();
+                        clamp_floating_effects(&mut effects, w, live_monitors);
+                        let (size, pos, center) =
+                            floating_apply_args(w, &effects, &layout.monitors, live_monitors);
+                        match hypr::apply_window_state(
+                            &address,
+                            &pending[i].selector,
+                            w.floating,
+                            size,
+                            pos,
+                            center,
+                            w.pinned,
+                            w.fullscreen,
+                        ) {
+                            Ok(()) => {
+                                done[i] = true;
+                                resolved.push((pending[i].entry, address.clone()));
+                                report
+                                    .moved
+                                    .push((pending[i].label.clone(), pending[i].selector.clone()));
+                            }
+                            Err(e) => {
+                                errors[i] = Some(format!(
+                                    "launched, but applying saved window geometry/state failed: {e:#}"
+                                ));
+                            }
+                        }
+                    } else {
+                        done[i] = true;
+                        resolved.push((pending[i].entry, address.clone()));
+                    }
+                    seen.push(live_client.cloned().unwrap_or_else(|| Client {
                         address,
+                        initial_class: w.initial_class.clone(),
                         ..Default::default()
-                    });
+                    }));
                 }
                 Placement::Move {
                     pending: i,
@@ -2887,6 +3113,7 @@ fn fix_placement(
                     workspace,
                 } => {
                     let w = &layout.windows[pending[i].entry];
+                    let live_client = now.iter().find(|c| c.address == address);
                     let mut effects =
                         effects_for(w, &layout.monitors, connected.as_deref()).unwrap_or_default();
                     clamp_floating_effects(&mut effects, w, live_monitors);
@@ -2913,10 +3140,11 @@ fn fix_placement(
                             ))
                         }
                     }
-                    seen.push(Client {
+                    seen.push(live_client.cloned().unwrap_or_else(|| Client {
                         address,
+                        initial_class: w.initial_class.clone(),
                         ..Default::default()
-                    });
+                    }));
                 }
             }
         }
@@ -2942,11 +3170,18 @@ fn fix_placement(
             ));
         }
     }
-    let seen_addresses = seen.into_iter().map(|c| c.address).collect();
+    let seen_clients = seen
+        .into_iter()
+        .map(|c| SeenClient {
+            address: c.address,
+            pid: c.pid,
+            initial_class: c.initial_class,
+        })
+        .collect();
     FixupOutcome {
         resolved,
         unresolved,
-        seen_addresses,
+        seen_clients,
     }
 }
 
@@ -5168,7 +5403,17 @@ mod tests {
             layout,
             unresolved: vec![0],
             assigned: vec![(1, "0xeditor".into())],
+            assigned_identities: vec![AssignedIdentity {
+                entry: 1,
+                address: "0xeditor".into(),
+                pid: 1001,
+            }],
             seen_addresses: vec!["0xeditor".into()],
+            seen_clients: vec![SeenClient {
+                address: "0xeditor".into(),
+                pid: 1001,
+                initial_class: "org.gnome.TextEditor".into(),
+            }],
             arrange: true,
             arrange_on_screen: true,
         };
@@ -5180,8 +5425,10 @@ mod tests {
         assert!(!pending_restore_active(&loaded, 1050, None));
 
         let prev_assigned = loaded.assigned.clone();
-        let editor_live = client("0xeditor", "org.gnome.TextEditor", "Text Editor", 91, "91");
-        let calc_live = client("0xcalc", "org.gnome.Calculator", "Calculator", 91, "91");
+        let mut editor_live = client("0xeditor", "org.gnome.TextEditor", "Text Editor", 91, "91");
+        editor_live.pid = 1001;
+        let mut calc_live = client("0xcalc", "org.gnome.Calculator", "Calculator", 91, "91");
+        calc_live.pid = 2002;
         // Still waiting on unresolved entry 0 -> not ready yet.
         assert!(!workspace_ready_for_reconcile(
             &loaded,
@@ -5212,6 +5459,101 @@ mod tests {
             &[calc_live]
         ));
 
+        // Recycled address edge case (#14): TextEditor (0xeditor, pid 1001) closed,
+        // and Calculator (pid 2002) mapped reusing the exact address `0xeditor`.
+        let mut recycled_calc =
+            client("0xeditor", "org.gnome.Calculator", "Calculator", 91, "91");
+        recycled_calc.pid = 2002;
+        let seen_before = vec![Client {
+            address: "0xeditor".into(),
+            pid: 1001,
+            initial_class: "org.gnome.TextEditor".into(),
+            ..Default::default()
+        }];
+        let pending = vec![Pending {
+            entry: 0,
+            label: "Calculator".into(),
+            class: "org.gnome.Calculator".into(),
+            initial_class: "org.gnome.Calculator".into(),
+            title: "Calculator".into(),
+            workspace_id: 91,
+            workspace_name: "91".into(),
+            selector: "91".into(),
+        }];
+        // correspond_with_options must NOT filter out the recycled-address Calculator.
+        let placements = correspond_with_options(&pending, &seen_before, &[recycled_calc.clone()], false);
+        assert_eq!(placements.len(), 1);
+        // Meanwhile, workspace_ready_for_reconcile sees pid 1001 is gone and refuses to rearrange WS 91.
+        assert!(!workspace_ready_for_reconcile(
+            &resolved_tx,
+            91,
+            "91",
+            &prev_assigned,
+            &[recycled_calc]
+        ));
+
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn in_place_floating_window_with_wrong_geometry_triggers_state_apply() {
+        let saved_mon = MonitorInfo {
+            id: 0,
+            name: "DP-1".into(),
+            width: 2560,
+            height: 1080,
+            x: 0,
+            y: 0,
+            scale: 1.0,
+            transform: 0,
+            active_workspace_id: Some(2),
+            active_workspace_name: Some("2".into()),
+            focused: true,
+        };
+        let live_mon = hypr::Monitor {
+            id: 0,
+            name: "DP-1".into(),
+            width: 2560,
+            height: 1080,
+            x: 0,
+            y: 0,
+            scale: 1.0,
+            transform: 0,
+            active_workspace: hypr::WorkspaceRef {
+                id: 2,
+                name: "2".into(),
+            },
+            special_workspace: hypr::WorkspaceRef {
+                id: 0,
+                name: String::new(),
+            },
+            focused: true,
+        };
+        let mut win_b = entry("google-chrome", "Page B - Google Chrome", 2, "2");
+        win_b.monitor = "DP-1".into();
+        win_b.floating = true;
+        win_b.at = [1305, 65];
+        win_b.size = [850, 640];
+
+        // Chrome self-reopened secondary Window B on WS 2, but at Window A's coordinates [25, 65].
+        let mut live_b = client("0xb", "google-chrome", "Page B - Google Chrome", 2, "2");
+        live_b.floating = true;
+        live_b.at = [25, 65];
+        live_b.size = [850, 640];
+        assert!(needs_in_place_state_apply(
+            &win_b,
+            &live_b,
+            &[saved_mon.clone()],
+            &[live_mon.clone()]
+        ));
+
+        // Once moved to [1305, 65, 850, 640], it is genuinely in place.
+        live_b.at = [1305, 65];
+        assert!(!needs_in_place_state_apply(
+            &win_b,
+            &live_b,
+            &[saved_mon],
+            &[live_mon]
+        ));
     }
 }
