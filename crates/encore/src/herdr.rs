@@ -712,15 +712,22 @@ fn wait_for_herdr_ready(addresses: &[&str], timeout: Duration) -> bool {
 
 /// Resume saved local Herdr panes once `herdr-app` / `herdr-core` is up.
 /// Only sends a command into a pane that is currently sitting at an idle shell.
-pub fn restore_panes(hint: &HerdrHint, dry_run: bool, report: &mut crate::restore::Report) {
+pub fn restore_panes(
+    hint: &HerdrHint,
+    dry_run: bool,
+    quiet_dry_run: bool,
+    report: &mut crate::restore::Report,
+) {
     let active: Vec<&HerdrPane> = hint.panes.iter().filter(|p| !p.disabled).collect();
     if active.is_empty() {
         return;
     }
     if dry_run {
-        for p in active {
-            let cmd = command_for_pane(p, None);
-            println!("# hc send {} {}", p.address, shell_quote(&cmd));
+        if !quiet_dry_run {
+            for p in active {
+                let cmd = command_for_pane(p, None);
+                println!("# hc send {} {}", p.address, shell_quote(&cmd));
+            }
         }
         return;
     }

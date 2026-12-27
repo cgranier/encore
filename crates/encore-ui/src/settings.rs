@@ -62,7 +62,7 @@ impl Manager {
             div()
                 .id(id)
                 .flex_1()
-                .min_w(px(152.))
+                .min_w_0()
                 .px_2()
                 .py_2()
                 .rounded_md()
@@ -95,7 +95,7 @@ impl Manager {
                     cx.notify();
                 }))
                 .child(div().flex_shrink_0().child(icon))
-                .child(div().whitespace_nowrap().child(label))
+                .child(div().truncate().text_ellipsis().child(label))
                 .when_some(badge, |d, (text, color)| {
                     d.child(tinted_pill(text, color, t))
                 })
@@ -119,16 +119,21 @@ impl Manager {
         };
 
         div()
-            .id("settings-detail")
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            // Pinned Settings Header + 4-tab bar (never scrolls or jumps across tabs)
             .child(
                 div()
                     .w_full()
-                    .min_w_0()
-                    .p_4()
+                    .flex_shrink_0()
+                    .px(px(metrics::PAGE_PADDING))
+                    .pt(px(20.))
+                    .pb(px(14.))
+                    .border_b_1()
+                    .border_color(t.hairline())
                     .flex()
                     .flex_col()
                     .gap_3()
@@ -138,27 +143,29 @@ impl Manager {
                             .w_full()
                             .min_w_0()
                             .flex()
-                            .flex_wrap()
                             .items_center()
-                            .gap_2()
+                            .gap_3()
                             .child(
                                 div()
                                     .flex_1()
-                                    .min_w(px(120.))
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
+                                    .gap(px(2.))
                                     .child(
                                         div()
                                             .whitespace_nowrap()
-                                            .text_xl()
+                                            .text_size(px(22.))
                                             .text_color(t.fg_bright)
                                             .font_weight(FontWeight::BOLD)
                                             .child("Settings"),
                                     )
                                     .child(
                                         div()
+                                            .w_full()
                                             .min_w_0()
                                             .truncate()
+                                            .text_ellipsis()
                                             .font_family("monospace")
                                             .text_xs()
                                             .text_color(t.fg_dim)
@@ -241,13 +248,12 @@ impl Manager {
                                 .child(format!("Config parse error (showing defaults): {err}")),
                         )
                     })
-                    // 4-tab Segmented Bar
+                    // 4-tab Segmented Bar (fixed width, zero flex-wrap compression)
                     .child(
                         div()
                             .w_full()
                             .min_w_0()
                             .flex()
-                            .flex_wrap()
                             .items_center()
                             .gap_2()
                             .child(tab_btn(
@@ -282,8 +288,27 @@ impl Manager {
                                 None,
                                 cx,
                             )),
-                    )
-                    .child(tab_body),
+                    ),
+            )
+            // Scrollable tab body below pinned header & tabs
+            .child(
+                div()
+                    .id("settings-detail")
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .px(px(metrics::PAGE_PADDING))
+                            .py(px(16.))
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(tab_body),
+                    ),
             )
             .into_any_element()
     }

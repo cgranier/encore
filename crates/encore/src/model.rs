@@ -25,6 +25,23 @@ pub struct Layout {
     pub on_leave: Option<String>,
 }
 
+impl Layout {
+    /// Whether this layout's enabled windows all belong to a single workspace
+    /// (making it a reusable single-workspace template suitable for `--ws empty`).
+    pub fn is_workspace_template(&self) -> bool {
+        let mut first: Option<(i32, &str)> = None;
+        for w in self.windows.iter().filter(|w| !w.disabled) {
+            let key = (w.workspace_id, w.workspace_name.as_str());
+            match first {
+                None => first = Some(key),
+                Some(prev) if prev != key => return false,
+                Some(_) => {}
+            }
+        }
+        first.is_some()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MonitorInfo {
     pub id: i32,

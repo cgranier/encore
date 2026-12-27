@@ -86,7 +86,8 @@ For full Omarchy integration details (bar widget settings, menu rows, power-menu
 ```bash
 encore save [name] [--ws [id]]    # Snapshot live session (or one workspace template)
 encore restore [name] [flags]     # Launch missing windows from a saved layout
-  --ws [id]                       #   Stamp template onto active (or target) workspace
+  --ws [active|empty|id]          #   Stamp template onto active, first empty, or target workspace
+  --background                    #   Keep current workspace focus when stamping with --ws empty/id
   --all                           #   Launch every window, even those already open
   --dry-run                       #   Print rules & commands without executing
   --stagger <ms>                  #   Delay between launches (default: restore_stagger_ms or 250)

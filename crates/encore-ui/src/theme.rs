@@ -24,6 +24,7 @@ pub struct Theme {
     pub fg_dim: Rgba,
     pub fg_bright: Rgba,
     pub accent: Rgba,
+    pub cyan: Rgba,
     pub muted: Rgba,
     pub selection: Rgba,
     pub green: Rgba,
@@ -208,6 +209,14 @@ impl Theme {
         let raw_dim = get("dark_foreground", 0x565f89);
         let fg_dim = ensure_dim_contrast(raw_dim, fg, fg_bright, bg, bg_dark, bg_light, 4.6);
         let accent = ensure_semantic_contrast(get("accent", 0x7aa2f7), bg, bg_dark, bg_light, 4.6);
+        let raw_cyan = table
+            .get("cyan")
+            .or_else(|| table.get("color6"))
+            .or_else(|| table.get("color14"))
+            .and_then(|v| v.as_str())
+            .and_then(hex)
+            .unwrap_or(rgb(0x7dcfff));
+        let cyan = ensure_semantic_contrast(raw_cyan, bg, bg_dark, bg_light, 4.6);
         let green = ensure_semantic_contrast(get("green", 0x9ece6a), bg, bg_dark, bg_light, 4.6);
         let red = ensure_semantic_contrast(get("red", 0xf7768e), bg, bg_dark, bg_light, 4.6);
         let yellow = ensure_semantic_contrast(get("yellow", 0xe0af68), bg, bg_dark, bg_light, 4.6);
@@ -219,6 +228,7 @@ impl Theme {
             fg_dim,
             fg_bright,
             accent,
+            cyan,
             muted: get("muted", 0x414868),
             selection: get("selection", 0x292e42),
             green,
@@ -324,6 +334,7 @@ mod tests {
                 ("red", t.red),
                 ("yellow", t.yellow),
                 ("accent", t.accent),
+                ("cyan", t.cyan),
             ] {
                 let pill_bg = blend_opaque(t.bg_dark, col, 0.16);
                 for (surf_name, surf) in [

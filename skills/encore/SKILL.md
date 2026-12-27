@@ -39,10 +39,10 @@ encore prepare-exit --dry-run
 ## 2. Common Operations & Safe Configuration
 
 ### CLI Quick Reference
-- `encore save [name]` — save the current session (default: `last`).
-- `encore restore [name]` — launch missing windows from a layout (pass `--all` to relaunch even already-open classes; `--dry-run` to preview).
-- `encore switch <name>` — snapshot live session to `previous`, close unrelated windows, keep shared apps, and restore `<name>`. Use `encore switch previous` to roll back.
-- `encore list [--json]` / `encore status [--json]` / `encore doctor [--fix] [--json]` / `encore show [name]` / `encore delete <name>`.
+- `encore save [name] [--ws [id]]` — save the current session (default: `last`), or save a single workspace as a reusable template (requires a layout name when `--ws` is set).
+- `encore restore [name]` — launch missing windows from a layout (pass `--all` to relaunch even already-open classes; `--ws [active|empty|id]` to stamp onto the active, first empty, or target workspace; `--background` to keep current focus when stamping; `--dry-run` to preview; `--json` for versioned `schema: 1` privacy-safe per-window outcomes).
+- `encore switch <name> [--json]` — snapshot live session to `previous`, close unrelated windows, keep shared apps, and restore `<name>`. Use `encore switch previous` to roll back.
+- `encore list [--json]` / `encore status [--json]` (includes `restore_transaction` final disposition) / `encore doctor [--fix] [--json]` / `encore show [name]` / `encore delete <name>`.
 - `encore check-busy [--json]` — inspect local Herdr panes (`working`/`blocked`), standalone terminals, and local `tmux` panes for active agents or high-signal running commands (migrations, builds, package updates, transfers); exits `0` when idle and `2` when busy.
 - `encore prepare-exit [--dry-run] [--timeout SECS] [--check-busy] [--force]` — pre-logout/reboot hook: saves `last`, holds autosave, parks `herdr-core`, and gracefully SIGTERMs apps (with `--check-busy`, exits `2` before modifying state if busy unless `--force` or `warn_before_exit = false`).
 - `encore-menu exit <logout|reboot|shutdown>` — native Omarchy power-menu wrapper that prompts via `omarchy-menu-select` only when busy before running `encore prepare-exit --force` + `omarchy-system`.
@@ -68,11 +68,24 @@ Valid keys and their built-in defaults:
 - `ignore_titles = ["Picture-in-Picture", "Open File*", "Save File*", ...]` — exact or trailing `*` title globs skipped during capture (setting replaces the built-in list).
 - `terminal_classes = [...]` — classes inspected for shell `cwd` and foreground processes (covers Ghostty, Foot, Kitty, Alacritty, WezTerm, Rio, Contour, Konsole by default).
 - `relaunch_foreground = []` — optional foreground CLI names to rerun in standalone terminals (not needed for `tmux`, `zellij`, or Herdr panes).
-- `capture_env = []` — extra process environment variables to preserve.
+- `capture_env = []` — extra process environment variables to preserve globally.
+- `[app_capture_env]` — per-class / per-desktop-ID extra environment variable allowlists (supports trailing `*`), preferred over global `capture_env` for wrapper runtime vars like `LD_LIBRARY_PATH`.
+- `desktop_relaunch = []` — window classes or desktop entry IDs (`prefix*`) that should launch via their matched `.desktop` entry instead of raw `/proc/<pid>/cmdline`.
+- `desktop_fallback_on_loader_error = false` — opt-in fallback to a distinct, verified `.desktop` entry when raw `argv` fails the ELF dynamic-loader preflight (`library_load_error`) without dropping document arguments.
 - `never_signal = []` / `signal_anyway = []` — extend or subtract from `encore prepare-exit`'s built-in do-not-signal list (LibreOffice, GIMP, Inkscape, Krita, Blender, Kdenlive, Audacity, OBS).
 - `[new_window_commands]` — per-class secondary window launch overrides, e.g. `"code" = ["code", "--new-window"]` (set `[]` to disable a built-in).
 
 Layouts live in `~/.local/state/encore/layouts/<name>.json` (mode `0600`). Rotated backups are `last-1` .. `last-3`.
+
+### Agent Workspace Workflows
+Agents can save, stamp, and verify reusable single-workspace templates without disturbing the user's open workspaces:
+
+```bash
+encore save trading --ws                        # capture active workspace as reusable template
+encore restore trading --ws empty --json        # open on lowest empty WS, focus it, return target_workspace + per-window outcomes
+encore restore trading --ws empty --background --json  # prepare silently on an empty WS without stealing focus
+encore status --json | jq '.restore_transaction' # check late-arrival reconciliation disposition
+```
 
 ## 3. Troubleshooting Playbook
 

@@ -82,6 +82,10 @@ pub struct Options {
     /// Suppress human-readable stdout lines during `dry_run` (used by `--json`
     /// so stdout contains only structured JSON).
     pub quiet_dry_run: bool,
+    /// Focus the layout's target active workspace(s) after launching (used by
+    /// `--ws empty` so the newly created workspace comes into view unless
+    /// `--background` is set).
+    pub focus_workspaces: bool,
 }
 
 impl Default for Options {
@@ -97,6 +101,7 @@ impl Default for Options {
             run_hooks: true,
             force: false,
             quiet_dry_run: false,
+            focus_workspaces: false,
         }
     }
 }
@@ -207,6 +212,29 @@ pub struct RestoreTransactionStatus {
     pub reconciled_workspaces: Vec<String>,
 }
 
+/// Privacy-safe summary of an active task inside a window that `encore switch`
+/// would close. Omits free-form command arguments and personal window titles.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SwitchBusyPreviewItem {
+    pub kind: String,
+    pub program: String,
+    pub source: String,
+}
+
+/// Additive, privacy-safe preview payload included in `encore switch --dry-run --json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SwitchPreviewJson {
+    pub keep_count: usize,
+    pub launch_count: usize,
+    pub close_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub closing_apps: Vec<String>,
+    #[serde(default)]
+    pub busy_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub busy_items: Vec<SwitchBusyPreviewItem>,
+}
+
 /// Top-level versioned JSON output for `encore restore --json` and
 /// `encore switch --json`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -215,6 +243,8 @@ pub struct RestoreJsonReport {
     pub layout: String,
     pub dry_run: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_workspace: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transaction_id: Option<String>,
     pub summary: RestoreSummary,
     pub windows: Vec<WindowOutcome>,
@@ -222,6 +252,8 @@ pub struct RestoreJsonReport {
     pub pending_transaction: Option<RestoreTransactionStatus>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub arranged_workspaces: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switch_preview: Option<SwitchPreviewJson>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -259,6 +291,10 @@ pub struct Report {
     /// Active late-arrival reconciliation transaction (if unresolved windows
     /// remain when restore returns).
     pub pending_transaction: Option<RestoreTransactionStatus>,
+    /// Target workspace ID when stamping a layout via `--ws` (e.g. `--ws empty`).
+    pub target_workspace: Option<i32>,
+    /// Privacy-safe switch preview populated by `encore switch --dry-run`.
+    pub switch_preview: Option<SwitchPreviewJson>,
 }
 
 impl Report {
@@ -339,6 +375,7 @@ impl Report {
             schema: OUTCOME_SCHEMA,
             layout: layout.to_string(),
             dry_run,
+            target_workspace: self.target_workspace,
             transaction_id: self
                 .pending_transaction
                 .as_ref()
@@ -347,6 +384,7 @@ impl Report {
             windows: self.outcomes.clone(),
             pending_transaction: self.pending_transaction.clone(),
             arranged_workspaces,
+            switch_preview: self.switch_preview.clone(),
         }
     }
 }
@@ -1385,7 +1423,9 @@ pub fn restore_with_progress(
     if !opts.initial_delay.is_zero() {
         let secs = opts.initial_delay.as_secs_f64();
         if opts.dry_run {
-            println!("# waiting {secs:.0}s before first launch");
+            if !opts.quiet_dry_run {
+                println!("# waiting {secs:.0}s before first launch");
+            }
         } else {
             thread::sleep(opts.initial_delay);
             report.notes.push((
@@ -1394,7 +1434,13 @@ pub fn restore_with_progress(
             ));
         }
     }
-    restore_inner(layout, opts, false, &mut on_progress, &mut report)?;
+    restore_inner(
+        layout,
+        opts,
+        opts.focus_workspaces,
+        &mut on_progress,
+        &mut report,
+    )?;
     Ok(report)
 }
 
@@ -1570,10 +1616,184 @@ pub fn preview_switch(
     }
 }
 
+/// Convert a Hyprland window class into a concise, privacy-safe application
+/// label for UI previews. Never exposes personal window titles or internal PWA
+/// hostnames.
+pub fn closing_app_label(class: &str) -> String {
+    let trimmed = class.trim();
+    if trimmed.is_empty() {
+        return "Window".into();
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if low.contains("x.com") || low.contains("twitter.com") {
+        return "X".into();
+    }
+    if low.contains("github.com") {
+        return "GitHub".into();
+    }
+    if low.contains("youtube.com") {
+        return "YouTube".into();
+    }
+    if low.contains("discord") {
+        return "Discord".into();
+    }
+    if low.contains("slack") {
+        return "Slack".into();
+    }
+    if low.contains("spotify") {
+        return "Spotify".into();
+    }
+    if low.starts_with("chrome-") || low.starts_with("brave-") || low.starts_with("crx_") {
+        return "Web App".into();
+    }
+    if low == "google-chrome" || low.starts_with("google-chrome-") {
+        return "Chrome".into();
+    }
+    if low == "chromium" || low.starts_with("chromium-") {
+        return "Chromium".into();
+    }
+    if low == "brave-browser" {
+        return "Brave".into();
+    }
+    if low == "vivaldi-stable" {
+        return "Vivaldi".into();
+    }
+    if low == "firefox" || low.starts_with("firefox-") {
+        return "Firefox".into();
+    }
+    if low == "librewolf" {
+        return "LibreWolf".into();
+    }
+    if low == "zen" || low.starts_with("zen-") {
+        return "Zen".into();
+    }
+    if low == "folio"
+        || low.contains("nautilus")
+        || low.contains("dolphin")
+        || low.contains("thunar")
+        || low.contains("nemo")
+    {
+        return "Files".into();
+    }
+    if low == "herdr-app" {
+        return "Herdr".into();
+    }
+    if low == "localsend_app" || low.contains("localsend") {
+        return "LocalSend".into();
+    }
+    if low.contains("ghostty") {
+        return "Ghostty".into();
+    }
+    if low.contains("wezterm") {
+        return "WezTerm".into();
+    }
+    if low == "alacritty" {
+        return "Alacritty".into();
+    }
+    if low == "foot" {
+        return "Foot".into();
+    }
+    if low == "kitty" {
+        return "Kitty".into();
+    }
+    if low == "code" || low == "code-oss" || low == "codium" {
+        return "VS Code".into();
+    }
+    if low.contains("zed") {
+        return "Zed".into();
+    }
+    let tail = trimmed.rsplit('.').next().unwrap_or(trimmed);
+    let clean = tail.trim_end_matches("_app").replace(['_', '-'], " ");
+    let mut chars = clean.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => "Window".into(),
+    }
+}
+
+/// Build a privacy-safe [`SwitchPreviewJson`] from the live session, planned
+/// closures, and busy-work report.
+pub fn build_switch_preview_json(
+    layout: &Layout,
+    live: &[Client],
+    to_close: &[usize],
+    cfg: &crate::config::Config,
+    busy: &crate::busy::BusyReport,
+) -> SwitchPreviewJson {
+    let preview = preview_switch(layout, live, cfg);
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    for &idx in to_close {
+        let label = closing_app_label(&live[idx].class);
+        if let Some((_, n)) = counts.iter_mut().find(|(k, _)| *k == label) {
+            *n += 1;
+        } else {
+            counts.push((label, 1));
+        }
+    }
+    let closing_apps = counts
+        .into_iter()
+        .map(|(name, n)| if n > 1 { format!("{name} ×{n}") } else { name })
+        .collect();
+    let busy_items: Vec<SwitchBusyPreviewItem> = busy
+        .items
+        .iter()
+        .map(|item| SwitchBusyPreviewItem {
+            kind: item.kind.short_label().to_string(),
+            program: item.program.clone(),
+            source: item.source.clone(),
+        })
+        .collect();
+    SwitchPreviewJson {
+        keep_count: preview.keep.len(),
+        launch_count: preview.launch.len(),
+        close_count: to_close.len(),
+        closing_apps,
+        busy_count: busy_items.len(),
+        busy_items,
+    }
+}
+
 /// Rewrite every window of `layout` onto `target_ws_id` / `target_mon` so a
 /// saved single-workspace template can be stamped onto any workspace & display,
 /// scaling window coordinates proportionally from the saved monitor's logical
 /// bounds into the target monitor's logical bounds.
+/// Find the lowest positive workspace ID (`>= 1`) that currently has zero
+/// windows across both `workspaces` and live mapped `clients`.
+pub fn first_empty_workspace_id(workspaces: &[hypr::Workspace], clients: &[Client]) -> i32 {
+    let mut occupied: HashSet<i32> = HashSet::new();
+    for ws in workspaces {
+        if ws.id > 0 && ws.windows > 0 {
+            occupied.insert(ws.id);
+        }
+    }
+    for c in clients {
+        if c.mapped && c.workspace.id > 0 {
+            occupied.insert(c.workspace.id);
+        }
+    }
+    (1..=999).find(|id| !occupied.contains(id)).unwrap_or(1)
+}
+
+/// Remap `layout` onto the lowest empty positive workspace on the currently
+/// focused monitor, returning `(remapped_layout, empty_ws_id)`.
+pub fn remap_to_empty_workspace(layout: &Layout) -> Result<(Layout, i32)> {
+    let mons = hypr::monitors()?;
+    let focused = mons
+        .iter()
+        .find(|m| m.focused)
+        .or_else(|| mons.first())
+        .ok_or_else(|| anyhow::anyhow!("no Hyprland monitors available"))?;
+    let workspaces = hypr::workspaces().unwrap_or_default();
+    let clients = hypr::clients().unwrap_or_default();
+    let empty_id = first_empty_workspace_id(&workspaces, &clients);
+    let mut remapped = remap_to_workspace(layout, empty_id, &empty_id.to_string(), focused);
+    if let Some(m) = remapped.monitors.first_mut() {
+        m.active_workspace_id = Some(empty_id);
+        m.active_workspace_name = Some(empty_id.to_string());
+    }
+    Ok((remapped, empty_id))
+}
+
 pub fn remap_to_workspace(
     layout: &Layout,
     target_ws_id: i32,
@@ -1638,6 +1858,7 @@ pub fn run_layout_hook(
     layout_name: &str,
     cmd: &str,
     dry_run: bool,
+    quiet_dry_run: bool,
     report: &mut Report,
 ) {
     let trimmed = cmd.trim();
@@ -1646,7 +1867,9 @@ pub fn run_layout_hook(
     }
     let tag = format!("hook {phase} ({layout_name})");
     if dry_run {
-        println!("# {tag}: {trimmed}");
+        if !quiet_dry_run {
+            println!("# {tag}: {trimmed}");
+        }
         report.arranged.push((tag, format!("would run `{trimmed}`")));
         return;
     }
@@ -1729,11 +1952,18 @@ pub fn switch_with_progress(
     // Refuse to close windows running an active agent or high-signal command
     // unless `--force` was passed (checked before running `on_leave` or
     // overwriting `previous` so an aborted switch leaves the session untouched).
-    if !to_close.is_empty() && !opts.force && cfg.warn_before_exit {
+    let busy = if !to_close.is_empty() && !opts.force && cfg.warn_before_exit {
         let closing: Vec<Client> = to_close.iter().map(|&i| live[i].clone()).collect();
-        let busy = crate::busy::detect_for_clients(&cfg, &closing);
-        if busy.is_busy() {
-            if opts.dry_run {
+        crate::busy::detect_for_clients(&cfg, &closing)
+    } else {
+        crate::busy::BusyReport {
+            enabled: cfg.warn_before_exit,
+            items: Vec::new(),
+        }
+    };
+    if busy.is_busy() {
+        if opts.dry_run {
+            if !opts.quiet_dry_run {
                 println!(
                     "# warning: {} active task(s) in windows that would close (pass --force to proceed):",
                     busy.items.len()
@@ -1747,23 +1977,29 @@ pub fn switch_with_progress(
                         item.detail
                     );
                 }
-            } else {
-                let mut msg = format!(
-                    "refusing to switch: {} active task(s) in windows that would close (finish them first or re-run with --force):",
-                    busy.items.len()
-                );
-                for item in &busy.items {
-                    msg.push_str(&format!(
-                        "\n  [{}] {} · {} — {}",
-                        item.kind.short_label(),
-                        item.program,
-                        item.source,
-                        item.detail
-                    ));
-                }
-                anyhow::bail!("{msg}");
             }
+        } else {
+            let mut msg = format!(
+                "refusing to switch: {} active task(s) in windows that would close (finish them first or re-run with --force):",
+                busy.items.len()
+            );
+            for item in &busy.items {
+                msg.push_str(&format!(
+                    "\n  [{}] {} · {} — {}",
+                    item.kind.short_label(),
+                    item.program,
+                    item.source,
+                    item.detail
+                ));
+            }
+            anyhow::bail!("{msg}");
         }
+    }
+
+    if opts.dry_run {
+        report.switch_preview = Some(build_switch_preview_json(
+            layout, &live, &to_close, &cfg, &busy,
+        ));
     }
 
     // Run `on_leave` of the outgoing active layout (if any and distinct).
@@ -1771,7 +2007,14 @@ pub fn switch_with_progress(
         if let Some(prev_name) = crate::store::restored().filter(|n| n != &layout.name) {
             if let Ok(prev_layout) = crate::store::load(&prev_name) {
                 if let Some(cmd) = prev_layout.on_leave.as_deref() {
-                    run_layout_hook("on_leave", &prev_layout.name, cmd, opts.dry_run, &mut report);
+                    run_layout_hook(
+                        "on_leave",
+                        &prev_layout.name,
+                        cmd,
+                        opts.dry_run,
+                        opts.quiet_dry_run,
+                        &mut report,
+                    );
                 }
             }
         }
@@ -2305,7 +2548,7 @@ fn restore_inner(
         };
         clamp_floating_effects(&mut effects, w, &live_monitors);
         let rules = exec_rules(&effects);
-        clean_exit.before_launch(w, opts.dry_run, report);
+        clean_exit.before_launch(w, opts.dry_run, opts.quiet_dry_run, report);
         let leader = handoff_leader(&candidates, &started, k);
         let mut leader_just_up = false;
         if let Some(j) = leader {
@@ -2698,7 +2941,7 @@ fn restore_inner(
     {
         for w in layout.windows.iter().filter(|w| !w.disabled) {
             if let Some(hint) = &w.launch.herdr {
-                crate::herdr::restore_panes(hint, opts.dry_run, report);
+                crate::herdr::restore_panes(hint, opts.dry_run, opts.quiet_dry_run, report);
             }
         }
     }
@@ -2707,7 +2950,14 @@ fn restore_inner(
     }
     if opts.run_hooks {
         if let Some(cmd) = layout.on_enter.as_deref() {
-            run_layout_hook("on_enter", &layout.name, cmd, opts.dry_run, report);
+            run_layout_hook(
+                "on_enter",
+                &layout.name,
+                cmd,
+                opts.dry_run,
+                opts.quiet_dry_run,
+                report,
+            );
         }
     }
     Ok(())
@@ -2899,7 +3149,13 @@ impl CleanExit {
         }
     }
 
-    fn before_launch(&mut self, w: &WindowEntry, dry_run: bool, report: &mut Report) {
+    fn before_launch(
+        &mut self,
+        w: &WindowEntry,
+        dry_run: bool,
+        quiet_dry_run: bool,
+        report: &mut Report,
+    ) {
         let Some(home) = &self.config_home else {
             return;
         };
@@ -2929,7 +3185,7 @@ impl CleanExit {
                     match o {
                         crate::profile::Outcome::Marked { prefs, was } => {
                             let prefs = prefs.display().to_string();
-                            if dry_run {
+                            if dry_run && !quiet_dry_run {
                                 println!("# mark {prefs} as cleanly exited (exit_type {was})");
                             }
                             report.profiles_marked.push((prefs, was));
@@ -6315,5 +6571,97 @@ mod tests {
         assert_eq!(part_exp.status, TransactionDisposition::PartiallyReconciled);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn first_empty_workspace_finds_lowest_gap_and_ignores_empty_shells() {
+        let ws = vec![
+            hypr::Workspace {
+                id: 1,
+                name: "1".into(),
+                windows: 2,
+                ..Default::default()
+            },
+            hypr::Workspace {
+                id: 2,
+                name: "2".into(),
+                windows: 0, // empty workspace shell -> reusable!
+                ..Default::default()
+            },
+            hypr::Workspace {
+                id: 3,
+                name: "3".into(),
+                windows: 1,
+                ..Default::default()
+            },
+        ];
+        assert_eq!(first_empty_workspace_id(&ws, &[]), 2);
+
+        // If a mapped client sits on WS 2 even though `workspaces` said 0, skip WS 2 -> pick 4.
+        let c2 = client("0x2", "foot", "foot", 2, "2");
+        assert_eq!(first_empty_workspace_id(&ws, &[c2]), 4);
+    }
+
+    #[test]
+    fn switch_preview_json_summarizes_counts_sanitizes_closing_apps_and_includes_busy() {
+        let layout = Layout {
+            schema: crate::model::SCHEMA,
+            name: "work".into(),
+            saved_at: chrono::Utc::now(),
+            monitors: vec![],
+            windows: vec![
+                entry("foot", "foot", 1, "1"),
+                entry("zed", "zed", 2, "2"),
+            ],
+            on_enter: None,
+            on_leave: None,
+        };
+        let mut c_chrome1 = client("0x2", "google-chrome", "google-chrome", 1, "1");
+        c_chrome1.title = "Secret Banking Portal".into();
+        let mut c_chrome2 = client("0x3", "google-chrome", "google-chrome", 2, "2");
+        c_chrome2.title = "Private Doc".into();
+        let mut c_pwa = client("0x4", "chrome-internal.example.internal__app_-Default", "chrome-internal.example.internal__app_-Default", 3, "3");
+        c_pwa.title = "Internal Secret Dashboard".into();
+        let live = vec![
+            client("0x1", "foot", "foot", 1, "1"),
+            c_chrome1,
+            c_chrome2,
+            c_pwa,
+            client("0x5", "folio", "folio", 4, "4"),
+        ];
+        let cfg = crate::config::Config::default();
+        let (to_close, _) = plan_switch_actions(&layout, &live, &cfg);
+        let busy = crate::busy::BusyReport {
+            enabled: true,
+            items: vec![crate::busy::BusyItem {
+                kind: crate::busy::BusyKind::RunningCommand,
+                source: "WS 3 · Foot".into(),
+                program: "cargo".into(),
+                detail: "cargo test --secret-token=xyz".into(),
+                pid: Some(42),
+            }],
+        };
+
+        let preview = build_switch_preview_json(&layout, &live, &to_close, &cfg, &busy);
+        assert_eq!(preview.keep_count, 1);
+        assert_eq!(preview.launch_count, 1);
+        assert_eq!(preview.close_count, 4);
+        assert_eq!(
+            preview.closing_apps,
+            vec!["Chrome ×2", "Web App", "Files"]
+        );
+        assert_eq!(preview.busy_count, 1);
+        assert_eq!(preview.busy_items[0].program, "cargo");
+
+        // Ensure JSON output leaks zero personal window titles, internal hostnames, or command args.
+        let report = Report {
+            switch_preview: Some(preview),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&report.to_json_report("work", true)).unwrap();
+        assert!(!json.contains("Secret Banking Portal"));
+        assert!(!json.contains("internal.example.internal"));
+        assert!(!json.contains("--secret-token=xyz"));
+        assert!(json.contains("\"switch_preview\""));
     }
 }

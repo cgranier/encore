@@ -177,8 +177,28 @@ switch_layout() {
 }
 
 save() {
+  local scope=${1:-}
+  if [[ -z $scope ]]; then
+    local pick
+    pick=$(omarchy-menu-select "Save layout" \
+      $'󰕮\tCurrent workspace\tSingle-WS template' \
+      $'󰍹\tFull session\tAll open workspaces') || exit 0
+    case "${pick%%$'\t'*}" in
+      "Current workspace") scope=ws ;;
+      "Full session") scope=full ;;
+      *) exit 0 ;;
+    esac
+  fi
+
+  local prompt="Save full session as"
+  local extra_args=()
+  if [[ $scope == ws || $scope == --ws ]]; then
+    prompt="Save workspace template as"
+    extra_args=(--ws active)
+  fi
+
   local name output
-  name=$(omarchy-menu-input "Save layout as") || exit 0
+  name=$(omarchy-menu-input "$prompt") || exit 0
   # Trim the ends; a space inside is refused below, not silently dropped.
   name=${name#"${name%%[![:space:]]*}"}
   name=${name%"${name##*[![:space:]]}"}
@@ -187,7 +207,7 @@ save() {
   if layout_exists "$name"; then
     [[ $(omarchy-menu-select "Replace $name?" "Replace" "Cancel") == "Replace" ]] || exit 0
   fi
-  if output=$("$ENCORE" save "$name" 2>&1); then
+  if output=$("$ENCORE" save "$name" "${extra_args[@]}" 2>&1); then
     notify "Saved $name" "$output"
   else
     die "Saving $name failed: $output"
@@ -261,7 +281,7 @@ case "${1:-}" in
     ;;
   save)
     require_menu_tools
-    save
+    save "${2:-}"
     ;;
   exit)
     safe_exit "${2:-}"

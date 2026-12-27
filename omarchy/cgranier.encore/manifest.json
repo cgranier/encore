@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "cgranier.encore",
   "name": "Encore",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "author": "Carlos Granier",
   "license": "MIT",
   "description": "Encore session indicator on the bar; hover for active layout and autosave details, click for quick switcher popup.",
@@ -24,6 +24,7 @@
       "menuCommand": "encore-menu",
       "uiCommand": "encore-ui",
       "clickBehavior": "popup",
+      "coloredIcon": false,
       "refreshIntervalSec": 15
     },
     "schema": [
@@ -31,6 +32,7 @@
       { "key": "menuCommand", "type": "string", "label": "Menu command", "defaultValue": "encore-menu", "description": "Shell command for the Omarchy layout menu." },
       { "key": "uiCommand", "type": "string", "label": "Window command", "defaultValue": "encore-ui", "description": "Shell command for right-click and Open Encore." },
       { "key": "clickBehavior", "type": "string", "label": "Left-click behavior", "defaultValue": "popup", "options": ["popup", "menu"], "description": "Open the bar popup card (`popup`) or run the menu picker (`menu`)." },
+      { "key": "coloredIcon", "type": "boolean", "label": "Colored bar icon", "defaultValue": false, "description": "Use the two-tone Encore brand colors on the bar instead of the monochrome bar theme color." },
       { "key": "refreshIntervalSec", "type": "integer", "label": "Re-read every (seconds)", "defaultValue": 15, "min": 5, "max": 300, "step": 1 }
     ]
   }
