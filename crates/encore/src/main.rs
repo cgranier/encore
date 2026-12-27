@@ -555,15 +555,23 @@ fn main() -> Result<()> {
 
 fn print_restore_report(name: &str, report: &restore::Report, dry_run: bool) {
     let verb = if dry_run { "would launch" } else { "launched" };
+    let pending_suffix = if report.unmapped.is_empty() {
+        String::new()
+    } else {
+        format!(" ({} still pending)", report.unmapped.len())
+    };
     if !report.closed.is_empty() {
         let close_verb = if dry_run { "would close" } else { "closed" };
         println!(
-            "{close_verb} {} window(s), {verb} {} window(s) from `{name}`",
+            "{close_verb} {} window(s), {verb} {} window(s) from `{name}`{pending_suffix}",
             report.closed.len(),
             report.launched.len()
         );
     } else {
-        println!("{verb} {} window(s) from `{name}`", report.launched.len());
+        println!(
+            "{verb} {} window(s) from `{name}`{pending_suffix}",
+            report.launched.len()
+        );
     }
     for label in &report.closed {
         let cv = if dry_run { "would close" } else { "closed" };
@@ -574,6 +582,9 @@ fn print_restore_report(name: &str, report: &restore::Report, dry_run: bool) {
     }
     for (label, ws) in &report.moved {
         println!("  moved {label} to workspace {ws}");
+    }
+    for (label, why) in &report.unmapped {
+        println!("  pending {label}: {why}");
     }
     for (ws, what) in &report.arranged {
         println!("  arranged {ws}: {what}");
@@ -971,6 +982,26 @@ fn watch(debounce: Duration) -> Result<()> {
         if !sleeping {
             w.event(now, &ev.name);
             mon_tracker.on_event(now, &ev.name);
+        }
+        if !sleeping
+            && !ending()
+            && guard::restore_status() != guard::RestoreStatus::Active
+            && restore::has_pending_restore()
+            && (ev.name == "openwindow" || ev.name.is_empty())
+        {
+            if let Some((layout_name, rep)) = restore::reconcile_pending_restore() {
+                if !rep.moved.is_empty()
+                    || !rep.arranged.is_empty()
+                    || !rep.not_arranged.is_empty()
+                {
+                    eprintln!(
+                        "encore: reconciled late arrival(s) for `{layout_name}` (moved {}, arranged {}, not_arranged {})",
+                        rep.moved.len(),
+                        rep.arranged.len(),
+                        rep.not_arranged.len()
+                    );
+                }
+            }
         }
         if !sleeping
             && preserve_modes

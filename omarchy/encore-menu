@@ -52,11 +52,12 @@ safe_exit() {
   local action=${1:-}
   local verb_cap verb_lower action_icon
   case "$action" in
-    logout)   verb_cap="Logout";   verb_lower="logout";   action_icon=$'\U000f0343' ;;
-    reboot)   verb_cap="Reboot";   verb_lower="reboot";   action_icon=$'\U000f0709' ;;
-    shutdown) verb_cap="Shutdown"; verb_lower="shutdown"; action_icon=$'\U000f0425' ;;
+    logout)   verb_cap="Logout";             verb_lower="logout";          action_icon=$'\U000f0343' ;;
+    reboot)   verb_cap="Reboot";             verb_lower="reboot";          action_icon=$'\U000f0709' ;;
+    firmware) verb_cap="Reboot to firmware"; verb_lower="firmware reboot"; action_icon=$'\U000f0709' ;;
+    shutdown) verb_cap="Shutdown";           verb_lower="shutdown";        action_icon=$'\U000f0425' ;;
     *)
-      echo "Usage: encore-menu exit <logout|reboot|shutdown>" >&2
+      echo "Usage: encore-menu exit <logout|reboot|firmware|shutdown>" >&2
       exit 2
       ;;
   esac

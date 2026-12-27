@@ -109,7 +109,7 @@ menu_path = sys.argv[1]
 with open(menu_path, "r", encoding="utf-8") as f:
     raw = f.read()
 
-encore_keys = {"encore", "system.logout", "system.reboot", "system.shutdown"}
+encore_keys = {"encore", "system.logout", "system.reboot", "system.firmware", "system.shutdown"}
 lines = raw.splitlines(keepends=True)
 kept = []
 removed = []
@@ -208,7 +208,7 @@ except Exception:
 if not isinstance(data, dict) or "encore" not in data:
     sys.exit(1)
 
-for key in ("system.logout", "system.reboot", "system.shutdown"):
+for key in ("system.logout", "system.reboot", "system.firmware", "system.shutdown"):
     entry = data.get(key)
     if isinstance(entry, dict) and "encore" in str(entry.get("action", "")):
         sys.exit(1)
@@ -281,6 +281,7 @@ if [[ ! -f "$MENU_FILE" ]]; then
   "encore": {"icon": "󰕮", "label": "Layouts", "description": "Restore or save an Encore session layout", "aliases": ["layouts"], "when": "command -v encore-menu >/dev/null && command -v encore >/dev/null", "action": "encore-menu"},
   "system.logout": {"icon": "󰍃", "label": "Logout", "action": "encore-menu exit logout"},
   "system.reboot": {"icon": "󰜉", "label": "Reboot", "alt": "system.firmware", "action": "encore-menu exit reboot"},
+  "system.firmware": {"icon": "󰜉", "label": "Firmware", "action": "encore-menu exit firmware"},
   "system.shutdown": {"icon": "󰐥", "label": "Shutdown", "action": "encore-menu exit shutdown"}
 }
 EOF
@@ -348,11 +349,13 @@ if add_power:
     desired.extend([
         ("system.logout", '{"icon": "󰍃", "label": "Logout", "action": "encore-menu exit logout"}'),
         ("system.reboot", '{"icon": "󰜉", "label": "Reboot", "alt": "system.firmware", "action": "encore-menu exit reboot"}'),
+        ("system.firmware", '{"icon": "󰜉", "label": "Firmware", "action": "encore-menu exit firmware"}'),
         ("system.shutdown", '{"icon": "󰐥", "label": "Shutdown", "action": "encore-menu exit shutdown"}'),
     ])
     legacy_upgrades = {
         "timeout 20 encore prepare-exit; omarchy-system logout": "encore-menu exit logout",
         "timeout 20 encore prepare-exit; omarchy-system reboot": "encore-menu exit reboot",
+        "timeout 20 encore prepare-exit; omarchy-system firmware": "encore-menu exit firmware",
         "timeout 20 encore prepare-exit; omarchy-system shutdown": "encore-menu exit shutdown",
     }
 

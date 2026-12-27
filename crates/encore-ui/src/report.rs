@@ -29,6 +29,7 @@ fn pairs(items: &[(String, String)]) -> Vec<String> {
 pub fn sections(r: &Report) -> Vec<Section> {
     let all = [
         ("Failed", Tone::Bad, pairs(&r.failed)),
+        ("Still waiting to map", Tone::Warn, pairs(&r.unmapped)),
         ("Closed", Tone::Plain, r.closed.clone()),
         ("Launched", Tone::Good, r.launched.clone()),
         ("Moved to their workspace", Tone::Plain, pairs(&r.moved)),
@@ -68,7 +69,11 @@ pub fn summary(name: &str, r: &Report) -> String {
             r.skipped.len()
         )
     };
-    for (n, what) in [(r.moved.len(), "moved"), (r.failed.len(), "failed")] {
+    for (n, what) in [
+        (r.moved.len(), "moved"),
+        (r.unmapped.len(), "pending"),
+        (r.failed.len(), "failed"),
+    ] {
         if n > 0 {
             text.push_str(&format!(", {what} {n}"));
         }

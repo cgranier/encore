@@ -106,6 +106,10 @@ pub struct Report {
     /// Entries that could not be launched, or were launched but could not be
     /// moved to their workspace afterwards, with the reason.
     pub failed: Vec<(String, String)>,
+    /// Launched/expected entries that had not mapped before `--fixup` timed
+    /// out. When `encore watch` is running, a bounded late-arrival transaction
+    /// reconciles them if they map shortly afterwards.
+    pub unmapped: Vec<(String, String)>,
     /// Windows that missed their exec rules (or were repositioned during a
     /// switch / monitor-profile reflow) and were moved afterwards, with the
     /// workspace they were moved to.
@@ -143,6 +147,9 @@ pub enum RestoreEvent {
 const FIXUP_POLL: Duration = Duration::from_millis(300);
 /// Pause before rebuilding the tiling, for windows that just mapped.
 const ARRANGE_SETTLE: Duration = Duration::from_millis(500);
+/// Bounded lifetime of a late-arrival reconciliation transaction persisted
+/// when `encore restore` finishes with windows that have not mapped yet.
+pub const PENDING_RESTORE_TTL: Duration = Duration::from_secs(90);
 /// Tries per workspace when the pointer moves between planning and running.
 const ARRANGE_ATTEMPTS: usize = 3;
 /// Pixels a tiled window may be off its saved geometry and still count as
@@ -1795,6 +1802,7 @@ fn restore_inner(
     // (the bar widget) right away rather than after the fix-up wait. Best
     // effort; a failed note must not stop the restore.
     if !opts.dry_run {
+        clear_pending_restore();
         if let Err(e) = crate::store::record_restored(&layout.name) {
             eprintln!(
                 "encore: recording `{}` as restored failed: {e:#}",
@@ -2152,7 +2160,7 @@ fn restore_inner(
     }
 
     if let (true, Some(before)) = (fixup_wanted, baseline) {
-        let resolved = fix_placement(
+        let outcome = fix_placement(
             layout,
             &launched,
             &skip_fixup,
@@ -2164,8 +2172,8 @@ fn restore_inner(
             on_progress,
             report,
         );
-        let arrange_list = arrange_entries(layout, &launched, &resolved);
-        assigned.extend(resolved);
+        let arrange_list = arrange_entries(layout, &launched, &outcome.resolved);
+        assigned.extend(outcome.resolved);
         for (ws, mon) in ensure_workspace_monitors(layout, &live_monitors) {
             report
                 .arranged
@@ -2182,6 +2190,21 @@ fn restore_inner(
             );
         }
         restore_groups(layout, &assigned, on_progress, report);
+        if !outcome.unresolved.is_empty() {
+            if let Some(instance) = crate::guard::hyprland_instance() {
+                let tx = PendingRestore {
+                    instance,
+                    expires_at: unix_now_secs().saturating_add(PENDING_RESTORE_TTL.as_secs()),
+                    layout: layout.clone(),
+                    unresolved: outcome.unresolved,
+                    assigned: assigned.clone(),
+                    seen_addresses: outcome.seen_addresses,
+                    arrange: opts.arrange,
+                    arrange_on_screen: opts.arrange_on_screen,
+                };
+                let _ = save_pending_restore(&tx);
+            }
+        }
     }
     if crate::config::Config::load()
         .map(|c| c.restore_herdr_sessions)
@@ -2452,6 +2475,301 @@ fn index_of(layout: &Layout, w: &WindowEntry) -> usize {
 /// other windows that its own session restore reopens, or an app's that it
 /// reopened by itself). Returns the window found for each entry, as (entry
 /// index, address).
+struct FixupOutcome {
+    resolved: Vec<(usize, String)>,
+    unresolved: Vec<usize>,
+    seen_addresses: Vec<String>,
+}
+
+/// Bounded, instance-scoped transaction persisted when `encore restore`
+/// finishes before every launched window has mapped. `encore watch` reads it on
+/// `openwindow` events to place and re-arrange affected workspaces once late
+/// arrivals map, without relaunching duplicates or overwriting manual user
+/// changes.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PendingRestore {
+    pub instance: String,
+    pub expires_at: u64,
+    pub layout: Layout,
+    pub unresolved: Vec<usize>,
+    pub assigned: Vec<(usize, String)>,
+    pub seen_addresses: Vec<String>,
+    pub arrange: bool,
+    pub arrange_on_screen: bool,
+}
+
+const PENDING_RESTORE_FILE: &str = "pending-restore.json";
+
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn pending_restore_path_in(dir: &std::path::Path) -> PathBuf {
+    dir.join(PENDING_RESTORE_FILE)
+}
+
+pub fn has_pending_restore() -> bool {
+    pending_restore_path_in(&crate::store::state_dir()).exists()
+}
+
+pub fn clear_pending_restore() {
+    let _ = fs::remove_file(pending_restore_path_in(&crate::store::state_dir()));
+}
+
+fn save_pending_restore(tx: &PendingRestore) -> Result<()> {
+    save_pending_restore_in(&crate::store::state_dir(), tx)
+}
+
+fn save_pending_restore_in(dir: &std::path::Path, tx: &PendingRestore) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    fs::create_dir_all(dir)?;
+    let path = pending_restore_path_in(dir);
+    let tmp = dir.join(format!("{PENDING_RESTORE_FILE}.tmp.{}", std::process::id()));
+    let bytes = serde_json::to_vec(tx)?;
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    f.write_all(&bytes)?;
+    f.sync_all()?;
+    drop(f);
+    fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+fn load_pending_restore_in(dir: &std::path::Path) -> Option<PendingRestore> {
+    let text = fs::read_to_string(pending_restore_path_in(dir)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// Whether `tx` is still active for `instance` at `now_secs`.
+pub fn pending_restore_active(
+    tx: &PendingRestore,
+    now_secs: u64,
+    instance: Option<&str>,
+) -> bool {
+    !tx.unresolved.is_empty()
+        && now_secs < tx.expires_at
+        && instance.is_some_and(|i| !i.is_empty() && i == tx.instance)
+}
+
+/// Whether a workspace affected by a late-arriving window is still safe and
+/// ready to re-arrange:
+/// 1. No remaining unresolved entries belong to this workspace.
+/// 2. Every previously assigned non-floating sibling on this workspace is still
+///    mapped on this workspace (so we do not override manual user closures or
+///    moves made after restore returned).
+fn workspace_ready_for_reconcile(
+    tx: &PendingRestore,
+    ws_id: i32,
+    ws_name: &str,
+    prev_assigned: &[(usize, String)],
+    live: &[Client],
+) -> bool {
+    let still_waiting = tx.unresolved.iter().any(|&idx| {
+        tx.layout
+            .windows
+            .get(idx)
+            .is_some_and(|w| !w.floating && !w.disabled && same_workspace(w, ws_id, ws_name))
+    });
+    if still_waiting {
+        return false;
+    }
+    for (idx, addr) in prev_assigned {
+        let Some(w) = tx.layout.windows.get(*idx) else {
+            continue;
+        };
+        if w.floating || w.disabled || !same_workspace(w, ws_id, ws_name) {
+            continue;
+        }
+        let still_there = live
+            .iter()
+            .any(|c| c.address == *addr && c.mapped && !c.floating && on_workspace(ws_id, ws_name, c));
+        if !still_there {
+            return false;
+        }
+    }
+    true
+}
+
+/// Inspect the persisted late-arrival transaction (if any) against live
+/// Hyprland windows. Moves any newly mapped pending windows to their saved
+/// workspace/state and re-arranges only the affected workspace(s) once their
+/// expected tiled set has arrived.
+///
+/// Clears the transaction file once all entries resolve, or once it expires or
+/// belongs to another Hyprland session.
+pub fn reconcile_pending_restore() -> Option<(String, Report)> {
+    if !has_pending_restore() {
+        return None;
+    }
+    let dir = crate::store::state_dir();
+    let mut tx = match load_pending_restore_in(&dir) {
+        Some(tx) => tx,
+        None => {
+            clear_pending_restore();
+            return None;
+        }
+    };
+    let instance = crate::guard::hyprland_instance();
+    if !pending_restore_active(&tx, unix_now_secs(), instance.as_deref()) {
+        clear_pending_restore();
+        return None;
+    }
+    let Ok(live) = hypr::clients() else {
+        return None;
+    };
+    let live_monitors = hypr::monitors().unwrap_or_default();
+    let connected: Option<Vec<String>> = (!live_monitors.is_empty())
+        .then(|| live_monitors.iter().map(|m| m.name.clone()).collect());
+
+    let mut seen: Vec<Client> = tx
+        .seen_addresses
+        .iter()
+        .map(|addr| Client {
+            address: addr.clone(),
+            ..Default::default()
+        })
+        .collect();
+    for (_, addr) in &tx.assigned {
+        if !seen.iter().any(|c| &c.address == addr) {
+            seen.push(Client {
+                address: addr.clone(),
+                ..Default::default()
+            });
+        }
+    }
+
+    let mut pending: Vec<Pending> = Vec::new();
+    for &entry in &tx.unresolved {
+        let Some(w) = tx.layout.windows.get(entry) else {
+            continue;
+        };
+        if let Ok(selector) = workspace_selector(w) {
+            pending.push(Pending {
+                entry,
+                label: label(w),
+                class: w.class.clone(),
+                initial_class: w.initial_class.clone(),
+                title: w.title.clone(),
+                workspace_id: w.workspace_id,
+                workspace_name: w.workspace_name.clone(),
+                selector,
+            });
+        }
+    }
+    if pending.is_empty() {
+        clear_pending_restore();
+        return None;
+    }
+
+    let placements = correspond_with_options(&pending, &seen, &live, false);
+    if placements.is_empty() {
+        return None;
+    }
+
+    let prev_assigned = tx.assigned.clone();
+    let mut report = Report::default();
+    let mut newly_resolved: Vec<usize> = Vec::new();
+    for p in placements {
+        match p {
+            Placement::InPlace {
+                pending: i,
+                address,
+            } => {
+                let entry = pending[i].entry;
+                tx.assigned.push((entry, address.clone()));
+                tx.seen_addresses.push(address);
+                newly_resolved.push(entry);
+            }
+            Placement::Move {
+                pending: i,
+                address,
+                workspace,
+            } => {
+                let entry = pending[i].entry;
+                let w = &tx.layout.windows[entry];
+                let mut effects =
+                    effects_for(w, &tx.layout.monitors, connected.as_deref()).unwrap_or_default();
+                clamp_floating_effects(&mut effects, w, &live_monitors);
+                let (size, pos, center) =
+                    floating_apply_args(w, &effects, &tx.layout.monitors, &live_monitors);
+                if hypr::apply_window_state(
+                    &address,
+                    &workspace,
+                    w.floating,
+                    size,
+                    pos,
+                    center,
+                    w.pinned,
+                    w.fullscreen,
+                )
+                .is_ok()
+                {
+                    tx.assigned.push((entry, address.clone()));
+                    tx.seen_addresses.push(address);
+                    report.moved.push((pending[i].label.clone(), workspace));
+                    newly_resolved.push(entry);
+                }
+            }
+        }
+    }
+    if newly_resolved.is_empty() {
+        return None;
+    }
+
+    tx.unresolved.retain(|idx| !newly_resolved.contains(idx));
+
+    if tx.arrange {
+        let fresh_live = hypr::clients().unwrap_or(live);
+        let mut affected_entries: Vec<&WindowEntry> = Vec::new();
+        for &idx in &newly_resolved {
+            let Some(w) = tx.layout.windows.get(idx) else {
+                continue;
+            };
+            if w.floating || w.disabled {
+                continue;
+            }
+            if workspace_ready_for_reconcile(
+                &tx,
+                w.workspace_id,
+                &w.workspace_name,
+                &prev_assigned,
+                &fresh_live,
+            ) {
+                affected_entries.push(w);
+            }
+        }
+        if !affected_entries.is_empty() {
+            let mut noop = |_| {};
+            arrange(
+                &tx.layout,
+                &affected_entries,
+                &tx.assigned,
+                tx.arrange_on_screen,
+                &mut noop,
+                &mut report,
+            );
+            restore_groups(&tx.layout, &tx.assigned, &mut noop, &mut report);
+        }
+    }
+
+    let layout_name = tx.layout.name.clone();
+    if tx.unresolved.is_empty() {
+        clear_pending_restore();
+    } else {
+        let _ = save_pending_restore_in(&dir, &tx);
+    }
+    Some((layout_name, report))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fix_placement(
     layout: &Layout,
@@ -2464,7 +2782,7 @@ fn fix_placement(
     waiter: Option<&mut WindowWaiter>,
     on_progress: &mut impl FnMut(RestoreEvent),
     report: &mut Report,
-) -> Vec<(usize, String)> {
+) -> FixupOutcome {
     let launched_pids: HashSet<i32> = launched.iter().map(|w| w.pid).filter(|p| *p > 0).collect();
     let mut pending: Vec<Pending> = Vec::new();
     let expected = launched
@@ -2496,7 +2814,11 @@ fn fix_placement(
         }
     }
     if pending.is_empty() {
-        return Vec::new();
+        return FixupOutcome {
+            resolved: Vec::new(),
+            unresolved: Vec::new(),
+            seen_addresses: before.into_iter().map(|c| c.address).collect(),
+        };
     }
     on_progress(RestoreEvent::Fixup {
         pending: pending.len(),
@@ -2604,12 +2926,28 @@ fn fix_placement(
         let mut k = keep.iter();
         errors.retain(|_| *k.next().unwrap());
     }
+    let mut unresolved = Vec::new();
     for (p, e) in pending.iter().zip(errors) {
         if let Some(e) = e {
             report.failed.push((p.label.clone(), e));
+        } else {
+            unresolved.push(p.entry);
+            report.unmapped.push((
+                p.label.clone(),
+                format!(
+                    "did not map within {}s (will reconcile if it maps within {}s)",
+                    timeout.as_secs(),
+                    PENDING_RESTORE_TTL.as_secs()
+                ),
+            ));
         }
     }
-    resolved
+    let seen_addresses = seen.into_iter().map(|c| c.address).collect();
+    FixupOutcome {
+        resolved,
+        unresolved,
+        seen_addresses,
+    }
 }
 
 fn same_workspace(w: &WindowEntry, id: i32, name: &str) -> bool {
@@ -2856,6 +3194,13 @@ fn arrange_workspace(
             ));
         }
         if pairs.len() < 2 {
+            if saved.len() > pairs.len() {
+                return Err(format!(
+                    "only {} of {} tiled window(s) mapped so far; waiting for late arrival",
+                    pairs.len(),
+                    saved.len()
+                ));
+            }
             return Ok((
                 format!("{} tiled window(s), nothing to arrange", pairs.len()),
                 Vec::new(),
@@ -4793,5 +5138,80 @@ mod tests {
         // Live window still at the old global y=120 DOES differ from the shifted monitor target.
         c.at = [210, 120];
         assert!(floating_geometry_differs(&w, &c, &[saved_mon], &[live_mon]));
+    }
+
+    #[test]
+    fn pending_restore_transaction_round_trips_validates_ttl_and_checks_user_edits() {
+        let dir = std::env::temp_dir().join(format!(
+            "encore-pending-tx-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut calc = entry("org.gnome.Calculator", "Calculator", 91, "91");
+        calc.at = [14, 48];
+        calc.size = [1259, 1018];
+        let mut editor = entry("org.gnome.TextEditor", "Text Editor", 91, "91");
+        editor.at = [1287, 48];
+        editor.size = [1259, 1018];
+        let layout = Layout {
+            schema: crate::model::SCHEMA,
+            name: "tiled-pair".into(),
+            saved_at: chrono::Utc::now(),
+            monitors: Vec::new(),
+            windows: vec![calc, editor],
+            on_enter: None,
+            on_leave: None,
+        };
+        let tx = PendingRestore {
+            instance: "sig-a".into(),
+            expires_at: 1090,
+            layout,
+            unresolved: vec![0],
+            assigned: vec![(1, "0xeditor".into())],
+            seen_addresses: vec!["0xeditor".into()],
+            arrange: true,
+            arrange_on_screen: true,
+        };
+        save_pending_restore_in(&dir, &tx).unwrap();
+        let loaded = load_pending_restore_in(&dir).unwrap();
+        assert!(pending_restore_active(&loaded, 1050, Some("sig-a")));
+        assert!(!pending_restore_active(&loaded, 1090, Some("sig-a")));
+        assert!(!pending_restore_active(&loaded, 1050, Some("sig-other")));
+        assert!(!pending_restore_active(&loaded, 1050, None));
+
+        let prev_assigned = loaded.assigned.clone();
+        let editor_live = client("0xeditor", "org.gnome.TextEditor", "Text Editor", 91, "91");
+        let calc_live = client("0xcalc", "org.gnome.Calculator", "Calculator", 91, "91");
+        // Still waiting on unresolved entry 0 -> not ready yet.
+        assert!(!workspace_ready_for_reconcile(
+            &loaded,
+            91,
+            "91",
+            &prev_assigned,
+            &[editor_live.clone()]
+        ));
+
+        // Once entry 0 maps and is removed from `unresolved`, workspace 91 is ready.
+        let mut resolved_tx = loaded.clone();
+        resolved_tx.unresolved.clear();
+        resolved_tx.assigned.push((0, "0xcalc".into()));
+        assert!(workspace_ready_for_reconcile(
+            &resolved_tx,
+            91,
+            "91",
+            &prev_assigned,
+            &[editor_live, calc_live.clone()]
+        ));
+
+        // If the user already closed/moved the earlier window off WS 91, do NOT overwrite their workspace.
+        assert!(!workspace_ready_for_reconcile(
+            &resolved_tx,
+            91,
+            "91",
+            &prev_assigned,
+            &[calc_live]
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
