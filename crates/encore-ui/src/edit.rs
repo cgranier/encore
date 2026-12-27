@@ -102,7 +102,7 @@ impl Draft {
         let Some(w) = self.edited.windows.get_mut(i) else {
             return false;
         };
-        if w.workspace_id < 0 {
+        if w.workspace_id <= 0 {
             return false;
         }
         let next = (w.workspace_id + delta).max(1);
@@ -704,5 +704,17 @@ mod tests {
             "scrolling columns should keep ~half-screen width, got {:?}",
             sd.edited.windows.iter().map(|w| w.size[0]).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn shift_workspace_ignores_special_workspace_with_zero_id() {
+        let mut l = layout("spec");
+        l.windows[0].workspace_id = 0;
+        l.windows[0].workspace_name = "special:minimized".into();
+        let mut d = Draft::new(l);
+        assert!(!d.shift_workspace(0, 1));
+        assert!(!d.shift_workspace(0, -1));
+        assert_eq!(d.edited.windows[0].workspace_id, 0);
+        assert_eq!(d.edited.windows[0].workspace_name, "special:minimized");
     }
 }

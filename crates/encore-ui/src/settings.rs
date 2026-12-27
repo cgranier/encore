@@ -54,6 +54,7 @@ impl Manager {
 
         let tab_btn = |tab: SettingsTab,
                        id: &'static str,
+                       icon: &'static str,
                        label: &'static str,
                        badge: Option<(String, Rgba)>,
                        cx: &mut Context<Self>| {
@@ -61,14 +62,15 @@ impl Manager {
             div()
                 .id(id)
                 .flex_1()
-                .px_3()
+                .min_w(px(110.))
+                .px_2()
                 .py_2()
                 .rounded_md()
                 .cursor_pointer()
                 .flex()
                 .items_center()
                 .justify_center()
-                .gap_2()
+                .gap(px(6.))
                 .bg(if active {
                     t.tint(t.accent, 0.20)
                 } else {
@@ -92,7 +94,8 @@ impl Manager {
                     }
                     cx.notify();
                 }))
-                .child(label)
+                .child(div().flex_shrink_0().child(icon))
+                .child(div().min_w_0().truncate().text_ellipsis().child(label))
                 .when_some(badge, |d, (text, color)| {
                     d.child(tinted_pill(text, color, t))
                 })
@@ -124,6 +127,7 @@ impl Manager {
             .child(
                 div()
                     .w_full()
+                    .min_w_0()
                     .p_4()
                     .flex()
                     .flex_col()
@@ -134,6 +138,7 @@ impl Manager {
                             .w_full()
                             .min_w_0()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap_2()
                             .child(
@@ -237,34 +242,40 @@ impl Manager {
                     .child(
                         div()
                             .w_full()
+                            .min_w_0()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap_2()
                             .child(tab_btn(
                                 SettingsTab::Health,
                                 "tab-health",
-                                "󰓙  Health & Updates",
+                                "󰓙",
+                                "Health & Updates",
                                 health_badge,
                                 cx,
                             ))
                             .child(tab_btn(
                                 SettingsTab::Behavior,
                                 "tab-behavior",
-                                "⚡ Behavior",
+                                "⚡",
+                                "Behavior",
                                 None,
                                 cx,
                             ))
                             .child(tab_btn(
                                 SettingsTab::Apps,
                                 "tab-apps",
-                                "󰣆  Apps & Safety",
+                                "󰣆",
+                                "Apps & Safety",
                                 None,
                                 cx,
                             ))
                             .child(tab_btn(
                                 SettingsTab::Advanced,
                                 "tab-advanced",
-                                "⚙  Advanced",
+                                "⚙",
+                                "Advanced",
                                 None,
                                 cx,
                             )),
@@ -868,6 +879,7 @@ impl Manager {
                                             div()
                                                 .min_w_0()
                                                 .truncate()
+                                                .text_ellipsis()
                                                 .font_family("monospace")
                                                 .text_xs()
                                                 .text_color(t.fg_dim)
@@ -1119,6 +1131,7 @@ impl Manager {
                             .w_full()
                             .min_w_0()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap_2()
                             .child(
@@ -1264,6 +1277,7 @@ impl Manager {
                         .w_full()
                         .min_w_0()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .gap_2()
                         .child(

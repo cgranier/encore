@@ -69,9 +69,10 @@ pub fn bind_keys(cx: &mut App) {
     ]);
 }
 
-/// Emitted on Enter and Escape.
+/// Emitted on content change, Enter, and Escape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputEvent {
+    Change,
     Submit,
     Cancel,
 }
@@ -473,6 +474,7 @@ impl EntityInputHandler for TextInput {
                 .into();
         self.selected_range = range.start + new_text.len()..range.start + new_text.len();
         self.marked_range.take();
+        cx.emit(InputEvent::Change);
         cx.notify();
     }
 
@@ -500,6 +502,7 @@ impl EntityInputHandler for TextInput {
             .map(|r| self.range_from_utf16(r))
             .map(|r| r.start + range.start..r.end + range.start)
             .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
+        cx.emit(InputEvent::Change);
         cx.notify();
     }
 

@@ -57,6 +57,84 @@ pub fn read_source() -> Option<String> {
     std::fs::read_to_string(colors_file()).ok()
 }
 
+fn srgb_channel(c: f32) -> f32 {
+    if c <= 0.03928 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn rel_luminance(c: Rgba) -> f32 {
+    0.2126 * srgb_channel(c.r) + 0.7152 * srgb_channel(c.g) + 0.0722 * srgb_channel(c.b)
+}
+
+/// WCAG 2.1 contrast ratio between two opaque colors (1.0 ..= 21.0).
+pub fn contrast_ratio(a: Rgba, b: Rgba) -> f32 {
+    let la = rel_luminance(a);
+    let lb = rel_luminance(b);
+    let (hi, lo) = if la > lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+fn blend_opaque(a: Rgba, b: Rgba, t: f32) -> Rgba {
+    let t = t.clamp(0.0, 1.0);
+    Rgba {
+        r: a.r + (b.r - a.r) * t,
+        g: a.g + (b.g - a.g) * t,
+        b: a.b + (b.b - a.b) * t,
+        a: 1.0,
+    }
+}
+
+/// Lift `fg_dim` along the theme's foreground ramp (falling back to black/white
+/// if even `fg`/`fg_bright` are low-contrast) until it meets `min_ratio`
+/// against every card/panel surface AND a `0.16`-tinted pill over `bg_dark`.
+fn ensure_dim_contrast(
+    fg_dim: Rgba,
+    fg: Rgba,
+    fg_bright: Rgba,
+    bg: Rgba,
+    bg_dark: Rgba,
+    bg_light: Rgba,
+    min_ratio: f32,
+) -> Rgba {
+    let worst = |c: Rgba| -> f32 {
+        let pill_bg = blend_opaque(bg_dark, c, 0.16);
+        contrast_ratio(c, bg)
+            .min(contrast_ratio(c, bg_dark))
+            .min(contrast_ratio(c, bg_light))
+            .min(contrast_ratio(c, pill_bg))
+    };
+    if worst(fg_dim) >= min_ratio {
+        return fg_dim;
+    }
+    let avg_bg_lum = (rel_luminance(bg) + rel_luminance(bg_dark)) * 0.5;
+    let fallback_pole = if avg_bg_lum > 0.45 {
+        rgb(0x111111)
+    } else {
+        rgb(0xf2f2f2)
+    };
+    // Try blending toward `fg`, then `fg_bright`, then a high-contrast pole.
+    for target in [fg, fg_bright, fallback_pole] {
+        if worst(target) < min_ratio {
+            continue;
+        }
+        let mut lo = 0.0f32;
+        let mut hi = 1.0f32;
+        for _ in 0..16 {
+            let mid = (lo + hi) * 0.5;
+            if worst(blend_opaque(fg_dim, target, mid)) >= min_ratio {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        return blend_opaque(fg_dim, target, hi);
+    }
+    fallback_pole
+}
+
 impl Theme {
     /// Tokyo Night, the colors used without a theme file.
     pub fn fallback() -> Self {
@@ -83,13 +161,20 @@ impl Theme {
                 .and_then(hex)
                 .unwrap_or(rgb(fallback))
         };
+        let bg = get("background", 0x1a1b26);
+        let bg_dark = get("dark_background", 0x13141c);
+        let bg_light = get("lighter_background", 0x24283b);
+        let fg = get("foreground", 0xa9b1d6);
+        let fg_bright = get("bright_foreground", 0xc0caf5);
+        let raw_dim = get("dark_foreground", 0x565f89);
+        let fg_dim = ensure_dim_contrast(raw_dim, fg, fg_bright, bg, bg_dark, bg_light, 4.6);
         Self {
-            bg: get("background", 0x1a1b26),
-            bg_dark: get("dark_background", 0x13141c),
-            bg_light: get("lighter_background", 0x24283b),
-            fg: get("foreground", 0xa9b1d6),
-            fg_dim: get("dark_foreground", 0x565f89),
-            fg_bright: get("bright_foreground", 0xc0caf5),
+            bg,
+            bg_dark,
+            bg_light,
+            fg,
+            fg_dim,
+            fg_bright,
             accent: get("accent", 0x7aa2f7),
             muted: get("muted", 0x414868),
             selection: get("selection", 0x292e42),
@@ -174,5 +259,37 @@ mod tests {
         assert_eq!(w.check(None).unwrap().accent, rgb(0x7aa2f7));
         assert!(w.check(None).is_none());
         assert_eq!(w.check(a).unwrap().accent, rgb(0x112233));
+    }
+
+    #[test]
+    fn dim_text_meets_wcag_aa_across_dark_and_light_themes() {
+        let cases = [
+            // Default Tokyo Night (dark_foreground #565f89 was ~2.8:1 on #24283b)
+            "",
+            // White theme where dark_foreground == background (1:1 before fix)
+            "background = \"#ffffff\"\ndark_background = \"#f5f5f5\"\nlighter_background = \"#ececec\"\nforeground = \"#1f2328\"\nbright_foreground = \"#000000\"\ndark_foreground = \"#ffffff\"\n",
+            // Light theme with faint grey dark_foreground
+            "background = \"#f6f8fa\"\ndark_background = \"#eaeef2\"\nlighter_background = \"#ffffff\"\nforeground = \"#24292f\"\nbright_foreground = \"#000000\"\ndark_foreground = \"#afb8c1\"\n",
+            // Gruvbox dark with very muted dark_foreground
+            "background = \"#282828\"\ndark_background = \"#1d2021\"\nlighter_background = \"#3c3836\"\nforeground = \"#ebdbb2\"\nbright_foreground = \"#fbf1c7\"\ndark_foreground = \"#665c54\"\n",
+        ];
+        for src in cases {
+            let t = Theme::from_source(Some(src)).unwrap();
+            assert!(
+                contrast_ratio(t.fg_dim, t.bg) >= 4.5,
+                "fg_dim vs bg failed contrast: {}",
+                contrast_ratio(t.fg_dim, t.bg)
+            );
+            assert!(
+                contrast_ratio(t.fg_dim, t.bg_dark) >= 4.5,
+                "fg_dim vs bg_dark failed contrast: {}",
+                contrast_ratio(t.fg_dim, t.bg_dark)
+            );
+            assert!(
+                contrast_ratio(t.fg_dim, t.bg_light) >= 4.5,
+                "fg_dim vs bg_light failed contrast: {}",
+                contrast_ratio(t.fg_dim, t.bg_light)
+            );
+        }
     }
 }

@@ -132,7 +132,11 @@ BarWidget {
     var now = new Date()
     var pad = function(n) { return n < 10 ? "0" + n : String(n) }
     var today = now.getFullYear() + "-" + pad(now.getMonth() + 1) + "-" + pad(now.getDate())
-    return (m[1] + "-" + m[2] + "-" + m[3] === today) ? m[4] : m[0]
+    if (m[1] + "-" + m[2] + "-" + m[3] === today) return m[4]
+    var months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    var mon = months[Math.max(0, Math.min(11, parseInt(m[2], 10) - 1))]
+    var day = parseInt(m[3], 10)
+    return mon + " " + day + ", " + m[4]
   }
 
   function formatWindows(n) {
@@ -250,8 +254,9 @@ BarWidget {
     root.hasSkipped = skipped
     root.previousWindows = prevWin
     root.previousTime = prevTime
-    // Show user-saved layouts first, then `last`, capped for compact display.
-    root.layoutEntries = savedRows.concat(autoRows).slice(0, 12)
+    // Keep user-saved layouts first and ALWAYS include `last` (`autoRows`) so
+    // having 12+ named layouts never pushes `last` out of the popup.
+    root.layoutEntries = savedRows.slice(0, 40).concat(autoRows)
     root.backupEntries = backupRows.slice(0, 6)
   }
 
@@ -466,7 +471,7 @@ BarWidget {
     bar: root.bar
     owner: root
     open: root.popupOpen
-    contentWidth: popup.fittedContentWidth(Style.space(300))
+    contentWidth: popup.fittedContentWidth(Style.space(320))
     contentHeight: popup.fittedContentHeight(column.implicitHeight)
 
     Column {
@@ -493,12 +498,18 @@ BarWidget {
             return
           }
           if (event.key === Qt.Key_Down || (!root.filtering && event.key === Qt.Key_J)) {
-            if (items.length > 0) root.selectedIndex = (root.selectedIndex + 1) % items.length
+            if (items.length > 0) {
+              root.selectedIndex = (root.selectedIndex + 1) % items.length
+              listFlick.ensureSelectedVisible()
+            }
             event.accepted = true
             return
           }
           if (event.key === Qt.Key_Up || (!root.filtering && event.key === Qt.Key_K)) {
-            if (items.length > 0) root.selectedIndex = (root.selectedIndex - 1 + items.length) % items.length
+            if (items.length > 0) {
+              root.selectedIndex = (root.selectedIndex - 1 + items.length) % items.length
+              listFlick.ensureSelectedVisible()
+            }
             event.accepted = true
             return
           }
@@ -829,13 +840,55 @@ BarWidget {
         }
       }
 
+      // Scrollable quick-switch layout list + collapsible backups so long lists
+      // and open banners never push the action buttons or version footer off screen.
+      Flickable {
+        id: listFlick
+        visible: root.layoutEntries.length > 0 || root.backupEntries.length > 0
+        width: parent.width
+        height: Math.min(listContent.implicitHeight, Style.space(320))
+        contentWidth: width
+        contentHeight: listContent.implicitHeight
+        clip: true
+        boundsBehavior: Flickable.StopAtBounds
+        interactive: contentHeight > height
+
+        function ensureSelectedVisible() {
+          if (contentHeight <= height) return
+          var item = layoutRepeater.itemAt(root.selectedIndex)
+          if (!item) return
+          var top = item.y
+          var bottom = item.y + item.height
+          if (top < contentY) contentY = top
+          else if (bottom > contentY + height) contentY = Math.min(contentHeight - height, bottom - height)
+        }
+
+        Column {
+          id: listContent
+          width: listFlick.width
+          spacing: Style.space(4)
+
       // Quick-switch layout list
       Column {
         visible: root.layoutEntries.length > 0
         width: parent.width
         spacing: Style.space(2)
 
+        Text {
+          visible: root.filterText !== "" && root.filteredEntries().length === 0
+          width: parent.width
+          topPadding: Style.space(8)
+          bottomPadding: Style.space(8)
+          horizontalAlignment: Text.AlignHCenter
+          textFormat: Text.PlainText
+          text: strings.t("filter.empty")
+          color: Qt.alpha(Commons.Color.popups.text, 0.65)
+          font.family: Style.font.family
+          font.pixelSize: Style.font.caption
+        }
+
         Repeater {
+          id: layoutRepeater
           model: root.filteredEntries()
 
           Rectangle {
@@ -1078,6 +1131,8 @@ BarWidget {
               onClicked: root.runRestore(modelData.name)
             }
           }
+        }
+      }
         }
       }
 

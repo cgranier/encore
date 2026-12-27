@@ -20,7 +20,7 @@ use encore::{capture, guard, new_window, restore, store};
 use gpui::{
     actions, div, img, prelude::*, px, size, AnyElement, App, Application, Bounds, ClickEvent,
     Context, ElementId, Entity, FocusHandle, Focusable, FontWeight, KeyBinding, ObjectFit, Rgba,
-    SharedString, Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    ScrollHandle, SharedString, Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::mpsc;
@@ -64,6 +64,91 @@ fn bind_manager_keys(cx: &mut App) {
         KeyBinding::new("escape", EscapeAction, c),
         KeyBinding::new("ctrl-enter", RestoreAction, c),
     ]);
+}
+
+/// Stable workspace grouping key that distinguishes Hyprland 0.57 special
+/// workspaces (which arrive with `id == 0` and distinct `special:<name>` names)
+/// from ordinary numbered workspaces (`id > 0`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct WsKey {
+    id: i32,
+    name: String,
+}
+
+impl WsKey {
+    fn from_window(w: &WindowEntry) -> Self {
+        if w.workspace_id > 0 {
+            Self {
+                id: w.workspace_id,
+                name: String::new(),
+            }
+        } else {
+            Self {
+                id: w.workspace_id,
+                name: w.workspace_name.trim().to_string(),
+            }
+        }
+    }
+
+    fn sort_rank(&self) -> (u8, i32, &str) {
+        if self.id > 0 {
+            (0, self.id, "")
+        } else if is_special_ws(self.id, &self.name) {
+            (2, self.id, self.name.as_str())
+        } else {
+            (1, self.id, self.name.as_str())
+        }
+    }
+}
+
+impl Ord for WsKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.sort_rank().cmp(&other.sort_rank())
+    }
+}
+
+impl PartialOrd for WsKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn is_auto_kind(name: &str) -> bool {
+    edit::auto_layout(name).is_some() || name == "last-skipped"
+}
+
+fn is_special_ws(id: i32, name: &str) -> bool {
+    (-99..=-2).contains(&id) || (id == 0 && encore::capture::is_special_workspace(name.trim()))
+}
+
+fn special_ws_label(name: &str) -> String {
+    let trimmed = name.trim();
+    let stripped = trimmed.strip_prefix("special:").unwrap_or(trimmed).trim();
+    if stripped.is_empty() {
+        "special".to_string()
+    } else {
+        stripped.to_string()
+    }
+}
+
+fn ws_short_label(id: i32, name: &str) -> String {
+    if is_special_ws(id, name) {
+        format!("S:{}", special_ws_label(name))
+    } else if id <= 0 && !name.trim().is_empty() {
+        name.trim().to_string()
+    } else {
+        format!("WS {id}")
+    }
+}
+
+fn ws_header_label(id: i32, name: &str) -> String {
+    if is_special_ws(id, name) {
+        format!("SPECIAL · {}", special_ws_label(name))
+    } else if id <= 0 && !name.trim().is_empty() {
+        format!("NAMED · {}", name.trim())
+    } else {
+        format!("WORKSPACE {id}")
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -152,7 +237,8 @@ struct Manager {
     layouts: Vec<Layout>,
     selected: usize,
     /// Optional workspace filter toggled by clicking a card in the Hero strip.
-    selected_workspace: Option<i32>,
+    selected_workspace: Option<WsKey>,
+    sidebar_scroll: ScrollHandle,
     active_restored: Option<String>,
     watcher_running: bool,
     live_clients: Vec<Client>,
@@ -205,6 +291,7 @@ impl Manager {
             &input,
             window,
             |this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => this.on_input_changed(cx),
                 InputEvent::Submit => this.submit_input(window, cx),
                 InputEvent::Cancel => this.cancel_edit(window, cx),
             },
@@ -221,6 +308,7 @@ impl Manager {
             layouts: Vec::new(),
             selected: 0,
             selected_workspace: None,
+            sidebar_scroll: ScrollHandle::new(),
             active_restored: None,
             watcher_running: false,
             live_clients: Vec::new(),
@@ -341,12 +429,123 @@ impl Manager {
         self.status_ok = ok;
     }
 
+    fn layout_matches_filter(l: &Layout, query_lower: &str) -> bool {
+        query_lower.is_empty()
+            || l.name.to_ascii_lowercase().contains(query_lower)
+            || l.windows.iter().any(|w| {
+                w.class.to_ascii_lowercase().contains(query_lower)
+                    || w.title.to_ascii_lowercase().contains(query_lower)
+            })
+    }
+
+    /// Layout indices in the exact visual order rendered in the sidebar
+    /// (Saved → Monitor Profiles → Autosave & Backups), filtered by `filter_query`.
+    fn visible_layout_indices(&self) -> Vec<usize> {
+        let query = self.filter_query.trim().to_ascii_lowercase();
+        let matching: Vec<(usize, &Layout)> = self
+            .layouts
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| Self::layout_matches_filter(l, &query))
+            .collect();
+        let mut out = Vec::with_capacity(matching.len());
+        for &(i, l) in &matching {
+            if !is_auto_kind(&l.name) && !store::is_profile_layout(&l.name) {
+                out.push(i);
+            }
+        }
+        for &(i, l) in &matching {
+            if store::is_profile_layout(&l.name) {
+                out.push(i);
+            }
+        }
+        for &(i, l) in &matching {
+            if is_auto_kind(&l.name) && !store::is_profile_layout(&l.name) {
+                out.push(i);
+            }
+        }
+        out
+    }
+
+    /// Currently selected layout index if visible under the active filter.
+    /// Returns `None` when the filter hides all layouts (or the selected one),
+    /// ensuring Delete, Rename, Switch, and Restore never act on a hidden layout.
+    fn visible_selected(&self) -> Option<usize> {
+        if self.selected >= self.layouts.len() {
+            return None;
+        }
+        let query = self.filter_query.trim().to_ascii_lowercase();
+        if query.is_empty() {
+            Some(self.selected)
+        } else if Self::layout_matches_filter(&self.layouts[self.selected], &query) {
+            Some(self.selected)
+        } else {
+            None
+        }
+    }
+
+    /// Keep `self.selected` pointing at a visible layout whenever a filter
+    /// changes and at least one layout matches.
+    fn sync_selection_to_filter(&mut self) {
+        let visible = self.visible_layout_indices();
+        if !visible.is_empty() && !visible.contains(&self.selected) {
+            self.selected = visible[0];
+            self.selected_workspace = None;
+            self.highlighted = None;
+        }
+    }
+
+    /// Direct child index inside the `#layout-list` scroll container for layout
+    /// `target`, accounting for section header children.
+    fn sidebar_child_index(&self, target: usize) -> Option<usize> {
+        let query = self.filter_query.trim().to_ascii_lowercase();
+        let matching: Vec<(usize, &Layout)> = self
+            .layouts
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| Self::layout_matches_filter(l, &query))
+            .collect();
+        let mut child_idx = 0usize;
+        let sections: [Vec<usize>; 3] = [
+            matching
+                .iter()
+                .filter(|(_, l)| !is_auto_kind(&l.name) && !store::is_profile_layout(&l.name))
+                .map(|(i, _)| *i)
+                .collect(),
+            matching
+                .iter()
+                .filter(|(_, l)| store::is_profile_layout(&l.name))
+                .map(|(i, _)| *i)
+                .collect(),
+            matching
+                .iter()
+                .filter(|(_, l)| is_auto_kind(&l.name) && !store::is_profile_layout(&l.name))
+                .map(|(i, _)| *i)
+                .collect(),
+        ];
+        for sec in sections {
+            if sec.is_empty() {
+                continue;
+            }
+            child_idx += 1; // section header child
+            for idx in sec {
+                if idx == target {
+                    return Some(child_idx);
+                }
+                child_idx += 1;
+            }
+        }
+        None
+    }
+
     fn selected_name(&self) -> Option<String> {
-        self.layouts.get(self.selected).map(|l| l.name.clone())
+        let i = self.visible_selected()?;
+        self.layouts.get(i).map(|l| l.name.clone())
     }
 
     fn current(&self) -> Option<&Layout> {
-        let l = self.layouts.get(self.selected)?;
+        let i = self.visible_selected()?;
+        let l = self.layouts.get(i)?;
         Some(self.drafts.get(&l.name).map_or(l, |d| &d.edited))
     }
 
@@ -363,7 +562,8 @@ impl Manager {
     }
 
     fn draft_mut(&mut self) -> Option<&mut Draft> {
-        let l = self.layouts.get(self.selected)?;
+        let i = self.visible_selected()?;
+        let l = self.layouts.get(i)?;
         if edit::auto_layout(&l.name).is_some() {
             return None;
         }
@@ -466,6 +666,9 @@ impl Manager {
         }
         self.view = ViewMode::Layouts;
         self.selected = i;
+        if let Some(child_idx) = self.sidebar_child_index(i) {
+            self.sidebar_scroll.scroll_to_item(child_idx);
+        }
         cx.notify();
     }
 
@@ -590,8 +793,8 @@ impl Manager {
         cx.notify();
     }
 
-    fn toggle_workspace_filter(&mut self, ws: i32, cx: &mut Context<Self>) {
-        if self.selected_workspace == Some(ws) {
+    fn toggle_workspace_filter(&mut self, ws: WsKey, cx: &mut Context<Self>) {
+        if self.selected_workspace.as_ref() == Some(&ws) {
             self.selected_workspace = None;
         } else {
             self.selected_workspace = Some(ws);
@@ -689,7 +892,7 @@ impl Manager {
         cx.notify();
     }
 
-    fn select_minimap_window(&mut self, ws: i32, i: usize, cx: &mut Context<Self>) {
+    fn select_minimap_window(&mut self, ws: WsKey, i: usize, cx: &mut Context<Self>) {
         if let Some(name) = self.selected_name() {
             let key = (name, i);
             if self.highlighted.as_ref() == Some(&key) {
@@ -795,6 +998,17 @@ impl Manager {
         cx.notify();
     }
 
+    fn on_input_changed(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.editing, Some(Editing::Filter)) {
+            let text = self.input.read(cx).text().trim().to_string();
+            if self.filter_query != text {
+                self.filter_query = text;
+                self.sync_selection_to_filter();
+                cx.notify();
+            }
+        }
+    }
+
     fn submit_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.input.read(cx).text().to_string();
         match self.editing.clone() {
@@ -820,6 +1034,7 @@ impl Manager {
             Some(Editing::SaveAs) => self.save_snapshot_named(&text, window, cx),
             Some(Editing::Filter) => {
                 self.filter_query = text.trim().to_string();
+                self.sync_selection_to_filter();
                 self.close_editor(window, cx);
             }
             Some(Editing::ConfigAdd(list)) => {
@@ -1191,6 +1406,10 @@ impl Manager {
     }
 
     fn cancel_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.editing, Some(Editing::Filter)) {
+            self.filter_query.clear();
+            self.sync_selection_to_filter();
+        }
         self.close_editor(window, cx);
     }
 
@@ -1582,15 +1801,29 @@ impl Manager {
     // ---- keyboard action handlers -------------------------------------------
 
     fn on_select_prev(&mut self, _: &SelectPrev, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.layouts.is_empty() && self.selected > 0 {
-            self.select(self.selected - 1, window, cx);
+        let visible = self.visible_layout_indices();
+        if visible.is_empty() {
+            return;
         }
+        let next = match visible.iter().position(|&i| i == self.selected) {
+            Some(pos) if pos > 0 => visible[pos - 1],
+            Some(_) => return,
+            None => visible[0],
+        };
+        self.select(next, window, cx);
     }
 
     fn on_select_next(&mut self, _: &SelectNext, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selected + 1 < self.layouts.len() {
-            self.select(self.selected + 1, window, cx);
+        let visible = self.visible_layout_indices();
+        if visible.is_empty() {
+            return;
         }
+        let next = match visible.iter().position(|&i| i == self.selected) {
+            Some(pos) if pos + 1 < visible.len() => visible[pos + 1],
+            Some(_) => return,
+            None => visible[0],
+        };
+        self.select(next, window, cx);
     }
 
     fn on_refresh(&mut self, _: &Refresh, _: &mut Window, cx: &mut Context<Self>) {
@@ -1685,21 +1918,13 @@ impl Manager {
 
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
-        let query = self.filter_query.to_ascii_lowercase();
-        let is_auto_kind = |name: &str| edit::auto_layout(name).is_some() || name == "last-skipped";
+        let query = self.filter_query.trim().to_ascii_lowercase();
 
         let matching: Vec<(usize, &Layout)> = self
             .layouts
             .iter()
             .enumerate()
-            .filter(|(_, l)| {
-                query.is_empty()
-                    || l.name.to_ascii_lowercase().contains(&query)
-                    || l.windows.iter().any(|w| {
-                        w.class.to_ascii_lowercase().contains(&query)
-                            || w.title.to_ascii_lowercase().contains(&query)
-                    })
-            })
+            .filter(|(_, l)| Self::layout_matches_filter(l, &query))
             .collect();
 
         let saved_rows: Vec<(usize, &Layout)> = matching
@@ -1730,15 +1955,16 @@ impl Manager {
             let profile_key = l.name.strip_prefix(store::PROFILE_PREFIX);
             let is_live_profile =
                 profile_key.is_some() && profile_key == live_profile_key.as_deref();
+            let row_icon: Option<&'static str> = if profile_key.is_some() {
+                Some("󰍹")
+            } else if is_previous {
+                Some("󰕌")
+            } else {
+                None
+            };
             let display_name = profile_key
-                .map(|k| format!("󰍹 {}", k.replace('_', " + ")))
-                .unwrap_or_else(|| {
-                    if is_previous {
-                        "󰕌 previous".into()
-                    } else {
-                        l.name.clone()
-                    }
-                });
+                .map(|k| k.replace('_', " + "))
+                .unwrap_or_else(|| l.name.clone());
             let when = l
                 .saved_at
                 .with_timezone(&chrono::Local)
@@ -1753,12 +1979,11 @@ impl Manager {
             for w in &l.windows {
                 if !w.disabled {
                     let ic = icons::for_window(w).icon;
-                    if !app_icons.contains(&ic) && app_icons.len() < 5 {
+                    if !app_icons.contains(&ic) && app_icons.len() < 4 {
                         app_icons.push(ic);
                     }
                 }
             }
-            let icon_strip = app_icons.join(" ");
 
             div()
                 .id(ElementId::NamedInteger("layout".into(), i as u64))
@@ -1785,12 +2010,21 @@ impl Manager {
                     div()
                         .flex()
                         .items_center()
-                        .gap_1()
+                        .gap(px(6.))
+                        .when_some(row_icon, |d, ic| {
+                            d.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_color(if selected { t.accent } else { t.fg_dim })
+                                    .child(ic),
+                            )
+                        })
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
+                                .text_ellipsis()
                                 .font_weight(if selected {
                                     FontWeight::SEMIBOLD
                                 } else {
@@ -1835,17 +2069,21 @@ impl Manager {
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
+                                .text_ellipsis()
                                 .text_xs()
                                 .text_color(t.fg_dim)
                                 .child(meta_line),
                         )
-                        .when(!icon_strip.is_empty(), |d| {
+                        .when(!app_icons.is_empty(), |d| {
                             d.child(
                                 div()
                                     .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
                                     .text_xs()
-                                    .text_color(t.tint(t.fg, 0.65))
-                                    .child(icon_strip),
+                                    .text_color(t.fg_dim)
+                                    .children(app_icons.into_iter().map(|ic| div().child(ic))),
                             )
                         }),
                 )
@@ -1855,7 +2093,7 @@ impl Manager {
         let settings_active = self.view == ViewMode::Settings;
 
         div()
-            .w(px(244.))
+            .w(px(260.))
             .flex_shrink_0()
             .flex()
             .flex_col()
@@ -1981,6 +2219,7 @@ impl Manager {
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
+                                    .text_ellipsis()
                                     .text_xs()
                                     .text_color(t.accent)
                                     .child(format!("Filter: {}", self.filter_query)),
@@ -2003,74 +2242,104 @@ impl Manager {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .child(
-                        div()
-                            .w_full()
-                            .py_2()
-                            .flex()
-                            .flex_col()
-                            .when(!saved_rows.is_empty(), |d| {
-                                d.child(
+                    .track_scroll(&self.sidebar_scroll)
+                    .w_full()
+                    .py_2()
+                    .flex()
+                    .flex_col()
+                    .when(matching.is_empty() && !query.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .px_4()
+                                .py_4()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
                                     div()
-                                        .px_4()
-                                        .pt_1()
-                                        .pb_1()
+                                        .text_xs()
+                                        .text_color(t.fg_dim)
+                                        .child(format!(
+                                            "No layouts match \"{}\".",
+                                            self.filter_query
+                                        )),
+                                )
+                                .child(small_button(
+                                    "sidebar-clear-filter",
+                                    "Clear filter",
+                                    t,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.filter_query.clear();
+                                        this.sync_selection_to_filter();
+                                        this.close_editor(window, cx);
+                                    }),
+                                )),
+                        )
+                    })
+                    .when(!saved_rows.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .px_4()
+                                .pt_1()
+                                .pb_1()
+                                .text_xs()
+                                .text_color(t.fg_dim)
+                                .font_weight(FontWeight::BOLD)
+                                .child("SAVED"),
+                        )
+                        .children(saved_rows.into_iter().map(|r| render_row(r, cx)))
+                    })
+                    .when(!profile_rows.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .px_4()
+                                .pt_3()
+                                .pb_1()
+                                .text_xs()
+                                .text_color(t.fg_dim)
+                                .font_weight(FontWeight::BOLD)
+                                .child("MONITOR PROFILES"),
+                        )
+                        .children(profile_rows.into_iter().map(|r| render_row(r, cx)))
+                    })
+                    .when(!auto_rows.is_empty(), |d| {
+                        let has_prunable = auto_rows.iter().any(|(_, l)| {
+                            l.name == "last-skipped"
+                                || (1..=store::BACKUPS)
+                                    .any(|n| l.name == store::backup_name(n))
+                        });
+                        d.child(
+                            div()
+                                .px_3()
+                                .pt_3()
+                                .pb_1()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_ellipsis()
                                         .text_xs()
                                         .text_color(t.fg_dim)
                                         .font_weight(FontWeight::BOLD)
-                                        .child("SAVED"),
+                                        .child("AUTOSAVE"),
                                 )
-                                .children(saved_rows.into_iter().map(|r| render_row(r, cx)))
-                            })
-                            .when(!profile_rows.is_empty(), |d| {
-                                d.child(
-                                    div()
-                                        .px_4()
-                                        .pt_3()
-                                        .pb_1()
-                                        .text_xs()
-                                        .text_color(t.fg_dim)
-                                        .font_weight(FontWeight::BOLD)
-                                        .child("MONITOR PROFILES"),
-                                )
-                                .children(profile_rows.into_iter().map(|r| render_row(r, cx)))
-                            })
-                            .when(!auto_rows.is_empty(), |d| {
-                                let has_prunable = auto_rows.iter().any(|(_, l)| {
-                                    l.name == "last-skipped"
-                                        || (1..=store::BACKUPS)
-                                            .any(|n| l.name == store::backup_name(n))
-                                });
-                                d.child(
-                                    div()
-                                        .px_4()
-                                        .pt_3()
-                                        .pb_1()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .text_xs()
-                                                .text_color(t.fg_dim)
-                                                .font_weight(FontWeight::BOLD)
-                                                .child("AUTOSAVE & BACKUPS"),
-                                        )
-                                        .when(has_prunable, |d| {
-                                            d.child(small_button(
-                                                "prune-backups",
-                                                "Clear backups",
-                                                t,
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.request_prune_backups(cx)
-                                                }),
-                                            ))
+                                .when(has_prunable, |d| {
+                                    d.child(small_button(
+                                        "prune-backups",
+                                        "Clear",
+                                        t,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.request_prune_backups(cx)
                                         }),
-                                )
-                                .children(auto_rows.into_iter().map(|r| render_row(r, cx)))
-                            }),
-                    ),
+                                    ))
+                                }),
+                        )
+                        .children(auto_rows.into_iter().map(|r| render_row(r, cx)))
+                    }),
             )
             .child(self.sidebar_actions(cx))
     }
@@ -2297,7 +2566,7 @@ impl Manager {
     /// category-tinted tiles and centered app icons.
     fn hero_workspace_card(
         &self,
-        ws: i32,
+        ws: &WsKey,
         monitor: Option<&MonitorInfo>,
         windows: &[(usize, &WindowEntry)],
         live_match: &[Option<usize>],
@@ -2306,10 +2575,10 @@ impl Manager {
         let t = self.theme;
         let layout_name = self.selected_name().unwrap_or_default();
         let editable = !layout_name.is_empty() && edit::auto_layout(&layout_name).is_none();
-        let is_filtered = self.selected_workspace == Some(ws);
+        let is_filtered = self.selected_workspace.as_ref() == Some(ws);
         let first = windows[0].1;
         let ws_target_name = if first.workspace_name.is_empty() {
-            ws.to_string()
+            ws.id.to_string()
         } else {
             first.workspace_name.clone()
         };
@@ -2317,13 +2586,7 @@ impl Manager {
             .map(|m| m.name.clone())
             .filter(|m| !m.is_empty())
             .or_else(|| (!first.monitor.is_empty()).then(|| first.monitor.clone()));
-        let ws_short = if (-99..=-2).contains(&ws) {
-            format!("S:{}", first.workspace_name)
-        } else if ws < 0 {
-            first.workspace_name.clone()
-        } else {
-            format!("WS {ws}")
-        };
+        let ws_short = ws_short_label(ws.id, &first.workspace_name);
         let layout_mode = windows
             .iter()
             .find_map(|(_, w)| w.tiled_layout.as_deref())
@@ -2399,13 +2662,15 @@ impl Manager {
             }
         }
 
+        let drop_ws_id = ws.id;
         let drop_ws_name = ws_target_name.clone();
         let drop_mon_name = mon_target_name.clone();
+        let card_id = SharedString::from(format!("hero-ws-card:{}:{}", ws.id, ws.name));
+        let cap_id = SharedString::from(format!("hero-ws:{}:{}", ws.id, ws.name));
+        let ws_for_tiles = ws.clone();
+        let ws_for_cap = ws.clone();
         div()
-            .id(ElementId::NamedInteger(
-                "hero-ws-card".into(),
-                (ws as i64 + 20_000) as u64,
-            ))
+            .id(card_id)
             .flex_shrink_0()
             // 160px preview + 2*6px padding + 2*1px border = box_w + 14.0
             .w(px(box_w + 14.0))
@@ -2429,7 +2694,7 @@ impl Manager {
                 .on_drop::<DraggedTile>(cx.listener(move |this, drag, _, cx| {
                     this.move_tile_to_workspace(
                         drag,
-                        ws,
+                        drop_ws_id,
                         &target_ws_name,
                         target_mon_name.as_deref(),
                         cx,
@@ -2525,9 +2790,12 @@ impl Manager {
                             .border_color(border)
                             .when(w.disabled, |d| d.opacity(0.35))
                             .hover(move |s| s.border_color(t.fg_bright))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.select_minimap_window(ws, i, cx)
-                            }))
+                            .on_click({
+                                let ws_tile = ws_for_tiles.clone();
+                                cx.listener(move |this, _, _, cx| {
+                                    this.select_minimap_window(ws_tile.clone(), i, cx)
+                                })
+                            })
                             .when(editable, |d| {
                                 d.on_drag(drag_payload, |drag, _, _, cx| {
                                     cx.new(|_| DragGhost {
@@ -2547,6 +2815,7 @@ impl Manager {
                                         .w_full()
                                         .min_w_0()
                                         .truncate()
+                                        .text_ellipsis()
                                         .text_center()
                                         .text_size(px(9.5))
                                         .text_color(t.fg)
@@ -2558,23 +2827,21 @@ impl Manager {
             // Clickable caption bar to filter to this workspace
             .child(
                 div()
-                    .id(ElementId::NamedInteger(
-                        "hero-ws".into(),
-                        (ws as i64 + 10_000) as u64,
-                    ))
+                    .id(cap_id)
                     .w_full()
                     .flex()
                     .items_center()
                     .gap_1()
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle_workspace_filter(ws, cx)
+                        this.toggle_workspace_filter(ws_for_cap.clone(), cx)
                     }))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .truncate()
+                            .text_ellipsis()
                             .text_xs()
                             .font_weight(FontWeight::BOLD)
                             .text_color(if is_filtered { t.accent } else { t.fg_bright })
@@ -2607,6 +2874,37 @@ impl Manager {
         }
         let t = self.theme;
         let Some(layout) = self.current() else {
+            if !self.layouts.is_empty() && !self.filter_query.trim().is_empty() {
+                return div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .items_center()
+                    .justify_center()
+                    .text_color(t.fg_dim)
+                    .child(
+                        div()
+                            .text_lg()
+                            .text_color(t.fg_bright)
+                            .child(format!("No layouts match \"{}\"", self.filter_query.trim())),
+                    )
+                    .child("Clear the filter to view or act on your saved layouts.")
+                    .child(button(
+                        "detail-clear-filter",
+                        "Clear filter",
+                        t,
+                        true,
+                        false,
+                        cx.listener(|this, _, window, cx| {
+                            this.filter_query.clear();
+                            this.sync_selection_to_filter();
+                            this.close_editor(window, cx);
+                        }),
+                    ))
+                    .into_any_element();
+            }
             return div()
                 .flex_1()
                 .min_w_0()
@@ -2654,16 +2952,20 @@ impl Manager {
             .collect();
 
         // All workspaces for the Hero overview strip (unfiltered by selected_workspace).
-        let mut all_by_ws: BTreeMap<i32, Vec<(usize, &WindowEntry)>> = BTreeMap::new();
+        let mut all_by_ws: BTreeMap<WsKey, Vec<(usize, &WindowEntry)>> = BTreeMap::new();
         for (i, w) in layout.windows.iter().enumerate() {
-            all_by_ws.entry(w.workspace_id).or_default().push((i, w));
+            all_by_ws
+                .entry(WsKey::from_window(w))
+                .or_default()
+                .push((i, w));
         }
 
         // Filtered workspaces for the window cards below.
-        let mut by_workspace: BTreeMap<i32, Vec<(usize, &WindowEntry)>> = BTreeMap::new();
+        let mut by_workspace: BTreeMap<WsKey, Vec<(usize, &WindowEntry)>> = BTreeMap::new();
         for (i, w) in layout.windows.iter().enumerate() {
-            if let Some(ws_filter) = self.selected_workspace {
-                if w.workspace_id != ws_filter {
+            let ws_key = WsKey::from_window(w);
+            if let Some(ws_filter) = &self.selected_workspace {
+                if &ws_key != ws_filter {
                     continue;
                 }
             }
@@ -2674,7 +2976,7 @@ impl Manager {
             {
                 continue;
             }
-            by_workspace.entry(w.workspace_id).or_default().push((i, w));
+            by_workspace.entry(ws_key).or_default().push((i, w));
         }
 
         // Order recorded monitors left-to-right (x, y, name) so the Hero
@@ -2746,6 +3048,7 @@ impl Manager {
                                             .flex_1()
                                             .min_w_0()
                                             .truncate()
+                                            .text_ellipsis()
                                             .text_xl()
                                             .text_color(t.fg_bright)
                                             .font_weight(FontWeight::BOLD)
@@ -2895,16 +3198,18 @@ impl Manager {
                                         .monitors
                                         .iter()
                                         .find(|m| m.name == *mon_name);
-                                    let mon_ws: Vec<(i32, &Vec<(usize, &WindowEntry)>)> = all_by_ws
-                                        .iter()
-                                        .filter(|(_, wins)| wins[0].1.monitor == *mon_name)
-                                        .map(|(&ws, wins)| (ws, wins))
-                                        .collect();
+                                    let mon_ws: Vec<(&WsKey, &Vec<(usize, &WindowEntry)>)> =
+                                        all_by_ws
+                                            .iter()
+                                            .filter(|(_, wins)| wins[0].1.monitor == *mon_name)
+                                            .collect();
                                     let mon_col = monitor_color(mon_name);
-                                    let mon_label = if mon_name.is_empty() {
-                                        "Unassigned display".to_string()
+                                    let mon_pill = if mon_name.is_empty() {
+                                        tinted_pill("Unassigned display", mon_col, t)
+                                            .into_any_element()
                                     } else {
-                                        format!("󰍹 {mon_name}")
+                                        icon_pill("󰍹", mon_name.clone(), mon_col, t)
+                                            .into_any_element()
                                     };
                                     let res_label = mon_info.map(|m| {
                                         if (m.scale - 1.0).abs() > 0.01 {
@@ -2941,7 +3246,7 @@ impl Manager {
                                                 .flex()
                                                 .items_center()
                                                 .gap_2()
-                                                .child(tinted_pill(mon_label, mon_col, t))
+                                                .child(mon_pill)
                                                 .when_some(res_label, |d, res| {
                                                     d.child(
                                                         div()
@@ -3002,12 +3307,15 @@ impl Manager {
                                                 // users can drag any tile onto a fresh workspace
                                                 // on this monitor.
                                                 .when(auto.is_none(), |d| {
-                                                    let used_ws: HashSet<i32> =
-                                                        all_by_ws.keys().copied().collect();
+                                                    let used_ws: HashSet<i32> = all_by_ws
+                                                        .keys()
+                                                        .filter(|k| k.id > 0)
+                                                        .map(|k| k.id)
+                                                        .collect();
                                                     let base_ws = mon_ws
                                                         .iter()
-                                                        .map(|(ws, _)| *ws)
-                                                        .filter(|ws| *ws > 0)
+                                                        .map(|(ws, _)| ws.id)
+                                                        .filter(|id| *id > 0)
                                                         .min()
                                                         .or_else(|| {
                                                             mon_info.and_then(|m| {
@@ -3200,6 +3508,7 @@ impl Manager {
                                                         .flex_1()
                                                         .min_w_0()
                                                         .truncate()
+                                                        .text_ellipsis()
                                                         .font_family("monospace")
                                                         .text_xs()
                                                         .text_color(t.fg_bright)
@@ -3229,6 +3538,7 @@ impl Manager {
                                                         .flex_1()
                                                         .min_w_0()
                                                         .truncate()
+                                                        .text_ellipsis()
                                                         .font_family("monospace")
                                                         .text_xs()
                                                         .text_color(t.fg_bright)
@@ -3252,13 +3562,7 @@ impl Manager {
                     // Per-workspace clean window cards
                     .children(by_workspace.into_iter().map(|(ws, windows)| {
                         let first = windows[0].1;
-                        let ws_title = if (-99..=-2).contains(&ws) {
-                            format!("SPECIAL · {}", first.workspace_name)
-                        } else if ws < 0 {
-                            format!("NAMED · {}", first.workspace_name)
-                        } else {
-                            format!("WORKSPACE {ws}")
-                        };
+                        let ws_title = ws_header_label(ws.id, &first.workspace_name);
                         let layout_mode = windows
                             .iter()
                             .find_map(|(_, w)| w.tiled_layout.as_deref())
@@ -3289,7 +3593,7 @@ impl Manager {
                                         d.child(tinted_pill(layout_mode.to_string(), t.fg_dim, t))
                                     })
                                     .when(!mon_name.is_empty(), |d| {
-                                        d.child(tinted_pill(format!("󰍹 {mon_name}"), mon_col, t))
+                                        d.child(icon_pill("󰍹", mon_name.clone(), mon_col, t))
                                     }),
                             )
                             .children(windows.into_iter().map(|(i, w)| {
@@ -3357,6 +3661,7 @@ impl Manager {
                                                 .max_w(px(180.))
                                                 .flex_shrink_0()
                                                 .truncate()
+                                                .text_ellipsis()
                                                 .text_xs()
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(t.fg_bright)
@@ -3367,6 +3672,7 @@ impl Manager {
                                                 .flex_1()
                                                 .min_w_0()
                                                 .truncate()
+                                                .text_ellipsis()
                                                 .text_xs()
                                                 .text_color(t.fg_dim)
                                                 .child(c.title.clone()),
@@ -3466,6 +3772,7 @@ impl Manager {
                             .flex_1()
                             .min_w_0()
                             .truncate()
+                            .text_ellipsis()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(t.fg_bright)
                             .child(format!("Last restore: `{}` at {}", lr.layout, lr.at)),
@@ -3613,6 +3920,7 @@ impl Manager {
                                             .flex_1()
                                             .min_w_0()
                                             .truncate()
+                                            .text_ellipsis()
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(t.fg_bright)
                                             .child(headline),
@@ -3623,6 +3931,7 @@ impl Manager {
                                                 .max_w(px(150.))
                                                 .flex_shrink_0()
                                                 .truncate()
+                                                .text_ellipsis()
                                                 .text_xs()
                                                 .text_color(t.fg_dim)
                                                 .child(w.class.clone()),
@@ -3634,7 +3943,7 @@ impl Manager {
                                         d.child(tinted_pill(fs_label, t.yellow, t))
                                     })
                                     .when_some(w.group, |d, gid| {
-                                        d.child(tinted_pill(format!("󰓩 group {gid}"), t.accent, t))
+                                        d.child(icon_pill("󰓩", format!("group {gid}"), t.accent, t))
                                     })
                                     .when_some(
                                         w.launch
@@ -3642,7 +3951,7 @@ impl Manager {
                                             .as_ref()
                                             .and_then(|th| th.multiplexer.clone()),
                                         |d, mux| {
-                                            d.child(tinted_pill(format!("󰆍 {mux}"), t.green, t))
+                                            d.child(icon_pill("󰆍", mux, t.green, t))
                                         },
                                     )
                                     .when_some(
@@ -3654,11 +3963,11 @@ impl Manager {
                                             let active =
                                                 h.panes.iter().filter(|p| !p.disabled).count();
                                             let lbl = if active == 1 {
-                                                "󰆍 1 session".to_string()
+                                                "1 session".to_string()
                                             } else {
-                                                format!("󰆍 {active} sessions")
+                                                format!("{active} sessions")
                                             };
-                                            d.child(tinted_pill(lbl, t.green, t))
+                                            d.child(icon_pill("󰆍", lbl, t.green, t))
                                         },
                                     )
                                     .when_some(live_client, |d, c| {
@@ -3695,6 +4004,7 @@ impl Manager {
                                             .flex_1()
                                             .min_w_0()
                                             .truncate()
+                                            .text_ellipsis()
                                             .text_xs()
                                             .text_color(if how.method.launched() {
                                                 t.fg_dim
@@ -3796,6 +4106,7 @@ impl Manager {
                                             .flex_1()
                                             .min_w_0()
                                             .truncate()
+                                            .text_ellipsis()
                                             .font_family("monospace")
                                             .text_xs()
                                             .text_color(t.green)
@@ -3868,7 +4179,7 @@ impl Manager {
                                         .pr_1()
                                         .child("Placement:"),
                                 )
-                                .when(w.workspace_id >= 0, |d| {
+                                .when(w.workspace_id > 0, |d| {
                                     d.child(small_button(
                                         ElementId::NamedInteger("ws-prev".into(), i as u64),
                                         "ws −",
@@ -4034,6 +4345,7 @@ impl Manager {
 
     fn footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
+        let in_settings = self.view == ViewMode::Settings;
         let name = self.selected_name();
         let current = self.current();
         let has_selection = current.is_some();
@@ -4066,18 +4378,19 @@ impl Manager {
         };
         let restore_disabled =
             self.restoring || dirty || !has_selection || (!self.restore_all && missing_count == 0);
-        let switch_label: SharedString = if self.restoring {
-            "Switching…".into()
+        let (switch_icon, switch_label): (Option<&'static str>, SharedString) = if self.restoring {
+            (None, "Switching…".into())
         } else if self.selected_name().as_deref() == Some(store::PREVIOUS) {
-            "󰕌 Switch back".into()
+            (Some("󰕌"), "Switch back".into())
         } else {
-            "󰯍 Switch".into()
+            (Some("󰯍"), "Switch".into())
         };
         let switch_disabled = self.restoring || dirty || !has_selection;
 
-        let switch_pending = current.filter(|l| {
-            self.confirm_switch.as_deref() == Some(l.name.as_str()) && !self.restoring
-        });
+        let switch_pending = (!in_settings)
+            .then_some(current)
+            .flatten()
+            .filter(|l| self.confirm_switch.as_deref() == Some(l.name.as_str()) && !self.restoring);
 
         div()
             .w_full()
@@ -4234,101 +4547,146 @@ impl Manager {
                         ),
                 )
             })
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_4()
-                    .py_2()
-                    .child(button(
-                        "refresh",
-                        "Refresh",
-                        t,
-                        false,
-                        false,
-                        cx.listener(|this, _, _, cx| this.reload(cx)),
-                    ))
-                    .child(button(
-                        "save",
-                        "Save current…",
-                        t,
-                        false,
-                        false,
-                        cx.listener(|this, _, window, cx| this.start_save_snapshot(window, cx)),
-                    ))
-                    .when(dirty, |d| {
-                        d.child(div().w(px(4.)))
-                            .child(tinted_pill(format!("{changed} edited"), t.yellow, t))
-                            .child(button(
-                                "save-edits",
-                                "Save edits",
-                                t,
-                                true,
-                                false,
-                                cx.listener(|this, _, window, cx| this.save_edits(window, cx)),
-                            ))
-                            .child(button(
-                                "discard-edits",
-                                "Discard",
-                                t,
-                                false,
-                                false,
-                                cx.listener(|this, _, window, cx| this.discard_edits(window, cx)),
-                            ))
-                    })
-                    .child(div().flex_1())
-                    .child(pill_toggle(
-                        "opt-all",
-                        if self.restore_all {
-                            "Mode: Launch all"
-                        } else {
-                            "Mode: Missing only"
-                        },
-                        self.restore_all,
-                        t,
-                        cx.listener(|this, _, _, cx| {
-                            this.restore_all = !this.restore_all;
-                            cx.notify();
+            .when(in_settings, |d| {
+                d.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .px_4()
+                        .py_2()
+                        .child(button(
+                            "back-to-layouts",
+                            "← Back to Layouts",
+                            t,
+                            false,
+                            false,
+                            cx.listener(|this, _, window, cx| {
+                                this.on_toggle_settings(&ToggleSettings, window, cx)
+                            }),
+                        ))
+                        .child(button(
+                            "refresh-settings",
+                            "Refresh",
+                            t,
+                            false,
+                            false,
+                            cx.listener(|this, _, _, cx| this.reload(cx)),
+                        ))
+                        .child(div().flex_1())
+                        .when(self.config_dirty, |d| {
+                            d.child(tinted_pill("Unsaved settings", t.yellow, t))
                         }),
-                    ))
-                    .child(pill_toggle(
-                        "opt-arrange",
-                        if self.restore_arrange {
-                            "Rebuild tiling: On"
-                        } else {
-                            "Rebuild tiling: Off"
-                        },
-                        self.restore_arrange,
-                        t,
-                        cx.listener(|this, _, _, cx| {
-                            this.restore_arrange = !this.restore_arrange;
-                            cx.notify();
-                        }),
-                    ))
-                    .child(button_str(
-                        "switch",
-                        switch_label,
-                        t,
-                        false,
-                        switch_disabled,
-                        cx.listener(|this, _, _, cx| this.request_switch_preview(cx)),
-                    ))
-                    .child(button_str(
-                        "restore",
-                        restore_label,
-                        t,
-                        true,
-                        restore_disabled,
-                        cx.listener(|this, _, _, cx| this.restore_selected(cx)),
-                    )),
-            )
+                )
+            })
+            .when(!in_settings, |d| {
+                d.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .px_4()
+                        .py_2()
+                        .child(button(
+                            "refresh",
+                            "Refresh",
+                            t,
+                            false,
+                            false,
+                            cx.listener(|this, _, _, cx| this.reload(cx)),
+                        ))
+                        .child(button(
+                            "save",
+                            "Save…",
+                            t,
+                            false,
+                            false,
+                            cx.listener(|this, _, window, cx| {
+                                this.start_save_snapshot(window, cx)
+                            }),
+                        ))
+                        .when(dirty, |d| {
+                            d.child(div().w(px(4.)))
+                                .child(tinted_pill(format!("{changed} edited"), t.yellow, t))
+                                .child(button(
+                                    "save-edits",
+                                    "Save edits",
+                                    t,
+                                    true,
+                                    false,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.save_edits(window, cx)
+                                    }),
+                                ))
+                                .child(button(
+                                    "discard-edits",
+                                    "Discard",
+                                    t,
+                                    false,
+                                    false,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.discard_edits(window, cx)
+                                    }),
+                                ))
+                        })
+                        .child(div().flex_1())
+                        .child(pill_toggle(
+                            "opt-all",
+                            if self.restore_all {
+                                "Launch all"
+                            } else {
+                                "Missing only"
+                            },
+                            self.restore_all,
+                            t,
+                            cx.listener(|this, _, _, cx| {
+                                this.restore_all = !this.restore_all;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(pill_toggle(
+                            "opt-arrange",
+                            if self.restore_arrange {
+                                "Tile: On"
+                            } else {
+                                "Tile: Off"
+                            },
+                            self.restore_arrange,
+                            t,
+                            cx.listener(|this, _, _, cx| {
+                                this.restore_arrange = !this.restore_arrange;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(icon_button_str(
+                            "switch",
+                            switch_icon,
+                            switch_label,
+                            t,
+                            false,
+                            switch_disabled,
+                            cx.listener(|this, _, _, cx| this.request_switch_preview(cx)),
+                        ))
+                        .child(button_str(
+                            "restore",
+                            restore_label,
+                            t,
+                            true,
+                            restore_disabled,
+                            cx.listener(|this, _, _, cx| this.restore_selected(cx)),
+                        )),
+                )
+            })
             .child(
                 div()
                     .w_full()
                     .min_w_0()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap_3()
                     .px_4()
@@ -4340,6 +4698,7 @@ impl Manager {
                             .flex_1()
                             .min_w_0()
                             .truncate()
+                            .text_ellipsis()
                             .text_xs()
                             .text_color(if self.status_ok { t.fg_dim } else { t.red })
                             .child(self.status.clone()),
@@ -4348,6 +4707,7 @@ impl Manager {
                         div()
                             .flex_shrink_0()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap_2()
                             .child(keycap_hint("Ctrl+S", "save", t))
@@ -4416,8 +4776,30 @@ fn tinted_pill(label: impl Into<SharedString>, color: Rgba, t: Theme) -> impl In
         .child(label.into())
 }
 
-fn button_str(
+fn icon_pill(
+    icon: &'static str,
+    label: impl Into<SharedString>,
+    color: Rgba,
+    t: Theme,
+) -> impl IntoElement {
+    div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .text_xs()
+        .px_2()
+        .py(px(1.))
+        .rounded_sm()
+        .bg(t.tint(color, 0.16))
+        .text_color(color)
+        .child(div().flex_shrink_0().child(icon))
+        .child(label.into())
+}
+
+fn icon_button_str(
     id: impl Into<ElementId>,
+    icon: Option<&'static str>,
     label: SharedString,
     t: Theme,
     primary: bool,
@@ -4427,6 +4809,9 @@ fn button_str(
     div()
         .id(id)
         .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(px(6.))
         .px_3()
         .py_1()
         .rounded_md()
@@ -4447,7 +4832,19 @@ fn button_str(
                 .hover(|s| s.opacity(0.85))
                 .on_click(on_click)
         })
+        .when_some(icon, |d, ic| d.child(div().flex_shrink_0().child(ic)))
         .child(label)
+}
+
+fn button_str(
+    id: impl Into<ElementId>,
+    label: SharedString,
+    t: Theme,
+    primary: bool,
+    busy: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    icon_button_str(id, None, label, t, primary, busy, on_click)
 }
 
 fn button(
@@ -4622,6 +5019,8 @@ fn main() {
                     }
                     m
                 });
+                let focus = manager.read(cx).focus.clone();
+                window.focus(&focus);
                 let weak = manager.downgrade();
                 window.on_window_should_close(cx, move |_, cx| {
                     weak.update(cx, |m, cx| m.may_close(cx)).unwrap_or(true)
@@ -4638,4 +5037,38 @@ fn main() {
         .detach();
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod ws_label_tests {
+    use super::*;
+
+    #[test]
+    fn special_workspaces_with_zero_id_do_not_show_as_ws_0() {
+        assert_eq!(ws_short_label(0, "special:minimized"), "S:minimized");
+        assert_eq!(
+            ws_header_label(0, "special:minimized"),
+            "SPECIAL · minimized"
+        );
+        assert_eq!(ws_short_label(-98, "special:magic"), "S:magic");
+        assert_eq!(ws_header_label(-98, "special:magic"), "SPECIAL · magic");
+        assert_eq!(ws_short_label(0, "scratch"), "scratch");
+        assert_eq!(ws_header_label(0, "scratch"), "NAMED · scratch");
+        assert_eq!(ws_short_label(3, "3"), "WS 3");
+        assert_eq!(ws_header_label(3, "3"), "WORKSPACE 3");
+
+        // Distinct Hyprland 0.57 special workspaces (both id == 0) sort
+        // after numbered workspaces and stay distinct in BTreeMap.
+        let mut a = WindowEntry::default();
+        a.workspace_id = 0;
+        a.workspace_name = "special:minimized".into();
+        let mut b = WindowEntry::default();
+        b.workspace_id = 0;
+        b.workspace_name = "special:magic".into();
+        let mut c = WindowEntry::default();
+        c.workspace_id = 2;
+        c.workspace_name = "2".into();
+        assert!(WsKey::from_window(&c) < WsKey::from_window(&b));
+        assert_ne!(WsKey::from_window(&a), WsKey::from_window(&b));
+    }
 }
