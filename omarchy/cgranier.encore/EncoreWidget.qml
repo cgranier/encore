@@ -2652,32 +2652,65 @@ BarWidget {
             width: parent.width
             height: Style.space(26)
 
-            Text {
+            Rectangle {
               anchors.left: parent.left
-              anchors.leftMargin: Style.space(8)
+              anchors.leftMargin: Style.space(4)
               anchors.verticalCenter: parent.verticalCenter
-              textFormat: Text.PlainText
-              text: root.currentVersion !== ""
-                ? strings.t("menu.about").arg(root.currentVersion)
-                : strings.t("menu.aboutNoVer")
-              color: Qt.alpha(Commons.Color.popups.text, 0.52)
-              font.family: Style.font.family
-              font.pixelSize: Style.font.caption
-            }
+              radius: Style.space(5)
+              color: verLinkMouse.containsMouse ? Qt.alpha(Commons.Color.popups.text, 0.08) : "transparent"
+              implicitWidth: verLinkText.implicitWidth + Style.space(10)
+              implicitHeight: Style.space(22)
 
-            Text {
-              anchors.right: parent.right
-              anchors.rightMargin: Style.space(8)
-              anchors.verticalCenter: parent.verticalCenter
-              textFormat: Text.PlainText
-              text: "← " + strings.t("action.back")
-              color: Commons.Color.accent
-              font.family: Style.font.family
-              font.pixelSize: Style.font.caption
-              font.bold: true
+              Text {
+                id: verLinkText
+                anchors.centerIn: parent
+                textFormat: Text.PlainText
+                text: root.currentVersion !== ""
+                  ? strings.t("menu.version").arg(root.currentVersion)
+                  : strings.t("menu.versionNoVer")
+                color: verLinkMouse.containsMouse
+                  ? Commons.Color.popups.text
+                  : Qt.alpha(Commons.Color.popups.text, 0.56)
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+              }
 
               MouseArea {
+                id: verLinkMouse
                 anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: {
+                  root.popupOpen = false
+                  if (root.bar) root.bar.run("xdg-open 'https://github.com/cgranier/encore'")
+                }
+              }
+            }
+
+            Rectangle {
+              anchors.right: parent.right
+              anchors.rightMargin: Style.space(4)
+              anchors.verticalCenter: parent.verticalCenter
+              radius: Style.space(5)
+              color: backLayoutsMouse.containsMouse ? Qt.alpha(Commons.Color.accent, 0.14) : "transparent"
+              implicitWidth: backLayoutsText.implicitWidth + Style.space(10)
+              implicitHeight: Style.space(22)
+
+              Text {
+                id: backLayoutsText
+                anchors.centerIn: parent
+                textFormat: Text.PlainText
+                text: "← " + strings.t("action.backToLayouts")
+                color: Commons.Color.accent
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+                font.bold: true
+              }
+
+              MouseArea {
+                id: backLayoutsMouse
+                anchors.fill: parent
+                hoverEnabled: true
                 cursorShape: Qt.PointingHandCursor
                 onClicked: root.activePanel = "list"
               }
