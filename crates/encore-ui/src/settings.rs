@@ -62,7 +62,7 @@ impl Manager {
             div()
                 .id(id)
                 .flex_1()
-                .min_w(px(110.))
+                .min_w(px(152.))
                 .px_2()
                 .py_2()
                 .rounded_md()
@@ -95,7 +95,7 @@ impl Manager {
                     cx.notify();
                 }))
                 .child(div().flex_shrink_0().child(icon))
-                .child(div().min_w_0().truncate().text_ellipsis().child(label))
+                .child(div().whitespace_nowrap().child(label))
                 .when_some(badge, |d, (text, color)| {
                     d.child(tinted_pill(text, color, t))
                 })
@@ -144,11 +144,12 @@ impl Manager {
                             .child(
                                 div()
                                     .flex_1()
-                                    .min_w_0()
+                                    .min_w(px(120.))
                                     .flex()
                                     .flex_col()
                                     .child(
                                         div()
+                                            .whitespace_nowrap()
                                             .text_xl()
                                             .text_color(t.fg_bright)
                                             .font_weight(FontWeight::BOLD)
@@ -156,6 +157,8 @@ impl Manager {
                                     )
                                     .child(
                                         div()
+                                            .min_w_0()
+                                            .truncate()
                                             .font_family("monospace")
                                             .text_xs()
                                             .text_color(t.fg_dim)

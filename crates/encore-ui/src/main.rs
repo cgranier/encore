@@ -113,6 +113,16 @@ impl PartialOrd for WsKey {
     }
 }
 
+fn elide_chars(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
 fn is_auto_kind(name: &str) -> bool {
     edit::auto_layout(name).is_some() || name == "last-skipped"
 }
@@ -1451,7 +1461,7 @@ impl Manager {
     }
 
     fn keep_copy(&mut self, cx: &mut Context<Self>) {
-        let Some(l) = self.layouts.get(self.selected) else {
+        let Some(l) = self.visible_selected().and_then(|i| self.layouts.get(i)) else {
             return;
         };
         let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
@@ -1670,7 +1680,11 @@ impl Manager {
         if self.restoring {
             return;
         }
-        let Some(layout) = self.layouts.get(self.selected).cloned() else {
+        let Some(layout) = self
+            .visible_selected()
+            .and_then(|i| self.layouts.get(i))
+            .cloned()
+        else {
             return;
         };
         if self.dirty(&layout.name) {
@@ -3156,11 +3170,15 @@ impl Manager {
                                 .gap_2()
                                 .child(
                                     div()
+                                        .w_full()
+                                        .min_w_0()
                                         .flex()
+                                        .flex_wrap()
                                         .items_center()
                                         .gap_2()
                                         .child(
                                             div()
+                                                .flex_shrink_0()
                                                 .text_xs()
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(t.fg_dim)
@@ -3658,14 +3676,14 @@ impl Manager {
                                         )
                                         .child(
                                             div()
-                                                .max_w(px(180.))
+                                                .max_w(px(190.))
                                                 .flex_shrink_0()
-                                                .truncate()
-                                                .text_ellipsis()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
                                                 .text_xs()
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(t.fg_bright)
-                                                .child(c.class.clone()),
+                                                .child(elide_chars(&c.class, 24)),
                                         )
                                         .child(
                                             div()
@@ -3928,13 +3946,13 @@ impl Manager {
                                     .when(!w.title.is_empty(), |d| {
                                         d.child(
                                             div()
-                                                .max_w(px(150.))
+                                                .max_w(px(170.))
                                                 .flex_shrink_0()
-                                                .truncate()
-                                                .text_ellipsis()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
                                                 .text_xs()
                                                 .text_color(t.fg_dim)
-                                                .child(w.class.clone()),
+                                                .child(elide_chars(&w.class, 22)),
                                         )
                                     })
                                     .when(w.floating, |d| d.child(tinted_pill("float", t.accent, t)))
@@ -5070,5 +5088,10 @@ mod ws_label_tests {
         c.workspace_name = "2".into();
         assert!(WsKey::from_window(&c) < WsKey::from_window(&b));
         assert_ne!(WsKey::from_window(&a), WsKey::from_window(&b));
+        assert_eq!(elide_chars("foot", 22), "foot");
+        assert_eq!(
+            elide_chars("chrome-web.whatsapp.com__-Default", 22),
+            "chrome-web.whatsapp.co…"
+        );
     }
 }

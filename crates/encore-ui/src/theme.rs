@@ -135,6 +135,45 @@ fn ensure_dim_contrast(
     fallback_pole
 }
 
+/// Gently shift a semantic status/accent color (`green`, `red`, `yellow`,
+/// `accent`) toward light/dark only when its contrast on any surface or its
+/// `0.16`-tinted status pill falls below `min_ratio`.
+fn ensure_semantic_contrast(
+    color: Rgba,
+    bg: Rgba,
+    bg_dark: Rgba,
+    bg_light: Rgba,
+    min_ratio: f32,
+) -> Rgba {
+    let worst = |c: Rgba| -> f32 {
+        let pill_bg = blend_opaque(bg_dark, c, 0.16);
+        contrast_ratio(c, bg)
+            .min(contrast_ratio(c, bg_dark))
+            .min(contrast_ratio(c, bg_light))
+            .min(contrast_ratio(c, pill_bg))
+    };
+    if worst(color) >= min_ratio {
+        return color;
+    }
+    let avg_bg_lum = (rel_luminance(bg) + rel_luminance(bg_dark)) * 0.5;
+    let pole = if avg_bg_lum > 0.45 {
+        rgb(0x080808)
+    } else {
+        rgb(0xf5f5f5)
+    };
+    let mut lo = 0.0f32;
+    let mut hi = 1.0f32;
+    for _ in 0..16 {
+        let mid = (lo + hi) * 0.5;
+        if worst(blend_opaque(color, pole, mid)) >= min_ratio {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    blend_opaque(color, pole, hi)
+}
+
 impl Theme {
     /// Tokyo Night, the colors used without a theme file.
     pub fn fallback() -> Self {
@@ -168,6 +207,10 @@ impl Theme {
         let fg_bright = get("bright_foreground", 0xc0caf5);
         let raw_dim = get("dark_foreground", 0x565f89);
         let fg_dim = ensure_dim_contrast(raw_dim, fg, fg_bright, bg, bg_dark, bg_light, 4.6);
+        let accent = ensure_semantic_contrast(get("accent", 0x7aa2f7), bg, bg_dark, bg_light, 4.6);
+        let green = ensure_semantic_contrast(get("green", 0x9ece6a), bg, bg_dark, bg_light, 4.6);
+        let red = ensure_semantic_contrast(get("red", 0xf7768e), bg, bg_dark, bg_light, 4.6);
+        let yellow = ensure_semantic_contrast(get("yellow", 0xe0af68), bg, bg_dark, bg_light, 4.6);
         Self {
             bg,
             bg_dark,
@@ -175,12 +218,12 @@ impl Theme {
             fg,
             fg_dim,
             fg_bright,
-            accent: get("accent", 0x7aa2f7),
+            accent,
             muted: get("muted", 0x414868),
             selection: get("selection", 0x292e42),
-            green: get("green", 0x9ece6a),
-            red: get("red", 0xf7768e),
-            yellow: get("yellow", 0xe0af68),
+            green,
+            red,
+            yellow,
         }
     }
 
@@ -232,8 +275,8 @@ mod tests {
 
     #[test]
     fn colors_come_from_the_file_with_fallbacks() {
-        let t = Theme::from_source(Some("accent = \"#112233\"\nred = \"bad\"\n")).unwrap();
-        assert_eq!(t.accent, rgb(0x112233));
+        let t = Theme::from_source(Some("accent = \"#55aaff\"\nred = \"bad\"\n")).unwrap();
+        assert_eq!(t.accent, rgb(0x55aaff));
         assert_eq!(t.red, rgb(0xf7768e));
         assert_eq!(t.bg, rgb(0x1a1b26));
         assert_eq!(Theme::from_source(None).unwrap().accent, rgb(0x7aa2f7));
@@ -243,13 +286,13 @@ mod tests {
     #[test]
     fn watch_reports_only_changes_and_skips_half_written_files() {
         let mut w = ThemeWatch::default();
-        let a = Some("accent = \"#112233\"".to_string());
-        let b = Some("accent = \"#445566\"".to_string());
-        assert_eq!(w.check(a.clone()).unwrap().accent, rgb(0x112233));
+        let a = Some("accent = \"#55aaff\"".to_string());
+        let b = Some("accent = \"#66ccff\"".to_string());
+        assert_eq!(w.check(a.clone()).unwrap().accent, rgb(0x55aaff));
         assert!(w.check(a.clone()).is_none());
         // Caught mid-write: ignored, and taken once it is whole.
         assert!(w.check(Some("accent = \"#44".into())).is_none());
-        assert_eq!(w.check(b.clone()).unwrap().accent, rgb(0x445566));
+        assert_eq!(w.check(b.clone()).unwrap().accent, rgb(0x66ccff));
         assert!(w.check(b.clone()).is_none());
         // Missing for a moment: the theme in use stays.
         assert!(w.check(None).is_none());
@@ -258,38 +301,44 @@ mod tests {
         let mut w = ThemeWatch::default();
         assert_eq!(w.check(None).unwrap().accent, rgb(0x7aa2f7));
         assert!(w.check(None).is_none());
-        assert_eq!(w.check(a).unwrap().accent, rgb(0x112233));
+        assert_eq!(w.check(a).unwrap().accent, rgb(0x55aaff));
     }
 
     #[test]
-    fn dim_text_meets_wcag_aa_across_dark_and_light_themes() {
+    fn dim_and_semantic_colors_meet_wcag_aa_across_dark_and_light_themes() {
         let cases = [
             // Default Tokyo Night (dark_foreground #565f89 was ~2.8:1 on #24283b)
             "",
-            // White theme where dark_foreground == background (1:1 before fix)
-            "background = \"#ffffff\"\ndark_background = \"#f5f5f5\"\nlighter_background = \"#ececec\"\nforeground = \"#1f2328\"\nbright_foreground = \"#000000\"\ndark_foreground = \"#ffffff\"\n",
-            // Light theme with faint grey dark_foreground
-            "background = \"#f6f8fa\"\ndark_background = \"#eaeef2\"\nlighter_background = \"#ffffff\"\nforeground = \"#24292f\"\nbright_foreground = \"#000000\"\ndark_foreground = \"#afb8c1\"\n",
+            // White theme with bright pastel green/yellow and 1:1 dark_foreground
+            "background = \"#ffffff\"\ndark_background = \"#f5f5f5\"\nlighter_background = \"#ececec\"\nforeground = \"#1f2328\"\nbright_foreground = \"#000000\"\ndark_foreground = \"#ffffff\"\ngreen = \"#40a02b\"\nred = \"#d20f39\"\nyellow = \"#df8e1d\"\naccent = \"#1e66f5\"\n",
+            // Low-contrast muted dark theme (green ~3.6:1 before fix)
+            "background = \"#0b2530\"\ndark_background = \"#071c25\"\nlighter_background = \"#123442\"\nforeground = \"#d8e6ea\"\nbright_foreground = \"#ffffff\"\ndark_foreground = \"#406878\"\ngreen = \"#3e8e6e\"\nred = \"#b84050\"\nyellow = \"#9c8030\"\naccent = \"#3b78b8\"\n",
             // Gruvbox dark with very muted dark_foreground
             "background = \"#282828\"\ndark_background = \"#1d2021\"\nlighter_background = \"#3c3836\"\nforeground = \"#ebdbb2\"\nbright_foreground = \"#fbf1c7\"\ndark_foreground = \"#665c54\"\n",
         ];
         for src in cases {
             let t = Theme::from_source(Some(src)).unwrap();
-            assert!(
-                contrast_ratio(t.fg_dim, t.bg) >= 4.5,
-                "fg_dim vs bg failed contrast: {}",
-                contrast_ratio(t.fg_dim, t.bg)
-            );
-            assert!(
-                contrast_ratio(t.fg_dim, t.bg_dark) >= 4.5,
-                "fg_dim vs bg_dark failed contrast: {}",
-                contrast_ratio(t.fg_dim, t.bg_dark)
-            );
-            assert!(
-                contrast_ratio(t.fg_dim, t.bg_light) >= 4.5,
-                "fg_dim vs bg_light failed contrast: {}",
-                contrast_ratio(t.fg_dim, t.bg_light)
-            );
+            for (name, col) in [
+                ("fg_dim", t.fg_dim),
+                ("green", t.green),
+                ("red", t.red),
+                ("yellow", t.yellow),
+                ("accent", t.accent),
+            ] {
+                let pill_bg = blend_opaque(t.bg_dark, col, 0.16);
+                for (surf_name, surf) in [
+                    ("bg", t.bg),
+                    ("bg_dark", t.bg_dark),
+                    ("bg_light", t.bg_light),
+                    ("pill_bg", pill_bg),
+                ] {
+                    assert!(
+                        contrast_ratio(col, surf) >= 4.5,
+                        "{name} vs {surf_name} failed contrast: {:.2}",
+                        contrast_ratio(col, surf)
+                    );
+                }
+            }
         }
     }
 }
