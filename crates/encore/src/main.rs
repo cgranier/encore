@@ -76,6 +76,9 @@ enum Cmd {
         /// Skip running per-layout on_enter / on_leave hooks
         #[arg(long)]
         no_hooks: bool,
+        /// Output structured, privacy-safe JSON outcomes instead of text
+        #[arg(long)]
+        json: bool,
     },
     /// Switch the live session to a saved layout: snapshot the current session
     /// to "previous", gracefully close windows not in the target layout, and
@@ -112,6 +115,9 @@ enum Cmd {
         /// high-signal foreground command
         #[arg(long, short = 'f')]
         force: bool,
+        /// Output structured, privacy-safe JSON outcomes instead of text
+        #[arg(long)]
+        json: bool,
     },
     /// List saved layouts
     List {
@@ -251,6 +257,7 @@ fn main() -> Result<()> {
             no_arrange,
             no_arrange_on_screen,
             no_hooks,
+            json,
         } => {
             let cfg = config::Config::load().unwrap_or_default();
             let name = name.unwrap_or_else(|| store::AUTO.to_string());
@@ -303,9 +310,14 @@ fn main() -> Result<()> {
                 arrange_on_screen: !no_arrange_on_screen,
                 run_hooks: !no_hooks,
                 force: false,
+                quiet_dry_run: json,
             };
             let report = restore::restore(&layout, &opts)?;
-            print_restore_report(&name, &report, dry_run);
+            if json {
+                print_restore_json(&name, &report, dry_run)?;
+            } else {
+                print_restore_report(&name, &report, dry_run);
+            }
         }
         Cmd::Switch {
             name,
@@ -318,6 +330,7 @@ fn main() -> Result<()> {
             no_arrange_on_screen,
             no_hooks,
             force,
+            json,
         } => {
             let cfg = config::Config::load().unwrap_or_default();
             let layout = store::load(&name)?;
@@ -336,9 +349,14 @@ fn main() -> Result<()> {
                 arrange_on_screen: !no_arrange_on_screen,
                 run_hooks: !no_hooks,
                 force,
+                quiet_dry_run: json,
             };
             let report = restore::switch(&layout, &opts, !no_save_previous)?;
-            print_restore_report(&name, &report, dry_run);
+            if json {
+                print_restore_json(&name, &report, dry_run)?;
+            } else {
+                print_restore_report(&name, &report, dry_run);
+            }
         }
         Cmd::List { json } => {
             let layouts = store::list()?;
@@ -378,6 +396,7 @@ fn main() -> Result<()> {
                 encore::model::monitor_profile_key_from_names(ms.iter().map(|m| m.name.as_str()))
             });
             let has_previous = layouts.iter().any(|l| l.name == store::PREVIOUS);
+            let restore_transaction = restore::last_transaction_status(instance.as_deref());
             if json {
                 let upd = update::cached_status();
                 let payload = serde_json::json!({
@@ -389,6 +408,7 @@ fn main() -> Result<()> {
                     "session_ending": session_ending,
                     "monitor_profile": monitor_profile,
                     "has_previous": has_previous,
+                    "restore_transaction": restore_transaction,
                     "layouts": layouts.iter().map(layout_summary_json).collect::<Vec<_>>(),
                 });
                 println!("{}", serde_json::to_string(&payload)?);
@@ -409,6 +429,9 @@ fn main() -> Result<()> {
                 }
                 if session_ending {
                     println!("session: ending");
+                }
+                if let Some(tx) = &restore_transaction {
+                    println!("restore_transaction: {:?} ({})", tx.status, tx.transaction_id);
                 }
                 println!("layouts: {}", layouts.len());
             }
@@ -549,6 +572,15 @@ fn main() -> Result<()> {
                 PrepareExitOutcome::Blocked => std::process::exit(2),
             }
         }
+    }
+    Ok(())
+}
+
+fn print_restore_json(name: &str, report: &restore::Report, dry_run: bool) -> Result<()> {
+    let payload = report.to_json_report(name, dry_run);
+    println!("{}", serde_json::to_string_pretty(&payload)?);
+    if !report.failed.is_empty() {
+        std::process::exit(1);
     }
     Ok(())
 }

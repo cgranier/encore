@@ -96,11 +96,13 @@ encore restore [name] [flags]     # Launch missing windows from a saved layout
   --no-arrange                    #   Skip rebuilding workspace tiling
   --no-arrange-on-screen          #   Skip rebuilding the currently visible workspace
   --no-hooks                      #   Skip running per-layout on_enter / on_leave hooks
+  --json                          #   Output versioned, privacy-safe JSON outcomes
 
 encore switch <name> [flags]      # Context-switch: save "previous", close unrelated
   --no-save-previous              #   windows, move shared apps, launch missing ones
   --no-hooks                      #   Skip running outgoing on_leave / incoming on_enter hooks
   --dry-run                       #   Preview closes, moves, and launches
+  --json                          #   Output versioned, privacy-safe JSON outcomes
 
 encore list [--json]              # List saved layouts (human table or JSON)
 encore status [--json]            # Watcher, restore, monitor profile & layout status
@@ -146,6 +148,21 @@ relaunch_foreground = ["nvim", "btop"]
 
 # Extra environment variable names preserved on capture and re-applied on restore.
 capture_env = []
+
+# Per-app extra environment variable names (keyed by class or desktop entry ID
+# pattern, supporting trailing `*`). Prefer this over global `capture_env` for
+# wrapper runtime vars like `LD_LIBRARY_PATH`.
+# [app_capture_env]
+# "calibre-ebook-viewer" = ["CALIBRE_QT_PREFIX", "LD_LIBRARY_PATH", "OPENSSL_MODULES"]
+
+# Window classes or desktop entry IDs (`prefix*`) that should launch through
+# their matched `.desktop` entry instead of replaying raw `/proc/<pid>/cmdline`.
+desktop_relaunch = []
+
+# Opt-in fallback: if raw `argv` fails the ELF dynamic-loader preflight
+# (`library_load_error`) and an unambiguous, distinct `.desktop` entry exists
+# without dropping document arguments, fall back to that desktop entry once.
+desktop_fallback_on_loader_error = false
 
 # Mark Chromium-family profiles cleanly exited before restore so tabs reopen
 # without the "Restore pages?" prompt (default: true).

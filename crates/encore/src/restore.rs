@@ -79,6 +79,9 @@ pub struct Options {
     /// Proceed with `encore switch` even if a window being closed has an
     /// active coding agent or high-signal foreground command.
     pub force: bool,
+    /// Suppress human-readable stdout lines during `dry_run` (used by `--json`
+    /// so stdout contains only structured JSON).
+    pub quiet_dry_run: bool,
 }
 
 impl Default for Options {
@@ -93,8 +96,132 @@ impl Default for Options {
             arrange_on_screen: true,
             run_hooks: true,
             force: false,
+            quiet_dry_run: false,
         }
     }
+}
+
+/// Schema version for structured JSON restore/switch reports and transaction
+/// status snapshots.
+pub const OUTCOME_SCHEMA: u32 = 1;
+
+/// Machine-readable lifecycle state of one layout entry during restore/switch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowOutcomeState {
+    Planned,
+    Skipped,
+    DispatchAccepted,
+    ProcessFailed,
+    PendingMapping,
+    Mapped,
+    Placed,
+    PlacementFailed,
+}
+
+/// Machine-readable process launch observation for one entry.
+///
+/// A detached wrapper or singleton handoff exiting `0` does not prove a window
+/// mapped; `Unknown` is reported whenever child exit status is not reliably
+/// observed for that attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcessOutcome {
+    NotRun,
+    Unknown,
+    Failed,
+}
+
+/// Privacy-safe structured outcome for a single entry in a restored layout.
+/// Never includes captured environment values, full argv, personal titles, or
+/// personal document paths.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WindowOutcome {
+    pub entry_index: usize,
+    pub class: String,
+    pub workspace: String,
+    pub floating: bool,
+    pub launch_strategy: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_id: Option<String>,
+    pub desktop_launcher_distinct: bool,
+    pub state: WindowOutcomeState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_reason: Option<String>,
+    pub process_outcome: ProcessOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_category: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_libraries: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Aggregate counters distinguishing requested process launches from expected,
+/// mapped, placed, failed, and pending windows (one process can produce many
+/// windows, e.g. same-process multi-window browsers).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RestoreSummary {
+    pub total_entries: usize,
+    pub enabled_entries: usize,
+    pub expected_windows: usize,
+    pub requested_launches: usize,
+    pub mapped_windows: usize,
+    pub placed_windows: usize,
+    pub skipped: usize,
+    pub failed: usize,
+    pub pending: usize,
+    pub closed: usize,
+}
+
+/// Final or active disposition of a late-arrival reconciliation transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransactionDisposition {
+    Pending,
+    Reconciled,
+    PartiallyReconciled,
+    ExpiredUnmapped,
+    Cancelled,
+}
+
+/// Privacy-safe persisted transaction status exposed via `encore status --json`
+/// and embedded in `encore restore --json` when pending windows remain.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RestoreTransactionStatus {
+    pub schema: u32,
+    pub transaction_id: String,
+    pub instance: String,
+    pub layout: String,
+    pub status: TransactionDisposition,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub created_at: u64,
+    pub updated_at: u64,
+    pub expires_at: u64,
+    pub resolved_entries: Vec<usize>,
+    pub unresolved_entries: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reconciled_workspaces: Vec<String>,
+}
+
+/// Top-level versioned JSON output for `encore restore --json` and
+/// `encore switch --json`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RestoreJsonReport {
+    pub schema: u32,
+    pub layout: String,
+    pub dry_run: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transaction_id: Option<String>,
+    pub summary: RestoreSummary,
+    pub windows: Vec<WindowOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_transaction: Option<RestoreTransactionStatus>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arranged_workspaces: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -127,6 +254,101 @@ pub struct Report {
     /// relaunched (or that would be, in a dry run): the `Preferences` file
     /// and the `exit_type` it had.
     pub profiles_marked: Vec<(String, String)>,
+    /// Structured, privacy-safe per-entry outcomes populated by restore/switch.
+    pub outcomes: Vec<WindowOutcome>,
+    /// Active late-arrival reconciliation transaction (if unresolved windows
+    /// remain when restore returns).
+    pub pending_transaction: Option<RestoreTransactionStatus>,
+}
+
+impl Report {
+    /// Build a versioned, privacy-safe JSON report suitable for `--json` output.
+    pub fn to_json_report(&self, layout: &str, dry_run: bool) -> RestoreJsonReport {
+        let mut summary = RestoreSummary {
+            total_entries: self.outcomes.len(),
+            closed: self.closed.len(),
+            ..Default::default()
+        };
+        for o in &self.outcomes {
+            let disabled = o.skip_reason.as_deref() == Some("disabled");
+            if !disabled {
+                summary.enabled_entries += 1;
+            }
+            if !disabled && o.skip_reason.as_deref() != Some("no_command") {
+                summary.expected_windows += 1;
+            }
+            match o.state {
+                WindowOutcomeState::Planned => {
+                    summary.requested_launches += 1;
+                }
+                WindowOutcomeState::Skipped => {
+                    summary.skipped += 1;
+                    if o.skip_reason.as_deref() == Some("already_open") {
+                        summary.mapped_windows += 1;
+                        summary.placed_windows += 1;
+                    }
+                }
+                WindowOutcomeState::DispatchAccepted => {
+                    summary.requested_launches += 1;
+                }
+                WindowOutcomeState::ProcessFailed => {
+                    summary.failed += 1;
+                }
+                WindowOutcomeState::PendingMapping => {
+                    if o.launch_strategy != "browser_self_reopen"
+                        && o.launch_strategy != "shared_process"
+                    {
+                        summary.requested_launches += 1;
+                    }
+                    summary.pending += 1;
+                }
+                WindowOutcomeState::Mapped => {
+                    if o.launch_strategy != "browser_self_reopen"
+                        && o.launch_strategy != "shared_process"
+                    {
+                        summary.requested_launches += 1;
+                    }
+                    summary.mapped_windows += 1;
+                }
+                WindowOutcomeState::Placed => {
+                    if o.launch_strategy != "browser_self_reopen"
+                        && o.launch_strategy != "shared_process"
+                        && o.skip_reason.as_deref() != Some("already_open")
+                    {
+                        summary.requested_launches += 1;
+                    }
+                    summary.mapped_windows += 1;
+                    summary.placed_windows += 1;
+                }
+                WindowOutcomeState::PlacementFailed => {
+                    if o.launch_strategy != "browser_self_reopen"
+                        && o.launch_strategy != "shared_process"
+                    {
+                        summary.requested_launches += 1;
+                    }
+                    summary.failed += 1;
+                }
+            }
+        }
+        let arranged_workspaces = self
+            .arranged
+            .iter()
+            .map(|(ws, _)| ws.clone())
+            .collect();
+        RestoreJsonReport {
+            schema: OUTCOME_SCHEMA,
+            layout: layout.to_string(),
+            dry_run,
+            transaction_id: self
+                .pending_transaction
+                .as_ref()
+                .map(|tx| tx.transaction_id.clone()),
+            summary,
+            windows: self.outcomes.clone(),
+            pending_transaction: self.pending_transaction.clone(),
+            arranged_workspaces,
+        }
+    }
 }
 
 /// Progress events emitted by [`restore_with_progress`] and
@@ -1560,7 +1782,9 @@ pub fn switch_with_progress(
     // Bail before closing any windows if saving the rollback snapshot fails.
     if save_previous {
         if opts.dry_run {
-            println!("# save current live session to `{}`", crate::store::PREVIOUS);
+            if !opts.quiet_dry_run {
+                println!("# save current live session to `{}`", crate::store::PREVIOUS);
+            }
         } else {
             let prev = crate::capture::snapshot_with(crate::store::PREVIOUS, &cfg).map_err(|e| {
                 anyhow::anyhow!(
@@ -1593,7 +1817,9 @@ pub fn switch_with_progress(
                 format!("{} ({})", c.class, c.title)
             };
             if opts.dry_run {
-                println!("# close {lbl} ({})", c.address);
+                if !opts.quiet_dry_run {
+                    println!("# close {lbl} ({})", c.address);
+                }
                 report.closed.push(lbl);
             } else {
                 match hypr::close_window(&c.address) {
@@ -1642,7 +1868,9 @@ pub fn switch_with_progress(
             continue;
         };
         if opts.dry_run {
-            println!("# move {} to workspace {ws}", label(w));
+            if !opts.quiet_dry_run {
+                println!("# move {} to workspace {ws}", label(w));
+            }
             continue;
         }
         let mut effects =
@@ -1807,6 +2035,53 @@ fn ensure_workspace_monitors(
     moved
 }
 
+fn init_window_outcome(entry_index: usize, w: &WindowEntry) -> WindowOutcome {
+    let class = if !w.initial_class.is_empty() {
+        w.initial_class.clone()
+    } else {
+        w.class.clone()
+    };
+    let workspace = workspace_selector(w).unwrap_or_else(|_| {
+        if w.workspace_id > 0 {
+            w.workspace_id.to_string()
+        } else {
+            w.workspace_name.clone()
+        }
+    });
+    let strategy = if w.secondary && w.launch.new_window.is_none() {
+        if w.launch.browser.is_some() {
+            "browser_self_reopen".to_string()
+        } else {
+            "shared_process".to_string()
+        }
+    } else {
+        w.launch.strategy().as_str().to_string()
+    };
+    let desktop_id = w.launch.desktop.as_ref().and_then(|d| d.id.clone());
+    let argv0 = w.launch.argv.first().map(String::as_str);
+    let distinct = crate::preflight::desktop_launcher_distinct(
+        argv0,
+        w.launch.desktop.as_ref(),
+        Some(&w.launch.env),
+    );
+    WindowOutcome {
+        entry_index,
+        class,
+        workspace,
+        floating: w.floating,
+        launch_strategy: strategy,
+        desktop_id,
+        desktop_launcher_distinct: distinct,
+        state: WindowOutcomeState::Skipped,
+        skip_reason: None,
+        process_outcome: ProcessOutcome::NotRun,
+        exit_code: None,
+        error_category: None,
+        missing_libraries: Vec::new(),
+        detail: None,
+    }
+}
+
 fn restore_inner(
     layout: &Layout,
     opts: &Options,
@@ -1814,6 +2089,14 @@ fn restore_inner(
     on_progress: &mut impl FnMut(RestoreEvent),
     report: &mut Report,
 ) -> Result<()> {
+    let cfg = crate::config::Config::load().unwrap_or_default();
+    let mut outcomes: Vec<WindowOutcome> = layout
+        .windows
+        .iter()
+        .enumerate()
+        .map(|(idx, w)| init_window_outcome(idx, w))
+        .collect();
+
     // Live window of each layout entry that has one: (entry index, address).
     let mut assigned: Vec<(usize, String)> = Vec::new();
 
@@ -1838,7 +2121,7 @@ fn restore_inner(
     // (the bar widget) right away rather than after the fix-up wait. Best
     // effort; a failed note must not stop the restore.
     if !opts.dry_run {
-        clear_pending_restore();
+        supersede_pending_restore_if_any();
         if let Err(e) = crate::store::record_restored(&layout.name) {
             eprintln!(
                 "encore: recording `{}` as restored failed: {e:#}",
@@ -1849,9 +2132,19 @@ fn restore_inner(
 
     // Entries that would be launched, in layout order.
     let mut candidates: Vec<&WindowEntry> = Vec::new();
-    for w in &layout.windows {
+    for (idx, w) in layout.windows.iter().enumerate() {
         match skip_reason(w) {
-            Some(why) => report.skipped.push((label(w), why.into())),
+            Some(why) => {
+                report.skipped.push((label(w), why.into()));
+                outcomes[idx].state = WindowOutcomeState::Skipped;
+                outcomes[idx].skip_reason = Some(if w.disabled {
+                    "disabled".into()
+                } else if w.secondary && w.launch.new_window.is_none() {
+                    "shared_process".into()
+                } else {
+                    "no_command".into()
+                });
+            }
             None => candidates.push(w),
         }
     }
@@ -1864,7 +2157,10 @@ fn restore_inner(
             match m {
                 Some(j) => {
                     let c = &live[j];
-                    assigned.push((index_of(layout, w), c.address.clone()));
+                    let entry_idx = index_of(layout, w);
+                    assigned.push((entry_idx, c.address.clone()));
+                    outcomes[entry_idx].state = WindowOutcomeState::Skipped;
+                    outcomes[entry_idx].skip_reason = Some("already_open".into());
                     report.skipped.push((
                         label(w),
                         format!(
@@ -1933,16 +2229,76 @@ fn restore_inner(
     let total = candidates.len();
     for k in 0..candidates.len() {
         let w = candidates[k];
-        let Some(cmd) = (if opts.dry_run {
+        let entry_idx = index_of(layout, w);
+        let Some(mut cmd) = (if opts.dry_run {
             w.shell_command()
         } else {
             w.restore_command()
         }) else {
+            outcomes[entry_idx].state = WindowOutcomeState::Skipped;
+            outcomes[entry_idx].skip_reason = Some("no_command".into());
             continue;
         };
+
+        // Deterministic pre-dispatch check (missing binary, non-executable,
+        // or ELF missing shared library under the launch environment).
+        if let Err(err) = crate::preflight::check_launch(w) {
+            let mut recovered_via_desktop = false;
+            if matches!(err, crate::preflight::PreflightError::LibraryLoadError { .. })
+                && cfg.desktop_fallback_on_loader_error
+                && outcomes[entry_idx].desktop_launcher_distinct
+            {
+                if let Some(d) = w.launch.desktop.as_ref().filter(|d| !d.relaunch) {
+                    let has_doc_args =
+                        crate::preflight::has_unpreserved_positional_args(&w.launch.argv, d);
+                    if !has_doc_args && crate::preflight::check_desktop_launch(d).is_ok() {
+                        if let Some(dcmd) = d.shell_command() {
+                            cmd = dcmd;
+                            outcomes[entry_idx].launch_strategy = "desktop_fallback".into();
+                            outcomes[entry_idx].detail = Some(format!(
+                                "raw binary failed loader check ({}); fell back to distinct desktop entry",
+                                err.sanitized_detail()
+                            ));
+                            report.notes.push((
+                                label(w),
+                                format!(
+                                    "{}; fell back to distinct desktop entry `{}`",
+                                    err.sanitized_detail(),
+                                    d.id.as_deref().unwrap_or("desktop")
+                                ),
+                            ));
+                            recovered_via_desktop = true;
+                        }
+                    }
+                }
+            }
+            if !recovered_via_desktop {
+                let mut detail = err.sanitized_detail();
+                if matches!(err, crate::preflight::PreflightError::LibraryLoadError { .. })
+                    && outcomes[entry_idx].desktop_launcher_distinct
+                {
+                    if let Some(did) = outcomes[entry_idx].desktop_id.as_deref() {
+                        detail.push_str(&format!(
+                            " (distinct desktop entry `{did}` is available; add it to desktop_relaunch or app_capture_env in config.toml)"
+                        ));
+                    }
+                }
+                outcomes[entry_idx].state = WindowOutcomeState::ProcessFailed;
+                outcomes[entry_idx].process_outcome = ProcessOutcome::Failed;
+                outcomes[entry_idx].error_category = Some(err.category().into());
+                outcomes[entry_idx].missing_libraries = err.missing_libs().to_vec();
+                outcomes[entry_idx].detail = Some(detail.clone());
+                report.failed.push((label(w), detail));
+                continue;
+            }
+        }
+
         let mut effects = match effects_for(w, &layout.monitors, connected.as_deref()) {
             Ok(e) => e,
             Err(why) => {
+                outcomes[entry_idx].state = WindowOutcomeState::PlacementFailed;
+                outcomes[entry_idx].error_category = Some("placement_error".into());
+                outcomes[entry_idx].detail = Some("invalid workspace selector".into());
                 report.failed.push((label(w), why));
                 continue;
             }
@@ -1954,7 +2310,9 @@ fn restore_inner(
         let mut leader_just_up = false;
         if let Some(j) = leader {
             if opts.dry_run {
-                println!("# after a window of {} has appeared", label(candidates[j]));
+                if !opts.quiet_dry_run {
+                    println!("# after a window of {} has appeared", label(candidates[j]));
+                }
             } else if let (false, Some(known), Some(waiter)) =
                 (up[j], known.as_mut(), waiter.as_mut())
             {
@@ -1973,6 +2331,7 @@ fn restore_inner(
                         if !assigned.iter().any(|(e, _)| *e == entry_idx) {
                             assigned.push((entry_idx, addr));
                             skip_fixup.insert(entry_idx);
+                            outcomes[entry_idx].state = WindowOutcomeState::Placed;
                         }
                     }
                 } else {
@@ -1996,7 +2355,9 @@ fn restore_inner(
         // like a browser's other windows.
         if let (true, Some(_)) = (w.secondary, leader) {
             if opts.dry_run {
-                println!("# unless {} has reopened it by itself", w.class);
+                if !opts.quiet_dry_run {
+                    println!("# unless {} has reopened it by itself", w.class);
+                }
             } else if let Some(known) = known.as_mut() {
                 if leader_just_up {
                     thread::sleep(SELF_REOPEN_SETTLE);
@@ -2004,6 +2365,9 @@ fn restore_inner(
                 let now = hypr::clients().unwrap_or_default();
                 if let Some(a) = find_new_window(&Expect::of(w, false), known, &now, &read_exe) {
                     known.insert(a);
+                    outcomes[entry_idx].state = WindowOutcomeState::Placed;
+                    outcomes[entry_idx].launch_strategy = "shared_process".into();
+                    outcomes[entry_idx].process_outcome = ProcessOutcome::NotRun;
                     report
                         .skipped
                         .push((label(w), "the app reopened it by itself".into()));
@@ -2063,6 +2427,7 @@ fn restore_inner(
                             if !assigned.iter().any(|(e, _)| *e == j_idx) {
                                 assigned.push((j_idx, addr));
                                 skip_fixup.insert(j_idx);
+                                outcomes[j_idx].state = WindowOutcomeState::Placed;
                             }
                         }
                     }
@@ -2083,7 +2448,9 @@ fn restore_inner(
         let mut handoff_rule = None;
         if handed_off {
             if opts.dry_run {
-                println!("# window rule {}", handoff_rule_preview(w, &effects));
+                if !opts.quiet_dry_run {
+                    println!("# window rule {}", handoff_rule_preview(w, &effects));
+                }
             } else if known.is_some() {
                 match HandoffRule::install(w, &effects) {
                     Ok(r) => handoff_rule = Some(r),
@@ -2102,12 +2469,21 @@ fn restore_inner(
             label: label(w),
         });
         if opts.dry_run {
-            println!("exec [{rules}] {cmd}");
+            if !opts.quiet_dry_run {
+                println!("exec [{rules}] {cmd}");
+            }
+            outcomes[entry_idx].state = WindowOutcomeState::Planned;
         } else {
             if let Err(e) = hypr::exec_with_rules(&rules, &cmd) {
+                outcomes[entry_idx].state = WindowOutcomeState::ProcessFailed;
+                outcomes[entry_idx].process_outcome = ProcessOutcome::Failed;
+                outcomes[entry_idx].error_category = Some("dispatch_error".into());
+                outcomes[entry_idx].detail = Some("compositor exec dispatch failed".into());
                 report.failed.push((label(w), format!("{e:#}")));
                 continue;
             }
+            outcomes[entry_idx].state = WindowOutcomeState::DispatchAccepted;
+            outcomes[entry_idx].process_outcome = ProcessOutcome::Unknown;
             let mut waited_for_handoff = false;
             if let (true, Some(known), Some(waiter)) = (handed_off, known.as_mut(), waiter.as_mut())
             {
@@ -2175,6 +2551,7 @@ fn restore_inner(
                     {
                         assigned.push((entry_idx, addr));
                         skip_fixup.insert(entry_idx);
+                        outcomes[entry_idx].state = WindowOutcomeState::Placed;
                     }
                 } else {
                     // Already waited 10-20s with no window; don't burn another
@@ -2217,6 +2594,25 @@ fn restore_inner(
             report,
         );
         let arrange_list = arrange_entries(layout, &launched, &outcome.resolved);
+        for (idx, _) in &outcome.resolved {
+            if let Some(o) = outcomes.get_mut(*idx) {
+                o.state = WindowOutcomeState::Placed;
+                o.skip_reason = None;
+            }
+        }
+        for (idx, _) in &outcome.failed_entries {
+            if let Some(o) = outcomes.get_mut(*idx) {
+                o.state = WindowOutcomeState::PlacementFailed;
+                o.error_category = Some("placement_error".into());
+                o.detail = Some("failed to apply saved workspace/geometry".into());
+            }
+        }
+        for &idx in &outcome.unresolved {
+            if let Some(o) = outcomes.get_mut(idx) {
+                o.state = WindowOutcomeState::PendingMapping;
+                o.skip_reason = None;
+            }
+        }
         assigned.extend(outcome.resolved);
         for (ws, mon) in ensure_workspace_monitors(layout, &live_monitors) {
             report
@@ -2236,6 +2632,9 @@ fn restore_inner(
         restore_groups(layout, &assigned, on_progress, report);
         if !outcome.unresolved.is_empty() {
             if let Some(instance) = crate::guard::hyprland_instance() {
+                let now_secs = unix_now_secs();
+                let expires_at = now_secs.saturating_add(PENDING_RESTORE_TTL.as_secs());
+                let tx_id = generate_transaction_id();
                 let live_snapshot = hypr::clients().unwrap_or_default();
                 let assigned_identities: Vec<AssignedIdentity> = assigned
                     .iter()
@@ -2253,10 +2652,14 @@ fn restore_inner(
                     })
                     .collect();
                 let tx = PendingRestore {
-                    instance,
-                    expires_at: unix_now_secs().saturating_add(PENDING_RESTORE_TTL.as_secs()),
+                    transaction_id: tx_id.clone(),
+                    created_at: now_secs,
+                    instance: instance.clone(),
+                    expires_at,
                     layout: layout.clone(),
-                    unresolved: outcome.unresolved,
+                    unresolved: outcome.unresolved.clone(),
+                    resolved_entries: Vec::new(),
+                    reconciled_workspaces: Vec::new(),
                     assigned: assigned.clone(),
                     assigned_identities,
                     seen_addresses: outcome
@@ -2269,9 +2672,26 @@ fn restore_inner(
                     arrange_on_screen: opts.arrange_on_screen,
                 };
                 let _ = save_pending_restore(&tx);
+                let tx_status = RestoreTransactionStatus {
+                    schema: OUTCOME_SCHEMA,
+                    transaction_id: tx_id,
+                    instance,
+                    layout: layout.name.clone(),
+                    status: TransactionDisposition::Pending,
+                    reason: None,
+                    created_at: now_secs,
+                    updated_at: now_secs,
+                    expires_at,
+                    resolved_entries: Vec::new(),
+                    unresolved_entries: outcome.unresolved,
+                    reconciled_workspaces: Vec::new(),
+                };
+                let _ = save_transaction_status(&tx_status);
+                report.pending_transaction = Some(tx_status);
             }
         }
     }
+    report.outcomes = outcomes;
     if crate::config::Config::load()
         .map(|c| c.restore_herdr_sessions)
         .unwrap_or(true)
@@ -2561,6 +2981,7 @@ pub struct AssignedIdentity {
 struct FixupOutcome {
     resolved: Vec<(usize, String)>,
     unresolved: Vec<usize>,
+    failed_entries: Vec<(usize, String)>,
     seen_clients: Vec<SeenClient>,
 }
 
@@ -2571,10 +2992,18 @@ struct FixupOutcome {
 /// changes.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PendingRestore {
+    #[serde(default)]
+    pub transaction_id: String,
+    #[serde(default)]
+    pub created_at: u64,
     pub instance: String,
     pub expires_at: u64,
     pub layout: Layout,
     pub unresolved: Vec<usize>,
+    #[serde(default)]
+    pub resolved_entries: Vec<usize>,
+    #[serde(default)]
+    pub reconciled_workspaces: Vec<String>,
     pub assigned: Vec<(usize, String)>,
     #[serde(default)]
     pub assigned_identities: Vec<AssignedIdentity>,
@@ -2586,6 +3015,7 @@ pub struct PendingRestore {
 }
 
 const PENDING_RESTORE_FILE: &str = "pending-restore.json";
+const LAST_TRANSACTION_FILE: &str = "last-restore-transaction.json";
 
 fn unix_now_secs() -> u64 {
     std::time::SystemTime::now()
@@ -2594,8 +3024,49 @@ fn unix_now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+fn generate_transaction_id() -> String {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    format!("tx-{ms}-{}", std::process::id())
+}
+
 fn pending_restore_path_in(dir: &std::path::Path) -> PathBuf {
     dir.join(PENDING_RESTORE_FILE)
+}
+
+fn last_transaction_path_in(dir: &std::path::Path) -> PathBuf {
+    dir.join(LAST_TRANSACTION_FILE)
+}
+
+fn write_json_atomic_0600<T: serde::Serialize>(path: &std::path::Path, val: &T) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("state.json");
+    let tmp = path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join(format!("{name}.tmp.{}", std::process::id()));
+    let bytes = serde_json::to_vec(val)?;
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    f.write_all(&bytes)?;
+    f.sync_all()?;
+    drop(f);
+    fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 pub fn has_pending_restore() -> bool {
@@ -2606,29 +3077,102 @@ pub fn clear_pending_restore() {
     let _ = fs::remove_file(pending_restore_path_in(&crate::store::state_dir()));
 }
 
+fn save_transaction_status(st: &RestoreTransactionStatus) -> Result<()> {
+    write_json_atomic_0600(&last_transaction_path_in(&crate::store::state_dir()), st)
+}
+
+fn save_transaction_status_in(dir: &std::path::Path, st: &RestoreTransactionStatus) -> Result<()> {
+    write_json_atomic_0600(&last_transaction_path_in(dir), st)
+}
+
+fn load_transaction_status_in(dir: &std::path::Path) -> Option<RestoreTransactionStatus> {
+    let text = fs::read_to_string(last_transaction_path_in(dir)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// Read the most recent late-arrival transaction status for `instance` (or any
+/// instance when `instance` is `None`). If an active pending transaction has
+/// already expired past its TTL, reflects `ExpiredUnmapped` (or
+/// `PartiallyReconciled`) without mutating state.
+pub fn last_transaction_status(instance: Option<&str>) -> Option<RestoreTransactionStatus> {
+    last_transaction_status_in(&crate::store::state_dir(), instance, unix_now_secs())
+}
+
+pub fn last_transaction_status_in(
+    dir: &std::path::Path,
+    instance: Option<&str>,
+    now_secs: u64,
+) -> Option<RestoreTransactionStatus> {
+    let mut st = load_transaction_status_in(dir)?;
+    if let Some(inst) = instance.filter(|i| !i.is_empty()) {
+        if st.instance != inst {
+            return None;
+        }
+    }
+    if st.status == TransactionDisposition::Pending && now_secs >= st.expires_at {
+        st.status = if st.resolved_entries.is_empty() {
+            TransactionDisposition::ExpiredUnmapped
+        } else {
+            TransactionDisposition::PartiallyReconciled
+        };
+        st.reason = Some("ttl_expired".into());
+    }
+    Some(st)
+}
+
+fn tx_status_from_pending(
+    tx: &PendingRestore,
+    status: TransactionDisposition,
+    reason: Option<String>,
+    now_secs: u64,
+) -> RestoreTransactionStatus {
+    RestoreTransactionStatus {
+        schema: OUTCOME_SCHEMA,
+        transaction_id: if tx.transaction_id.is_empty() {
+            format!("tx-{}", tx.expires_at)
+        } else {
+            tx.transaction_id.clone()
+        },
+        instance: tx.instance.clone(),
+        layout: tx.layout.name.clone(),
+        status,
+        reason,
+        created_at: if tx.created_at > 0 {
+            tx.created_at
+        } else {
+            now_secs
+        },
+        updated_at: now_secs,
+        expires_at: tx.expires_at,
+        resolved_entries: tx.resolved_entries.clone(),
+        unresolved_entries: tx.unresolved.clone(),
+        reconciled_workspaces: tx.reconciled_workspaces.clone(),
+    }
+}
+
+/// Mark any active pending-restore transaction as superseded before starting a
+/// new restore, then remove `pending-restore.json`.
+fn supersede_pending_restore_if_any() {
+    let dir = crate::store::state_dir();
+    if let Some(tx) = load_pending_restore_in(&dir) {
+        let now = unix_now_secs();
+        let st = tx_status_from_pending(
+            &tx,
+            TransactionDisposition::Cancelled,
+            Some("superseded_by_new_restore".into()),
+            now,
+        );
+        let _ = save_transaction_status_in(&dir, &st);
+    }
+    clear_pending_restore();
+}
+
 fn save_pending_restore(tx: &PendingRestore) -> Result<()> {
     save_pending_restore_in(&crate::store::state_dir(), tx)
 }
 
 fn save_pending_restore_in(dir: &std::path::Path, tx: &PendingRestore) -> Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-
-    fs::create_dir_all(dir)?;
-    let path = pending_restore_path_in(dir);
-    let tmp = dir.join(format!("{PENDING_RESTORE_FILE}.tmp.{}", std::process::id()));
-    let bytes = serde_json::to_vec(tx)?;
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    f.write_all(&bytes)?;
-    f.sync_all()?;
-    drop(f);
-    fs::rename(&tmp, &path)?;
-    Ok(())
+    write_json_atomic_0600(&pending_restore_path_in(dir), tx)
 }
 
 fn load_pending_restore_in(dir: &std::path::Path) -> Option<PendingRestore> {
@@ -2716,7 +3260,24 @@ pub fn reconcile_pending_restore() -> Option<(String, Report)> {
         }
     };
     let instance = crate::guard::hyprland_instance();
-    if !pending_restore_active(&tx, unix_now_secs(), instance.as_deref()) {
+    let now_secs = unix_now_secs();
+    if !pending_restore_active(&tx, now_secs, instance.as_deref()) {
+        let (status, reason) = if instance
+            .as_deref()
+            .is_none_or(|i| i.is_empty() || i != tx.instance)
+        {
+            (TransactionDisposition::Cancelled, "instance_changed")
+        } else if now_secs >= tx.expires_at {
+            if tx.resolved_entries.is_empty() {
+                (TransactionDisposition::ExpiredUnmapped, "ttl_expired")
+            } else {
+                (TransactionDisposition::PartiallyReconciled, "ttl_expired")
+            }
+        } else {
+            (TransactionDisposition::Reconciled, "completed")
+        };
+        let st = tx_status_from_pending(&tx, status, Some(reason.into()), now_secs);
+        let _ = save_transaction_status_in(&dir, &st);
         clear_pending_restore();
         return None;
     }
@@ -2909,7 +3470,13 @@ pub fn reconcile_pending_restore() -> Option<(String, Report)> {
     }
 
     tx.unresolved.retain(|idx| !newly_resolved.contains(idx));
+    for &idx in &newly_resolved {
+        if !tx.resolved_entries.contains(&idx) {
+            tx.resolved_entries.push(idx);
+        }
+    }
 
+    let mut skipped_by_closed_peer_guard = false;
     if tx.arrange {
         let fresh_live = hypr::clients().unwrap_or(live);
         let mut affected_entries: Vec<&WindowEntry> = Vec::new();
@@ -2928,6 +3495,18 @@ pub fn reconcile_pending_restore() -> Option<(String, Report)> {
                 &fresh_live,
             ) {
                 affected_entries.push(w);
+            } else {
+                // Only flag closed-peer guard when no more unresolved entries
+                // remain on this workspace (i.e., a previously assigned sibling
+                // was closed or moved by the user).
+                let still_waiting = tx.unresolved.iter().any(|&u| {
+                    tx.layout.windows.get(u).is_some_and(|uw| {
+                        !uw.floating && !uw.disabled && same_workspace(uw, w.workspace_id, &w.workspace_name)
+                    })
+                });
+                if !still_waiting {
+                    skipped_by_closed_peer_guard = true;
+                }
             }
         }
         if !affected_entries.is_empty() {
@@ -2941,13 +3520,31 @@ pub fn reconcile_pending_restore() -> Option<(String, Report)> {
                 &mut report,
             );
             restore_groups(&tx.layout, &tx.assigned, &mut noop, &mut report);
+            for (ws, _) in &report.arranged {
+                if !tx.reconciled_workspaces.contains(ws) {
+                    tx.reconciled_workspaces.push(ws.clone());
+                }
+            }
         }
     }
 
     let layout_name = tx.layout.name.clone();
+    let now_done = unix_now_secs();
     if tx.unresolved.is_empty() {
+        let (status, reason) = if skipped_by_closed_peer_guard {
+            (
+                TransactionDisposition::Cancelled,
+                Some("closed_peer_guard".into()),
+            )
+        } else {
+            (TransactionDisposition::Reconciled, None)
+        };
+        let st = tx_status_from_pending(&tx, status, reason, now_done);
+        let _ = save_transaction_status_in(&dir, &st);
         clear_pending_restore();
     } else {
+        let st = tx_status_from_pending(&tx, TransactionDisposition::Pending, None, now_done);
+        let _ = save_transaction_status_in(&dir, &st);
         let _ = save_pending_restore_in(&dir, &tx);
     }
     Some((layout_name, report))
@@ -3000,6 +3597,7 @@ fn fix_placement(
         return FixupOutcome {
             resolved: Vec::new(),
             unresolved: Vec::new(),
+            failed_entries: Vec::new(),
             seen_clients: before
                 .into_iter()
                 .map(|c| SeenClient {
@@ -3155,8 +3753,10 @@ fn fix_placement(
         errors.retain(|_| *k.next().unwrap());
     }
     let mut unresolved = Vec::new();
+    let mut failed_entries = Vec::new();
     for (p, e) in pending.iter().zip(errors) {
         if let Some(e) = e {
+            failed_entries.push((p.entry, e.clone()));
             report.failed.push((p.label.clone(), e));
         } else {
             unresolved.push(p.entry);
@@ -3181,6 +3781,7 @@ fn fix_placement(
     FixupOutcome {
         resolved,
         unresolved,
+        failed_entries,
         seen_clients,
     }
 }
@@ -5398,10 +5999,14 @@ mod tests {
             on_leave: None,
         };
         let tx = PendingRestore {
+            transaction_id: "tx-test-1".into(),
+            created_at: 1000,
             instance: "sig-a".into(),
             expires_at: 1090,
             layout,
             unresolved: vec![0],
+            resolved_entries: Vec::new(),
+            reconciled_workspaces: Vec::new(),
             assigned: vec![(1, "0xeditor".into())],
             assigned_identities: vec![AssignedIdentity {
                 entry: 1,
@@ -5555,5 +6160,160 @@ mod tests {
             &[saved_mon],
             &[live_mon]
         ));
+    }
+
+    #[test]
+    fn restore_json_report_counts_and_privacy() {
+        let rep = Report {
+            outcomes: vec![
+            // Same-process browser Window A (leader): 1 requested launch, 1 mapped/placed
+            WindowOutcome {
+                entry_index: 0,
+                class: "google-chrome".into(),
+                workspace: "2".into(),
+                floating: true,
+                launch_strategy: "browser".into(),
+                desktop_id: None,
+                desktop_launcher_distinct: false,
+                state: WindowOutcomeState::Placed,
+                skip_reason: None,
+                process_outcome: ProcessOutcome::Unknown,
+                exit_code: None,
+                error_category: None,
+                missing_libraries: Vec::new(),
+                detail: None,
+            },
+            // Same-process browser Window B (self-reopened): 0 extra launches, 1 mapped/placed
+            WindowOutcome {
+                entry_index: 1,
+                class: "google-chrome".into(),
+                workspace: "2".into(),
+                floating: true,
+                launch_strategy: "browser_self_reopen".into(),
+                desktop_id: None,
+                desktop_launcher_distinct: false,
+                state: WindowOutcomeState::Placed,
+                skip_reason: None,
+                process_outcome: ProcessOutcome::NotRun,
+                exit_code: None,
+                error_category: None,
+                missing_libraries: Vec::new(),
+                detail: None,
+            },
+            // Missing binary: 0 launched, 1 failed
+            WindowOutcome {
+                entry_index: 2,
+                class: "missing-app".into(),
+                workspace: "1".into(),
+                floating: false,
+                launch_strategy: "argv".into(),
+                desktop_id: None,
+                desktop_launcher_distinct: false,
+                state: WindowOutcomeState::ProcessFailed,
+                skip_reason: None,
+                process_outcome: ProcessOutcome::Failed,
+                exit_code: None,
+                error_category: Some("executable_not_found".into()),
+                missing_libraries: Vec::new(),
+                detail: Some("executable not found: missing-app".into()),
+            },
+            // Slow app: dispatched, pending mapping
+            WindowOutcome {
+                entry_index: 3,
+                class: "slow-app".into(),
+                workspace: "1".into(),
+                floating: false,
+                launch_strategy: "argv".into(),
+                desktop_id: Some("slow-app".into()),
+                desktop_launcher_distinct: false,
+                state: WindowOutcomeState::PendingMapping,
+                skip_reason: None,
+                process_outcome: ProcessOutcome::Unknown,
+                exit_code: None,
+                error_category: None,
+                missing_libraries: Vec::new(),
+                detail: None,
+            },
+            ],
+            pending_transaction: Some(RestoreTransactionStatus {
+                schema: OUTCOME_SCHEMA,
+                transaction_id: "tx-123".into(),
+                instance: "inst-a".into(),
+                layout: "last".into(),
+                status: TransactionDisposition::Pending,
+                reason: None,
+                created_at: 100,
+                updated_at: 100,
+                expires_at: 190,
+                resolved_entries: Vec::new(),
+                unresolved_entries: vec![3],
+                reconciled_workspaces: Vec::new(),
+            }),
+            arranged: vec![("workspace 2".into(), "in place".into())],
+            // Raw not_arranged might have a personal title in human text; JSON report omits it.
+            not_arranged: vec![("workspace 1: Secret Private Title".into(), "partial".into())],
+            ..Default::default()
+        };
+
+        let json_rep = rep.to_json_report("last", false);
+        assert_eq!(json_rep.schema, OUTCOME_SCHEMA);
+        assert_eq!(json_rep.transaction_id.as_deref(), Some("tx-123"));
+        assert_eq!(json_rep.summary.total_entries, 4);
+        assert_eq!(json_rep.summary.enabled_entries, 4);
+        assert_eq!(json_rep.summary.expected_windows, 4);
+        // Leader browser + slow-app = 2 launches (not 3: self-reopened Window B didn't spawn a second process; missing-app failed preflight)
+        assert_eq!(json_rep.summary.requested_launches, 2);
+        assert_eq!(json_rep.summary.mapped_windows, 2);
+        assert_eq!(json_rep.summary.placed_windows, 2);
+        assert_eq!(json_rep.summary.failed, 1);
+        assert_eq!(json_rep.summary.pending, 1);
+
+        let serialized = serde_json::to_string(&json_rep).unwrap();
+        assert!(!serialized.contains("Secret Private Title"));
+    }
+
+    #[test]
+    fn transaction_status_tracks_expiry_and_instance_scoping() {
+        let dir = std::env::temp_dir().join(format!(
+            "encore-tx-status-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let pending = RestoreTransactionStatus {
+            schema: OUTCOME_SCHEMA,
+            transaction_id: "tx-exp-1".into(),
+            instance: "inst-a".into(),
+            layout: "last".into(),
+            status: TransactionDisposition::Pending,
+            reason: None,
+            created_at: 1000,
+            updated_at: 1000,
+            expires_at: 1090,
+            resolved_entries: Vec::new(),
+            unresolved_entries: vec![0],
+            reconciled_workspaces: Vec::new(),
+        };
+        save_transaction_status_in(&dir, &pending).unwrap();
+
+        // Active before deadline on matching instance
+        let live = last_transaction_status_in(&dir, Some("inst-a"), 1050).unwrap();
+        assert_eq!(live.status, TransactionDisposition::Pending);
+        // Hidden on a different Hyprland instance
+        assert!(last_transaction_status_in(&dir, Some("inst-b"), 1050).is_none());
+        // Transitions cleanly to ExpiredUnmapped past TTL
+        let expired = last_transaction_status_in(&dir, Some("inst-a"), 1090).unwrap();
+        assert_eq!(expired.status, TransactionDisposition::ExpiredUnmapped);
+        assert_eq!(expired.reason.as_deref(), Some("ttl_expired"));
+
+        // Partial resolution before expiry reports PartiallyReconciled past TTL
+        let mut partial = pending.clone();
+        partial.resolved_entries = vec![1];
+        save_transaction_status_in(&dir, &partial).unwrap();
+        let part_exp = last_transaction_status_in(&dir, Some("inst-a"), 1090).unwrap();
+        assert_eq!(part_exp.status, TransactionDisposition::PartiallyReconciled);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

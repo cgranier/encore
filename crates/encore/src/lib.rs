@@ -17,6 +17,7 @@ pub mod hypr;
 pub mod mode_memory;
 pub mod model;
 pub mod new_window;
+pub mod preflight;
 pub mod profile;
 pub mod quit;
 pub mod restore;

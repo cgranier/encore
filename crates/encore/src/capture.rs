@@ -560,7 +560,7 @@ pub fn snapshot_with(name: &str, cfg: &Config) -> Result<Layout> {
         let mut launch = Launch {
             argv,
             cwd,
-            env: pick_env_with_extra(environ, &cfg.capture_env),
+            env: BTreeMap::new(),
             ..Default::default()
         };
         let program_names: Vec<&str> = launch
@@ -633,7 +633,15 @@ pub fn snapshot_with(name: &str, cfg: &Config) -> Result<Layout> {
             };
             let entries = desktop_entries.get_or_insert_with(desktop::load_entries);
             launch.desktop = desktop::resolve(&facts, entries);
+            if let Some(d) = launch.desktop.as_mut() {
+                if cfg.prefers_desktop_relaunch(&c.class, &c.initial_class, d.id.as_deref()) {
+                    d.relaunch = true;
+                }
+            }
         }
+        let desktop_id = launch.desktop.as_ref().and_then(|d| d.id.as_deref());
+        let extra_env = cfg.extra_capture_env_for(&c.class, &c.initial_class, desktop_id);
+        launch.env = pick_env_with_extra(environ, &extra_env);
         if !herdr_captured
             && cfg.restore_herdr_sessions
             && crate::herdr::is_herdr_window(&c.class, &c.initial_class, &program_names)

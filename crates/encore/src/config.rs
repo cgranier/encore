@@ -164,6 +164,20 @@ pub struct Config {
     /// Extra environment variable names preserved from `/proc/<pid>/environ`
     /// on capture and set again on restore (in addition to `CAPTURED_ENV`).
     pub capture_env: Vec<String>,
+    /// Per-app extra environment variable names preserved from
+    /// `/proc/<pid>/environ` on capture, keyed by window class or desktop
+    /// entry ID pattern (`prefix*` globs supported). Prefer this over global
+    /// `capture_env` for runtime library vars like `LD_LIBRARY_PATH`.
+    pub app_capture_env: BTreeMap<String, Vec<String>>,
+    /// Window classes or desktop entry IDs (`prefix*` globs supported) whose
+    /// matched `.desktop` entry should be used for relaunch instead of
+    /// replaying `/proc/<pid>/cmdline` (useful for wrapper-launched apps).
+    pub desktop_relaunch: Vec<String>,
+    /// When `true`, if raw `argv` fails the ELF dynamic-loader preflight
+    /// (`library_load_error`) and the entry has an unambiguous, distinct,
+    /// verified `.desktop` entry without unpreserved document arguments,
+    /// fall back to that desktop entry once instead of failing.
+    pub desktop_fallback_on_loader_error: bool,
     /// Set `profile.exit_type` to `Normal` in each profile of a
     /// Chromium-family browser before restore relaunches it (see
     /// [`crate::profile`]).
@@ -223,6 +237,9 @@ impl Default for Config {
                 .collect(),
             relaunch_foreground: Vec::new(),
             capture_env: Vec::new(),
+            app_capture_env: BTreeMap::new(),
+            desktop_relaunch: Vec::new(),
+            desktop_fallback_on_loader_error: false,
             mark_browser_clean_exit: true,
             new_window_commands: BTreeMap::new(),
             never_signal: Vec::new(),
@@ -322,6 +339,45 @@ impl Config {
         self.relaunch_foreground
             .iter()
             .any(|p| names.iter().any(|n| !n.is_empty() && class_matches(p, n)))
+    }
+
+    /// Whether a window matching `class`, `initial_class`, or `desktop_id` is
+    /// opted into launching through its matched `.desktop` entry.
+    pub fn prefers_desktop_relaunch(
+        &self,
+        class: &str,
+        initial_class: &str,
+        desktop_id: Option<&str>,
+    ) -> bool {
+        self.desktop_relaunch.iter().any(|pat| {
+            (!class.is_empty() && class_matches(pat, class))
+                || (!initial_class.is_empty() && class_matches(pat, initial_class))
+                || desktop_id.is_some_and(|id| !id.is_empty() && class_matches(pat, id))
+        })
+    }
+
+    /// Merged extra environment variable names to capture for a window
+    /// (global `capture_env` plus any matching `app_capture_env` entries).
+    pub fn extra_capture_env_for(
+        &self,
+        class: &str,
+        initial_class: &str,
+        desktop_id: Option<&str>,
+    ) -> Vec<String> {
+        let mut out = self.capture_env.clone();
+        for (pat, vars) in &self.app_capture_env {
+            let matched = (!class.is_empty() && class_matches(pat, class))
+                || (!initial_class.is_empty() && class_matches(pat, initial_class))
+                || desktop_id.is_some_and(|id| !id.is_empty() && class_matches(pat, id));
+            if matched {
+                for v in vars {
+                    if !out.contains(v) {
+                        out.push(v.clone());
+                    }
+                }
+            }
+        }
+        out
     }
 }
 
@@ -495,5 +551,41 @@ mod tests {
         assert_eq!(cfg.restore_stagger_ms, 1500);
         assert_eq!(cfg.post_boot_delay_secs, 25);
         assert!(Config::parse("restore_stagger_ms = -1").is_err());
+    }
+
+    #[test]
+    fn per_app_desktop_relaunch_and_capture_env() {
+        let def = Config::default();
+        assert!(def.desktop_relaunch.is_empty());
+        assert!(def.app_capture_env.is_empty());
+        assert!(!def.desktop_fallback_on_loader_error);
+
+        let cfg = Config::parse(
+            r#"
+capture_env = ["GLOBAL_VAR"]
+desktop_relaunch = ["calibre-*", "org.example.App"]
+desktop_fallback_on_loader_error = true
+
+[app_capture_env]
+"calibre-ebook-viewer" = ["CALIBRE_QT_PREFIX", "LD_LIBRARY_PATH", "GLOBAL_VAR"]
+"org.example.*" = ["EXAMPLE_HOME"]
+"#,
+        )
+        .unwrap();
+
+        assert!(cfg.desktop_fallback_on_loader_error);
+        assert!(cfg.prefers_desktop_relaunch("calibre-ebook-viewer", "", None));
+        assert!(cfg.prefers_desktop_relaunch("foo", "", Some("org.example.App")));
+        assert!(!cfg.prefers_desktop_relaunch("firefox", "firefox", Some("firefox")));
+
+        let env_calibre = cfg.extra_capture_env_for("calibre-ebook-viewer", "", None);
+        assert_eq!(
+            env_calibre,
+            vec!["GLOBAL_VAR", "CALIBRE_QT_PREFIX", "LD_LIBRARY_PATH"]
+        );
+        let env_other = cfg.extra_capture_env_for("firefox", "firefox", None);
+        assert_eq!(env_other, vec!["GLOBAL_VAR"]);
+        let env_by_desktop = cfg.extra_capture_env_for("win", "win", Some("org.example.Viewer"));
+        assert_eq!(env_by_desktop, vec!["GLOBAL_VAR", "EXAMPLE_HOME"]);
     }
 }

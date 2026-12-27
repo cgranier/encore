@@ -330,7 +330,62 @@ pub struct ForegroundProcess {
     pub cwd: Option<String>,
 }
 
+/// Which launch mechanism a [`Launch`] uses when producing a command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaunchStrategy {
+    Override,
+    NewWindow,
+    Desktop,
+    Terminal,
+    Browser,
+    Argv,
+    None,
+}
+
+impl LaunchStrategy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Override => "override",
+            Self::NewWindow => "new_window",
+            Self::Desktop => "desktop",
+            Self::Terminal => "terminal",
+            Self::Browser => "browser",
+            Self::Argv => "argv",
+            Self::None => "none",
+        }
+    }
+}
+
 impl Launch {
+    /// Identify which launch strategy this entry resolves to.
+    pub fn strategy(&self) -> LaunchStrategy {
+        if self.command.is_some() {
+            return LaunchStrategy::Override;
+        }
+        if self.new_window.is_some() {
+            return LaunchStrategy::NewWindow;
+        }
+        if self
+            .desktop
+            .as_ref()
+            .is_some_and(|d| d.relaunch && !d.argv.is_empty())
+        {
+            return LaunchStrategy::Desktop;
+        }
+        if self.terminal.is_some() && !self.effective_argv().is_empty() {
+            return LaunchStrategy::Terminal;
+        }
+        if self.browser.is_some() && !self.effective_argv().is_empty() {
+            return LaunchStrategy::Browser;
+        }
+        if !self.effective_argv().is_empty() {
+            LaunchStrategy::Argv
+        } else {
+            LaunchStrategy::None
+        }
+    }
+
     /// The argv a relaunch runs: `argv`, adjusted per window for terminals
     /// (shell directory, optional foreground program) and browsers (this
     /// window's `--app=`, or none for a normal window), or the app's
