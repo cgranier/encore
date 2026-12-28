@@ -79,8 +79,8 @@ pub const DEFAULT_IGNORE_CLASSES: &[&str] = &[
     "hyprpolkitagent",
     "polkit-gnome-authentication-agent-1",
     "org.kde.polkit-kde-authentication-agent-1",
-    // One-off Omarchy agent & update popups.
-    "org.omarchy.agent*",
+    // One-off Omarchy update popups (note: `org.omarchy.agent` sessions launched
+    // from the Omarchy Agents widget are long-lived coding sessions and ARE captured).
     "org.omarchy.update*",
     // File-manager quick-look previews and choosers.
     "org.gnome.NautilusPreviewer",
@@ -418,7 +418,9 @@ mod tests {
         assert!(cfg.is_ignored("WebcamOverlay-small"));
         assert!(cfg.is_ignored("chrome-ping.omacom.io__-Default"));
         assert!(cfg.is_ignored("hyprland-share-picker"));
-        assert!(cfg.is_ignored("org.omarchy.agent-prompt"));
+        assert!(cfg.is_ignored("org.omarchy.update"));
+        assert!(!cfg.is_ignored("org.omarchy.agent"));
+        assert!(cfg.is_terminal("org.omarchy.agent"));
         assert!(cfg.is_title_ignored("Picture-in-Picture"));
         assert!(cfg.is_title_ignored("Save File - Chromium"));
         assert!(!cfg.is_title_ignored("encore - Visual Studio Code"));

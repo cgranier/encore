@@ -220,6 +220,103 @@ pub fn runs_command(kind: TerminalKind, argv: &[String]) -> bool {
     argv.len() > 1 && !split_args(kind, &argv[1..], false).command.is_empty()
 }
 
+/// Rewrite a terminal's direct-launch `argv` (such as Omarchy's
+/// `omarchy-launch-tui --app-id=org.omarchy.agent -e sh -c '... exec "$@"' _ "◆ Antigravity" agy`
+/// or `ghostty -e claude`) so restoring the window resumes the live coding agent
+/// conversation (`session_id`) instead of starting a blank session.
+pub fn rewrite_direct_agent_resume_argv(
+    argv: &[String],
+    agent_name: &str,
+    session_id: &str,
+) -> Option<Vec<String>> {
+    if argv.len() < 2 || session_id.trim().is_empty() {
+        return None;
+    }
+    let target = unwrap_program_name(agent_name).to_ascii_lowercase();
+    if !matches!(target.as_str(), "agy" | "claude" | "codex" | "grok" | "grok-cli") {
+        return None;
+    }
+    // Check if the terminal launched `omarchy-agent` directly (e.g. `--inline`)
+    // vs launching the agent binary (`agy`, `claude`, `codex`, `grok`).
+    let idx = argv
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find_map(|(i, tok)| {
+            let norm = unwrap_program_name(tok).to_ascii_lowercase();
+            if norm == "omarchy-agent" || norm == target {
+                Some((i, norm))
+            } else {
+                None
+            }
+        })?;
+
+    let (pos, matched) = idx;
+    let mut out: Vec<String> = argv[..=pos].to_vec();
+    let tail = &argv[pos + 1..];
+
+    if matched == "omarchy-agent" {
+        let mut i = 0;
+        while i < tail.len() {
+            let a = tail[i].as_str();
+            if a == "--session" {
+                i += 2;
+                continue;
+            }
+            if a.starts_with("--session=") || a == "--continue" {
+                i += 1;
+                continue;
+            }
+            out.push(tail[i].clone());
+            i += 1;
+        }
+        out.push("--session".into());
+        out.push(session_id.to_string());
+        return Some(out);
+    }
+
+    if matched == "codex" {
+        let mut rest = Vec::new();
+        let mut i = 0;
+        while i < tail.len() {
+            let a = tail[i].as_str();
+            if a == "resume" {
+                i += 2;
+                continue;
+            }
+            if a == "--continue" {
+                i += 1;
+                continue;
+            }
+            rest.push(tail[i].clone());
+            i += 1;
+        }
+        out.push("resume".into());
+        out.push(session_id.to_string());
+        out.extend(rest);
+        return Some(out);
+    }
+
+    // `agy`, `claude`, `grok` / `grok-cli`
+    let mut i = 0;
+    while i < tail.len() {
+        let a = tail[i].as_str();
+        if a == "--resume" || a == "-r" {
+            i += 2;
+            continue;
+        }
+        if a.starts_with("--resume=") || a == "--continue" || a == "-c" {
+            i += 1;
+            continue;
+        }
+        out.push(tail[i].clone());
+        i += 1;
+    }
+    out.push("--resume".into());
+    out.push(session_id.to_string());
+    Some(out)
+}
+
 /// The argv that reopens a terminal in `dir`, optionally running `run` inside
 /// it. Any working-directory option in `argv` is replaced by `dir`; with no
 /// `dir` the original option is kept. `run` is ignored when the terminal was
@@ -1046,6 +1143,75 @@ mod tests {
         assert_eq!(
             pick_shell_excluding(&all, "Ghostty", &fgs, home, Some(&claimed)),
             None
+        );
+    }
+
+    #[test]
+    fn rewrites_omarchy_agent_tui_argv_with_live_session_id() {
+        let argv = v(&[
+            "ghostty",
+            "--working-directory=/home/u",
+            "--class=org.omarchy.agent",
+            "-e",
+            "sh",
+            "-c",
+            "printf \"\\033]2;%s\\007\" \"$1\"; shift; exec \"$@\"",
+            "_",
+            "◆ Antigravity",
+            "agy",
+            "--continue",
+        ]);
+        let rewritten =
+            rewrite_direct_agent_resume_argv(&argv, "agy", "11111111-2222-3333-4444-555555555555")
+                .expect("should rewrite agy inside omarchy-launch-tui");
+        assert_eq!(
+            rewritten,
+            v(&[
+                "ghostty",
+                "--working-directory=/home/u",
+                "--class=org.omarchy.agent",
+                "-e",
+                "sh",
+                "-c",
+                "printf \"\\033]2;%s\\007\" \"$1\"; shift; exec \"$@\"",
+                "_",
+                "◆ Antigravity",
+                "agy",
+                "--resume",
+                "11111111-2222-3333-4444-555555555555",
+            ])
+        );
+
+        let codex_argv = v(&["foot", "-e", "codex", "resume", "old-id"]);
+        assert_eq!(
+            rewrite_direct_agent_resume_argv(&codex_argv, "codex", "new-id"),
+            Some(v(&["foot", "-e", "codex", "resume", "new-id"]))
+        );
+
+        let omarchy_inline = v(&[
+            "ghostty",
+            "--class=org.omarchy.agent",
+            "-e",
+            "omarchy-agent",
+            "--inline",
+            "--agent",
+            "claude",
+            "--session",
+            "old-sid",
+        ]);
+        assert_eq!(
+            rewrite_direct_agent_resume_argv(&omarchy_inline, "claude", "new-sid"),
+            Some(v(&[
+                "ghostty",
+                "--class=org.omarchy.agent",
+                "-e",
+                "omarchy-agent",
+                "--inline",
+                "--agent",
+                "claude",
+                "--session",
+                "new-sid",
+            ]))
         );
     }
 }

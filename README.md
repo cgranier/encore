@@ -96,6 +96,8 @@ encore save [name] [--ws [id]]    # Snapshot live session (or one workspace temp
 encore restore [name] [flags]     # Launch missing windows from a saved layout
   --ws [active|empty|id]          #   Stamp template onto active, first empty, or target workspace
   --background                    #   Keep current workspace focus when stamping with --ws empty/id
+  --class <REGEX>                 #   Restore only windows whose class/initial_class matches (repeatable; exit 3 if none match)
+  --reposition | --no-reposition  #   Move already-open matching windows back to saved WS/position (default on with --class)
   --all                           #   Launch every window, even those already open
   --dry-run                       #   Print rules & commands without executing
   --stagger <ms>                  #   Delay between launches (default: restore_stagger_ms or 250)

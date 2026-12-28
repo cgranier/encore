@@ -61,6 +61,19 @@ enum Cmd {
         /// by class)
         #[arg(long)]
         all: bool,
+        /// Restore only saved windows whose `class` or `initial_class` matches
+        /// this regular expression (repeatable). Non-matching windows are not
+        /// launched, moved, or re-tiled. Exits with status 3 if nothing matches
+        #[arg(long = "class", value_name = "REGEX")]
+        class_filters: Vec<String>,
+        /// Move already-open matching windows back to their saved workspace
+        /// and floating geometry instead of skipping them untouched (enabled
+        /// by default when `--class` is used unless `--no-reposition` is set)
+        #[arg(long, conflicts_with = "all")]
+        reposition: bool,
+        /// Do not move already-open matching windows when using `--class`
+        #[arg(long, conflicts_with = "reposition")]
+        no_reposition: bool,
         /// The default since `--all` exists; still accepted
         #[arg(long, hide = true, conflicts_with = "all")]
         missing: bool,
@@ -257,6 +270,9 @@ fn main() -> Result<()> {
             delay,
             post_boot,
             all,
+            class_filters,
+            reposition,
+            no_reposition,
             missing: _,
             fixup,
             no_fixup,
@@ -268,6 +284,29 @@ fn main() -> Result<()> {
             let cfg = config::Config::load().unwrap_or_default();
             let name = name.unwrap_or_else(|| store::AUTO.to_string());
             let mut layout = store::load(&name)?;
+            let filtering_classes = !class_filters.is_empty();
+            if filtering_classes {
+                let mut compiled = Vec::with_capacity(class_filters.len());
+                for pat in &class_filters {
+                    let re = regex::Regex::new(pat)
+                        .with_context(|| format!("invalid --class regex `{pat}`"))?;
+                    compiled.push(re);
+                }
+                layout = restore::filter_layout_by_classes(&layout, &compiled);
+                if layout.windows.is_empty() {
+                    let empty = restore::Report::default();
+                    if json {
+                        let payload = empty.to_json_report(&name, dry_run);
+                        println!("{}", serde_json::to_string_pretty(&payload)?);
+                    } else {
+                        eprintln!(
+                            "no saved windows in `{name}` matched --class {}",
+                            class_filters.join(", ")
+                        );
+                    }
+                    std::process::exit(3);
+                }
+            }
             let stamping_ws = ws.is_some();
             let mut stamped_ws_id: Option<i32> = None;
             let mut focus_stamped_ws = false;
@@ -336,12 +375,16 @@ fn main() -> Result<()> {
                 } else {
                     Duration::from_secs(fixup)
                 },
-                arrange: !no_arrange,
+                arrange: !no_arrange && !filtering_classes,
                 arrange_on_screen: !no_arrange_on_screen,
-                run_hooks: !no_hooks,
+                run_hooks: !no_hooks && !filtering_classes,
                 force: false,
                 quiet_dry_run: json,
                 focus_workspaces: focus_stamped_ws,
+                reposition_open: (reposition || (filtering_classes && !no_reposition))
+                    && !all
+                    && !stamping_ws,
+                record_restored: !filtering_classes,
             };
             let mut report = restore::restore(&layout, &opts)?;
             report.target_workspace = stamped_ws_id;
@@ -383,6 +426,8 @@ fn main() -> Result<()> {
                 force,
                 quiet_dry_run: json,
                 focus_workspaces: false,
+                reposition_open: false,
+                record_restored: true,
             };
             let report = restore::switch(&layout, &opts, !no_save_previous)?;
             if json {
@@ -632,6 +677,12 @@ fn print_restore_report(name: &str, report: &restore::Report, dry_run: bool) {
             report.closed.len(),
             report.launched.len()
         );
+    } else if report.launched.is_empty() && !report.moved.is_empty() {
+        let move_verb = if dry_run { "would move" } else { "moved" };
+        println!(
+            "{move_verb} {} window(s) from `{name}`{pending_suffix}",
+            report.moved.len()
+        );
     } else {
         println!(
             "{verb} {} window(s) from `{name}`{pending_suffix}",
@@ -646,7 +697,8 @@ fn print_restore_report(name: &str, report: &restore::Report, dry_run: bool) {
         println!("  skipped {label}: {why}");
     }
     for (label, ws) in &report.moved {
-        println!("  moved {label} to workspace {ws}");
+        let mv = if dry_run { "would move" } else { "moved" };
+        println!("  {mv} {label} to workspace {ws}");
     }
     for (label, why) in &report.unmapped {
         println!("  pending {label}: {why}");

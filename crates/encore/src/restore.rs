@@ -86,6 +86,16 @@ pub struct Options {
     /// `--ws empty` so the newly created workspace comes into view unless
     /// `--background` is set).
     pub focus_workspaces: bool,
+    /// Reposition already-open live windows matching saved entries back to
+    /// their saved workspace, floating geometry, pinned, and fullscreen state
+    /// instead of skipping them untouched (enabled by default with `--class`
+    /// unless `--no-reposition` is set, or explicitly via `--reposition`).
+    pub reposition_open: bool,
+    /// Update the active restored-layout marker (`encore restored`) and
+    /// supersede any prior pending late-arrival transaction. Disabled for
+    /// single-app `--class` restores so partial restores do not overwrite the
+    /// session's active layout name.
+    pub record_restored: bool,
 }
 
 impl Default for Options {
@@ -102,6 +112,8 @@ impl Default for Options {
             force: false,
             quiet_dry_run: false,
             focus_workspaces: false,
+            reposition_open: false,
+            record_restored: true,
         }
     }
 }
@@ -1616,6 +1628,47 @@ pub fn preview_switch(
     }
 }
 
+/// Filter `layout` to only enabled windows whose `class` or `initial_class`
+/// matches at least one regex in `patterns`. Strips layout-level `on_enter`
+/// and `on_leave` hooks while keeping `monitors` so floating coordinates and
+/// monitor offsets stay accurate during partial restores (`--class`).
+pub fn filter_layout_by_classes(layout: &Layout, patterns: &[regex::Regex]) -> Layout {
+    let windows = layout
+        .windows
+        .iter()
+        .filter(|w| {
+            !w.disabled
+                && patterns
+                    .iter()
+                    .any(|re| re.is_match(&w.class) || re.is_match(&w.initial_class))
+        })
+        .cloned()
+        .collect();
+    Layout {
+        schema: layout.schema,
+        name: layout.name.clone(),
+        saved_at: layout.saved_at,
+        monitors: layout.monitors.clone(),
+        windows,
+        on_enter: None,
+        on_leave: None,
+    }
+}
+
+/// Whether an already-open live client differs from its matched saved window's
+/// workspace, floating/pinned/fullscreen state, or floating geometry.
+pub fn window_needs_reposition(
+    w: &WindowEntry,
+    c: &Client,
+    saved_monitors: &[MonitorInfo],
+    live_monitors: &[hypr::Monitor],
+) -> bool {
+    let wrong_ws = !same_workspace(w, c.workspace.id, &c.workspace.name);
+    let wrong_state =
+        c.floating != w.floating || c.pinned != w.pinned || c.fullscreen != w.fullscreen;
+    wrong_ws || wrong_state || floating_geometry_differs(w, c, saved_monitors, live_monitors)
+}
+
 /// Convert a Hyprland window class into a concise, privacy-safe application
 /// label for UI previews. Never exposes personal window titles or internal PWA
 /// hostnames.
@@ -2363,7 +2416,7 @@ fn restore_inner(
     // The session is now on its way to this layout: tell `encore restored`
     // (the bar widget) right away rather than after the fix-up wait. Best
     // effort; a failed note must not stop the restore.
-    if !opts.dry_run {
+    if !opts.dry_run && opts.record_restored {
         supersede_pending_restore_if_any();
         if let Err(e) = crate::store::record_restored(&layout.name) {
             eprintln!(
@@ -2394,28 +2447,105 @@ fn restore_inner(
 
     if opts.missing_only {
         let live = baseline.as_deref().unwrap_or(&[]);
-        let present = match_present(&candidates, live);
-        let mut keep = Vec::new();
-        for (w, m) in candidates.into_iter().zip(present) {
-            match m {
-                Some(j) => {
-                    let c = &live[j];
-                    let entry_idx = index_of(layout, w);
-                    assigned.push((entry_idx, c.address.clone()));
-                    outcomes[entry_idx].state = WindowOutcomeState::Skipped;
-                    outcomes[entry_idx].skip_reason = Some("already_open".into());
-                    report.skipped.push((
-                        label(w),
-                        format!(
-                            "already running ({} on workspace {})",
-                            c.class, c.workspace.name
-                        ),
-                    ));
+        if opts.reposition_open {
+            // Match across all enabled windows (including multi-window
+            // `secondary` entries) so already-relaunched apps with multiple
+            // windows get every open window moved back into place.
+            let enabled: Vec<(usize, &WindowEntry)> = layout
+                .windows
+                .iter()
+                .enumerate()
+                .filter(|(_, w)| !w.disabled)
+                .collect();
+            let enabled_refs: Vec<&WindowEntry> = enabled.iter().map(|(_, w)| *w).collect();
+            let present = match_present(&enabled_refs, live);
+            let mut matched_entries: HashSet<usize> = HashSet::new();
+            for ((entry_idx, w), m) in enabled.into_iter().zip(present) {
+                let Some(j) = m else { continue };
+                let c = &live[j];
+                matched_entries.insert(entry_idx);
+                assigned.push((entry_idx, c.address.clone()));
+                if window_needs_reposition(w, c, &layout.monitors, &live_monitors) {
+                    if let Ok(ws) = workspace_selector(w) {
+                        if opts.dry_run {
+                            if !opts.quiet_dry_run {
+                                println!("# move {} to workspace {ws}", label(w));
+                            }
+                            report.moved.push((label(w), ws));
+                            outcomes[entry_idx].state = WindowOutcomeState::Skipped;
+                            outcomes[entry_idx].skip_reason = Some("already_open".into());
+                            outcomes[entry_idx].detail = Some("would_reposition".into());
+                        } else {
+                            let mut effects =
+                                effects_for(w, &layout.monitors, connected.as_deref())
+                                    .unwrap_or_default();
+                            clamp_floating_effects(&mut effects, w, &live_monitors);
+                            let (size, pos, center) =
+                                floating_apply_args(w, &effects, &layout.monitors, &live_monitors);
+                            match hypr::apply_window_state(
+                                &c.address,
+                                &ws,
+                                w.floating,
+                                size,
+                                pos,
+                                center,
+                                w.pinned,
+                                w.fullscreen,
+                            ) {
+                                Ok(()) => {
+                                    report.moved.push((label(w), ws));
+                                    outcomes[entry_idx].state = WindowOutcomeState::Placed;
+                                    outcomes[entry_idx].skip_reason = Some("already_open".into());
+                                    outcomes[entry_idx].detail = Some("repositioned".into());
+                                }
+                                Err(e) => {
+                                    let msg = format!("could not reposition open window: {e:#}");
+                                    report.failed.push((label(w), msg.clone()));
+                                    outcomes[entry_idx].state = WindowOutcomeState::PlacementFailed;
+                                    outcomes[entry_idx].error_category =
+                                        Some("placement_error".into());
+                                    outcomes[entry_idx].detail = Some(msg);
+                                }
+                            }
+                        }
+                        continue;
+                    }
                 }
-                None => keep.push(w),
+                outcomes[entry_idx].state = WindowOutcomeState::Skipped;
+                outcomes[entry_idx].skip_reason = Some("already_open".into());
+                report.skipped.push((
+                    label(w),
+                    format!(
+                        "already running ({} on workspace {})",
+                        c.class, c.workspace.name
+                    ),
+                ));
             }
+            candidates.retain(|w| !matched_entries.contains(&index_of(layout, w)));
+        } else {
+            let present = match_present(&candidates, live);
+            let mut keep = Vec::new();
+            for (w, m) in candidates.into_iter().zip(present) {
+                match m {
+                    Some(j) => {
+                        let c = &live[j];
+                        let entry_idx = index_of(layout, w);
+                        assigned.push((entry_idx, c.address.clone()));
+                        outcomes[entry_idx].state = WindowOutcomeState::Skipped;
+                        outcomes[entry_idx].skip_reason = Some("already_open".into());
+                        report.skipped.push((
+                            label(w),
+                            format!(
+                                "already running ({} on workspace {})",
+                                c.class, c.workspace.name
+                            ),
+                        ));
+                    }
+                    None => keep.push(w),
+                }
+            }
+            candidates = keep;
         }
-        candidates = keep;
     }
 
     // Snapshot live executables once when non-terminal candidates might hand
@@ -6663,5 +6793,101 @@ mod tests {
         assert!(!json.contains("internal.example.internal"));
         assert!(!json.contains("--secret-token=xyz"));
         assert!(json.contains("\"switch_preview\""));
+    }
+
+    #[test]
+    fn filter_layout_by_classes_matches_class_or_initial_class_and_strips_hooks() {
+        let mut w_match_class = entry("com.example.App", "Main", 2, "2");
+        w_match_class.initial_class = "other".into();
+        let mut w_match_initial = entry("renamed-class", "Sub", 3, "3");
+        w_match_initial.initial_class = "com.example.App".into();
+        let mut w_disabled = entry("com.example.App", "Disabled", 4, "4");
+        w_disabled.disabled = true;
+        let w_other = entry("foot", "Terminal", 1, "1");
+
+        let layout = Layout {
+            schema: crate::model::SCHEMA,
+            name: "last".into(),
+            saved_at: chrono::Utc::now(),
+            monitors: vec![mon("DP-1", 0, 0)],
+            windows: vec![w_match_class, w_match_initial, w_disabled, w_other],
+            on_enter: Some("echo enter".into()),
+            on_leave: Some("echo leave".into()),
+        };
+
+        let re = regex::Regex::new(r"^com\.example\.App$").unwrap();
+        let filtered = filter_layout_by_classes(&layout, &[re]);
+        assert_eq!(filtered.windows.len(), 2);
+        assert_eq!(filtered.windows[0].workspace_id, 2);
+        assert_eq!(filtered.windows[1].workspace_id, 3);
+        assert_eq!(filtered.monitors.len(), 1);
+        assert!(filtered.on_enter.is_none());
+        assert!(filtered.on_leave.is_none());
+
+        // Non-matching regex yields empty window list
+        let none_re = regex::Regex::new(r"^org\.nonexistent\.App$").unwrap();
+        assert!(filter_layout_by_classes(&layout, &[none_re]).windows.is_empty());
+    }
+
+    #[test]
+    fn window_needs_reposition_detects_wrong_workspace_and_floating_drift() {
+        let mut saved = entry("com.example.App", "App", 3, "3");
+        saved.floating = true;
+        saved.at = [200, 120];
+        saved.size = [800, 600];
+        saved.monitor = "DP-1".into();
+        let saved_mons = vec![mon("DP-1", 0, 0)];
+        let live_mons = vec![hypr::Monitor {
+            id: 0,
+            name: "DP-1".into(),
+            width: 1920,
+            height: 1080,
+            x: 0,
+            y: 0,
+            scale: 1.0,
+            transform: 0,
+            active_workspace: hypr::WorkspaceRef {
+                id: 1,
+                name: "1".into(),
+            },
+            special_workspace: hypr::WorkspaceRef {
+                id: 0,
+                name: String::new(),
+            },
+            focused: true,
+        }];
+
+        // Exact match -> no reposition needed
+        let mut live_ok = client("0x1", "com.example.App", "App", 3, "3");
+        live_ok.floating = true;
+        live_ok.at = [200, 120];
+        live_ok.size = [800, 600];
+        assert!(!window_needs_reposition(
+            &saved,
+            &live_ok,
+            &saved_mons,
+            &live_mons
+        ));
+
+        // Wrong workspace -> reposition needed
+        let mut live_ws = live_ok.clone();
+        live_ws.workspace.id = 1;
+        live_ws.workspace.name = "1".into();
+        assert!(window_needs_reposition(
+            &saved,
+            &live_ws,
+            &saved_mons,
+            &live_mons
+        ));
+
+        // Drifted floating position -> reposition needed
+        let mut live_pos = live_ok.clone();
+        live_pos.at = [500, 400];
+        assert!(window_needs_reposition(
+            &saved,
+            &live_pos,
+            &saved_mons,
+            &live_mons
+        ));
     }
 }

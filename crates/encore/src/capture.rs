@@ -177,7 +177,9 @@ fn read_zellij_env(pid: i32) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Build the terminal hint for one window of terminal process `pid`.
+/// Build the terminal hint for one window of terminal process `pid`, plus an
+/// optional `(agent_name, session_id)` if the terminal was launched directly
+/// into a coding agent (e.g. via Omarchy's Agents widget / `omarchy-agent`).
 fn terminal_hint(
     pid: i32,
     kind: TerminalKind,
@@ -185,7 +187,8 @@ fn terminal_hint(
     cfg: &Config,
     tmux_cache: &mut Option<Vec<(i32, String)>>,
     claimed: &mut HashSet<i32>,
-) -> TerminalHint {
+    runs_direct_cmd: bool,
+) -> (TerminalHint, Option<(String, String)>) {
     let children = read_children(pid);
     let shells = terminal::shells(&children);
     let candidates: Vec<Vec<Proc>> = shells
@@ -232,6 +235,22 @@ fn terminal_hint(
                 .find_map(|n| crate::herdr::detect_agent_session_id(n, None, fg.stat.pid));
         }
     }
+    // When a terminal was launched directly into a coding agent (such as
+    // `omarchy-launch-tui --app-id=org.omarchy.agent agy`), the agent itself
+    // is the PTY session leader (`shell`) or its direct foreground child.
+    let mut direct_agent: Option<(String, String)> = None;
+    if runs_direct_cmd {
+        for proc in shell.into_iter().chain(foreground.into_iter()) {
+            let names = proc.names();
+            if let Some((name, sid)) = names.iter().find_map(|n| {
+                crate::herdr::detect_agent_session_id(n, None, proc.stat.pid)
+                    .map(|sid| ((*n).to_string(), sid))
+            }) {
+                direct_agent = Some((name, sid));
+                break;
+            }
+        }
+    }
     let mut hint = build_hint_with_mux(kind, shell, foreground, cfg, tmux_slice, zellij_env.as_deref());
     if let (Some(sid), Some(fg)) = (agent_session, hint.foreground.as_mut()) {
         if hint.relaunch_foreground {
@@ -247,7 +266,7 @@ fn terminal_hint(
             }
         }
     }
-    hint
+    (hint, direct_agent)
 }
 
 /// Pure part of `terminal_hint`.
@@ -584,17 +603,25 @@ pub fn snapshot_with(name: &str, cfg: &Config) -> Result<Layout> {
             || program_names.iter().any(|p| desktop::in_appimage_mount(p));
 
         let mut gecko_cleaned: Option<Vec<String>> = None;
+        let mut terminal_rewritten: Option<Vec<String>> = None;
         if !is_packaged && (cfg.is_terminal(&c.class) || cfg.is_terminal(&c.initial_class)) {
             let kind = TerminalKind::from_program(&program_names);
+            let runs_direct_cmd = terminal::runs_command(kind, &launch.argv);
             let claimed = claimed_shells.entry(c.pid).or_default();
-            launch.terminal = Some(terminal_hint(
+            let (hint, direct_agent) = terminal_hint(
                 c.pid,
                 kind,
                 &c.title,
                 cfg,
                 &mut tmux_cache,
                 claimed,
-            ));
+                runs_direct_cmd,
+            );
+            if let Some((agent_name, sid)) = direct_agent {
+                terminal_rewritten =
+                    terminal::rewrite_direct_agent_resume_argv(&launch.argv, &agent_name, &sid);
+            }
+            launch.terminal = Some(hint);
         } else if !is_packaged && browser::is_chromium_browser(&program_names) {
             let entries = desktop_entries.get_or_insert_with(desktop::load_entries);
             let urls = desktop_urls.get_or_insert_with(|| desktop::webapp_urls(entries));
@@ -652,6 +679,8 @@ pub fn snapshot_with(name: &str, cfg: &Config) -> Result<Layout> {
         }
         if let Some(cleaned) = gecko_cleaned {
             launch.argv = cleaned;
+        } else if let Some(rewritten) = terminal_rewritten {
+            launch.argv = rewritten;
         }
         let tiled_layout = layouts
             .iter()
