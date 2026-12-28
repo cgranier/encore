@@ -234,6 +234,15 @@ impl WatchLock {
     }
 }
 
+impl Drop for WatchLock {
+    fn drop(&mut self) {
+        // Explicitly release the `flock` on the open file description so a
+        // transient pre-`exec` child process forked in another thread cannot
+        // keep the lock alive after `WatchLock` is dropped.
+        let _ = self._file.unlock();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
