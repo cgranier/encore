@@ -11,23 +11,31 @@
 curl -fsSL https://raw.githubusercontent.com/cgranier/encore/main/install.sh | bash
 ```
 
-Hyprland does not persist sessions across reboots, logouts, or compositor crashes. Encore watches your live session, restores every window to its exact workspace, monitor, floating geometry, split tree, and tab group — and lets you switch between named workspace layouts on the fly.
+Hyprland does not persist sessions across reboots, logouts, or compositor crashes. Encore watches your live session, restores every window to its exact workspace, monitor, floating geometry, split tree, and tab group — and lets you switch between named layouts or spin up reusable workspace templates on the fly.
 
-![Encore layout manager](docs/images/encore-ui.png)
+![Encore overview](docs/images/encore-promo.gif)
 
 ## Highlights
 
 - **Automatic crash & reboot recovery** — `encore watch` tracks window events over Hyprland's event socket, keeps `last` current without ever overwriting a good session with a half-closed shutdown, and maintains time-spaced rolling backups (`last-1` .. `last-3`).
 - **True context switching (`encore switch`)** — Snapshot your current session to `previous`, gracefully close windows not in the target layout, keep shared apps running in place, launch what's missing, and toggle back in one click (`encore switch previous`).
-- **Mission-Control UI (`encore-ui`)** — Native GPUI window that follows your active Omarchy theme automatically, featuring per-monitor proportional workspace previews with real XDG `.desktop` app icons (SVG/PNG), drag-and-drop workspace editing, live open/missing status, docked pre-switch diff preview, collapsible per-window Edit drawers, streaming restore progress, a quick **`✦` Ask Agent** launcher, and a 4-tab **Settings** workspace (`Ctrl+,`: *Health & Updates*, *Behavior*, *Apps & Safety*, *Advanced*).
-- **Omarchy top-bar widget & menu** — Icon-only bar widget (`󰕮`) with hover status, keyboard-first left-click `PopupCard` (mini app-icon strips, inline 1-click **Switch**, `Switch back`, `✦ Agent`, collapsible backups, and a cached GitHub update footer), right-click `encore-ui`, and `encore-menu` integration.
+- **Reusable workspace templates (`--ws empty`)** — Arrange any single workspace once (e.g. `coding` or `trading`), save it via **`+ Save… → Current workspace`** (`encore save trading --ws active`), and launch it anytime onto the first empty workspace without touching existing apps (`encore restore trading --ws empty`, **New WS** in the bar widget, or **Open on empty WS** in `encore-ui`).
+- **Busy Guard safety checks** — Detects mid-turn coding agents (`agy`, `claude`, `codex`, `opencode`, `pi`) and high-signal running commands (`pacman`, `cargo`, `docker`, migrations) before logout, reboot, shutdown, or context switch so active work is never silently killed.
+- **Redesigned desktop manager (`encore-ui`)** — Native GPUI window synced live to your active Omarchy theme: calm sidebar with live filter (`Ctrl+F`), **Latest autosave**, **Previous session**, collapsible **Backups**, **`+ New`** (*Full session* vs *Current WS* template), responsive workspace grid (`Grid | List`), docked Window Inspector, structured restore outcome diagnostics with 1-click **`✦ Fix with AI`**, and a pinned 4-tab **Settings** workspace (`Ctrl+,`: *Health & Updates*, *Behavior*, *Apps & Safety*, *Advanced*).
+- **Redesigned Omarchy top-bar switcher (`cgranier.encore`)** — Monochrome 3-tile Encore bar mark (with an opt-in **Bar icon: Colored** toggle inside `•••`), built on Omarchy's `KeyboardPanel` for full Wayland keyboard navigation (`↑/↓`, `j/k`, `Enter`, `S`, `E`, `B`, `A`, `/`, `?`, `Esc`), and **Inline Switch & Backup Review** showing real `Keep / Open / Close` counts, closing apps, and Busy Guard warnings before changing your session.
 - **Monitor-topology profiles** — Automatically maintains `profile-<monitors>` layouts (e.g. `profile-eDP-1` vs `profile-DP-1_eDP-1`) and smoothly reflows open windows back to their saved monitors, workspaces, and tiling on dock/undock.
 - **Deep app & layout fidelity**:
-  - **Tiling & tabs**: Rebuilds `dwindle` split trees atomically (and preserves your `dwindle` split tree & ratios automatically across workspace mode switches like `dwindle ↔ scrolling / master / floating`), restores `master` primary windows, restores `scrolling` column widths, and re-stacks Hyprland tabbed window groups (`Client.grouped`).
-  - **Browsers & web apps**: Handles Chromium-family browsers (Chrome, Chromium, Brave, Vivaldi, Opera, Edge, Helium) + Firefox/Zen, per-window `--app=` web apps, multi-profile `--profile-directory=`, and automatic clean-exit marking so tabs reopen without the *"Restore pages?"* prompt.
+  - **Tiling & tabs**: Rebuilds `dwindle` split trees atomically (and preserves your `dwindle` split tree & ratios automatically across workspace mode switches like `dwindle ↔ scrolling / master / floating`), reconciles late-mapping tiled windows via `encore watch`, restores `master` primary windows, restores `scrolling` column widths, and re-stacks Hyprland tabbed window groups (`Client.grouped`).
+  - **Browsers & web apps**: Handles Chromium-family browsers (Chrome, Chromium, Brave, Vivaldi, Opera, Edge, Helium) + Firefox/Zen/LibreWolf, per-window `--app=` web apps, multi-window floating browser geometry, multi-profile `--profile-directory=`, and automatic clean-exit marking so tabs reopen without the *"Restore pages?"* prompt.
   - **Terminals & multiplexers**: Reopens Alacritty, kitty, Ghostty, foot/footclient, WezTerm, Rio, Contour, Ptyxis, Konsole, and GNOME Console in each shell's active working directory, and auto-reattaches `tmux` and `zellij` sessions.
   - **Herdr sessions**: Captures active local `herdr-core` (`hc`) panes (`agy`, `claude`, `codex`, `grok`, `pi`, `opencode`, `tmux`, `zellij`) with exact per-pane session IDs, cleanly parks `herdr-core` on `encore prepare-exit`, and resumes idle panes after reboot.
-  - **Packaged apps**: Resolves Flatpak, AppImage, Snap, Steam games, D-Bus-activated apps, Nix wrappers, and multi-window apps (`--new-window`).
+  - **Packaged apps & preflight**: Resolves Flatpak, AppImage, Snap, Steam games, D-Bus-activated apps, Nix wrappers, per-app `desktop_relaunch` / `[app_capture_env]`, zero-execution ELF/loader preflight, and multi-window apps (`--new-window`).
+
+### Desktop Manager & Top-Bar Switcher
+
+![Encore desktop manager and top-bar switcher](docs/images/encore-ui.png)
+
+![Encore Omarchy taskbar widget states](docs/images/encore-widget.png)
 
 ## Quick Install (Arch Linux / Omarchy)
 
@@ -127,8 +135,6 @@ encore prepare-exit [flags]       # Pre-logout/reboot: save "last", pause autosa
 ## Configuration
 
 Settings live in `~/.config/encore/config.toml` (every key is optional) and can be configured visually inside `encore-ui` under **Settings (`Ctrl+,`)** — complete with embedded `encore doctor` diagnostics, tactile switches, a live desktop app Capture/Ignore checklist, and a live `config.toml` preview:
-
-![Encore Settings workspace](docs/images/encore-settings.png)
 
 ```toml
 # Window classes (exact or trailing `*`) never captured.
