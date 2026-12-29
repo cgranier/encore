@@ -450,6 +450,44 @@ pub fn is_screensaver_argv(argv: &[String]) -> bool {
     })
 }
 
+/// Nested Hyprland class used by Omarchy's agent desktop window.
+pub fn is_agent_desktop_class(class: &str) -> bool {
+    class.eq_ignore_ascii_case("aquamarine")
+}
+
+fn agent_desktop_config_path(path: &str) -> bool {
+    let p = path.replace('\\', "/");
+    p.ends_with("/desktop.lua")
+        && (p.contains("/omarchy_computer/")
+            || p.contains("/computer/desktop.lua")
+            || p.ends_with("computer/desktop.lua"))
+}
+
+/// Whether argv starts Omarchy's nested agent compositor (`Hyprland -c
+/// …/desktop.lua`). Replaying that command line skips the private D-Bus
+/// and `NOTIFY_SOCKET` unset that Omarchy uses when it starts the desktop.
+pub fn is_agent_desktop_argv(argv: &[String]) -> bool {
+    let Some(prog) = argv.first() else {
+        return false;
+    };
+    let base = prog.rsplit(['/', '\\']).next().unwrap_or(prog);
+    if !base.eq_ignore_ascii_case("Hyprland") && !base.eq_ignore_ascii_case("start-hyprland") {
+        return false;
+    }
+    argv.iter().any(|a| agent_desktop_config_path(a))
+        || argv
+            .windows(2)
+            .any(|w| (w[0] == "-c" || w[0] == "--config") && agent_desktop_config_path(&w[1]))
+}
+
+/// Windows that belong to Omarchy's nested agent desktop. Never captured
+/// or restored: Omarchy starts that compositor on demand.
+pub fn is_agent_desktop_window(w: &WindowEntry) -> bool {
+    is_agent_desktop_class(&w.class)
+        || is_agent_desktop_class(&w.initial_class)
+        || is_agent_desktop_argv(&w.launch.argv)
+}
+
 /// Assign sequential 1-based group IDs and 0-based tab indices from Hyprland's
 /// `Client.grouped` address lists. Only groups with ≥2 captured windows are
 /// recorded.
@@ -490,6 +528,8 @@ pub fn should_capture(c: &hypr::Client, cfg: &Config) -> bool {
         && !c.hidden
         && !cfg.is_ignored(&c.class)
         && !cfg.is_title_ignored(&c.title)
+        && !is_agent_desktop_class(&c.class)
+        && !is_agent_desktop_class(&c.initial_class)
         && (cfg.capture_special_workspaces || !is_special_workspace(&c.workspace.name))
 }
 
@@ -571,7 +611,7 @@ pub fn snapshot_with(name: &str, cfg: &Config) -> Result<Layout> {
             .entry(c.pid)
             .or_insert_with(|| read_argv_with_exe(c.pid, exe.as_deref()))
             .clone();
-        if is_screensaver_argv(&argv) {
+        if is_screensaver_argv(&argv) || is_agent_desktop_argv(&argv) {
             continue;
         }
         let cwd = cwds.entry(c.pid).or_insert_with(|| read_cwd(c.pid)).clone();
@@ -1063,6 +1103,18 @@ mod tests {
             &client("org.omarchy.screensaver", -97, "special:screensaver"),
             &cfg
         ));
+        assert!(!should_capture(
+            &client("aquamarine", -96, "special:agent"),
+            &cfg
+        ));
+        let replaced = Config {
+            ignore_classes: vec!["steam*".into()],
+            ..Config::default()
+        };
+        assert!(!should_capture(
+            &client("aquamarine", -96, "special:agent"),
+            &replaced
+        ));
         let no_special = Config {
             capture_special_workspaces: false,
             ..Config::default()
@@ -1364,6 +1416,45 @@ mod tests {
         ])));
         assert!(is_screensaver_argv(&v(&["omarchy-launch-screensaver"])));
         assert!(!is_screensaver_argv(&v(&["qml6", "/home/u/app/Main.qml"])));
+    }
+
+    #[test]
+    fn agent_desktop_is_never_captured_or_relaunched() {
+        assert!(is_agent_desktop_class("aquamarine"));
+        assert!(is_agent_desktop_argv(&v(&[
+            "Hyprland",
+            "-c",
+            "/usr/share/omarchy/default/computer/omarchy_computer/desktop.lua"
+        ])));
+        assert!(is_agent_desktop_argv(&v(&[
+            "/usr/bin/Hyprland",
+            "--config",
+            "/home/u/omarchy/default/computer/desktop.lua"
+        ])));
+        assert!(!is_agent_desktop_argv(&v(&[
+            "Hyprland",
+            "-c",
+            "/home/u/.config/hypr/hyprland.lua"
+        ])));
+        assert!(!is_agent_desktop_argv(&v(&["kitty"])));
+        let mut w = WindowEntry {
+            class: "aquamarine".into(),
+            initial_class: "aquamarine".into(),
+            launch: Launch {
+                argv: v(&[
+                    "Hyprland",
+                    "-c",
+                    "/usr/share/omarchy/default/computer/omarchy_computer/desktop.lua",
+                ]),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(is_agent_desktop_window(&w));
+        w.class = "kitty".into();
+        w.initial_class = "kitty".into();
+        w.launch.argv = v(&["kitty"]);
+        assert!(!is_agent_desktop_window(&w));
     }
 
     #[test]

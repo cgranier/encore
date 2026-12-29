@@ -4932,6 +4932,7 @@ impl Manager {
                                     Some("already_open") => "already open".into(),
                                     Some("disabled") => "disabled".into(),
                                     Some("shared_process") => "shared process".into(),
+                                    Some("agent_desktop") => "agent desktop".into(),
                                     _ => "skipped".into(),
                                 };
                                 (t.fg_dim, tag, t.fg_dim)

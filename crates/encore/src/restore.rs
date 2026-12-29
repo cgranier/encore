@@ -3,6 +3,9 @@
 //! Each window is launched through Hyprland's `exec` dispatcher with inline
 //! window rules (`exec [workspace 3 silent; float; ...] cmd`), so Hyprland
 //! itself places the window when it maps. That avoids racing on window events.
+//! On Omarchy the command is wrapped with `omarchy-launch-app` so the app
+//! runs in its own `app-graphical.slice` scope instead of inside
+//! `omarchy-hyprland.service`.
 //!
 //! Exec rules only reach windows whose process carries the launch's
 //! `HL_EXEC_RULE_TOKEN` (or, failing that, its pid). An app that hands the
@@ -42,7 +45,7 @@
 
 use crate::browser::BrowserWindow;
 use crate::hypr::{self, Client};
-use crate::model::{Layout, MonitorInfo, WindowEntry};
+use crate::model::{shell_quote, Layout, MonitorInfo, WindowEntry};
 use crate::tiling::{self, Rect};
 use anyhow::Result;
 use std::collections::HashSet;
@@ -1315,6 +1318,8 @@ pub enum Method {
     SharedProcess,
     /// Not launched: nothing recorded to run.
     NoCommand,
+    /// Not launched: Omarchy's nested agent desktop compositor.
+    AgentDesktop,
     /// The user's `launch.command`, as it is.
     Override,
     /// The app's desktop entry (`launch.desktop` marked `relaunch`).
@@ -1342,6 +1347,7 @@ impl Method {
                 Some("shares a process with an earlier window")
             }
             Method::NoCommand => Some("no launch command recorded"),
+            Method::AgentDesktop => Some("nested agent desktop"),
             _ => None,
         }
     }
@@ -1359,6 +1365,7 @@ impl Method {
                 "not launched: shares a process with an earlier window, and the app has no new-window command"
             }
             Method::NoCommand => "not launched: no launch command recorded",
+            Method::AgentDesktop => "not launched: nested agent desktop",
             Method::Override => "runs your command override",
             Method::DesktopEntry => "relaunched through its desktop entry",
             Method::NewWindow => "asks the app for a new window once its first window is up",
@@ -1375,6 +1382,54 @@ impl Method {
     }
 }
 
+/// Look up `name` on `PATH`.
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path).find_map(|dir| {
+        let candidate = dir.join(name);
+        candidate.is_file().then_some(candidate)
+    })
+}
+
+fn omarchy_launch_app_path() -> Option<PathBuf> {
+    static CACHE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| find_in_path("omarchy-launch-app"))
+        .clone()
+}
+
+fn already_scoped(cmd: &str) -> bool {
+    cmd.split_whitespace().any(|w| {
+        let base = w.trim_matches('\'').rsplit('/').next().unwrap_or(w);
+        base == "omarchy-launch-app" || base == "systemd-run"
+    })
+}
+
+/// Wrap a restore command with `launcher` (`omarchy-launch-app`) when set.
+/// Terminals get `OOMPolicy=continue`, matching Omarchy's own terminal
+/// launcher. Commands that already start a scope are left alone.
+pub fn wrap_launch_command(cmd: &str, terminal: bool, launcher: Option<&str>) -> String {
+    let Some(launcher) = launcher.filter(|l| !l.is_empty()) else {
+        return cmd.to_string();
+    };
+    if already_scoped(cmd) {
+        return cmd.to_string();
+    }
+    let mut out = shell_quote(launcher);
+    if terminal {
+        out.push_str(" -p OOMPolicy=continue");
+    }
+    out.push_str(" -- sh -c ");
+    out.push_str(&shell_quote(cmd));
+    out
+}
+
+/// [`wrap_launch_command`] using `omarchy-launch-app` when it is on `PATH`.
+pub fn scoped_launch_command(cmd: &str, terminal: bool) -> String {
+    let launcher = omarchy_launch_app_path();
+    wrap_launch_command(cmd, terminal, launcher.as_ref().and_then(|p| p.to_str()))
+}
+
 /// How restore brings `w` back. Restore skips a window by
 /// [`Method::skip_reason`]; for the others, the method follows the same
 /// order as [`crate::model::Launch::shell_command_with_env`], which builds
@@ -1382,6 +1437,9 @@ impl Method {
 pub fn method(w: &WindowEntry) -> Method {
     if w.disabled {
         return Method::Disabled;
+    }
+    if crate::capture::is_agent_desktop_window(w) {
+        return Method::AgentDesktop;
     }
     if !crate::new_window::relaunched(w) {
         return match w.launch.browser {
@@ -2435,6 +2493,8 @@ fn restore_inner(
                 outcomes[idx].state = WindowOutcomeState::Skipped;
                 outcomes[idx].skip_reason = Some(if w.disabled {
                     "disabled".into()
+                } else if matches!(method(w), Method::AgentDesktop) {
+                    "agent_desktop".into()
                 } else if w.secondary && w.launch.new_window.is_none() {
                     "shared_process".into()
                 } else {
@@ -2841,6 +2901,7 @@ fn restore_inner(
             total,
             label: label(w),
         });
+        cmd = scoped_launch_command(&cmd, w.launch.terminal.is_some());
         if opts.dry_run {
             if !opts.quiet_dry_run {
                 println!("exec [{rules}] {cmd}");
@@ -5043,6 +5104,18 @@ mod tests {
         vec![
             ("plain", entry("kitty", "", 1, "1"), Method::Replay),
             (
+                "nested agent desktop",
+                with(entry("aquamarine", "", 0, "special:agent"), &|w| {
+                    w.launch.argv = vec![
+                        "Hyprland".into(),
+                        "-c".into(),
+                        "/usr/share/omarchy/default/computer/omarchy_computer/desktop.lua"
+                            .into(),
+                    ];
+                }),
+                Method::AgentDesktop,
+            ),
+            (
                 "no argv",
                 with(entry("foo", "", 1, "1"), &|w| w.launch.argv.clear()),
                 Method::NoCommand,
@@ -5155,6 +5228,34 @@ mod tests {
     }
 
     #[test]
+    fn wrap_launch_command_scopes_omarchy_apps() {
+        assert_eq!(
+            wrap_launch_command("exec Telegram", false, None),
+            "exec Telegram"
+        );
+        assert_eq!(
+            wrap_launch_command(
+                "cd /home/u && exec foot",
+                true,
+                Some("omarchy-launch-app")
+            ),
+            "omarchy-launch-app -p OOMPolicy=continue -- sh -c 'cd /home/u && exec foot'"
+        );
+        assert_eq!(
+            wrap_launch_command("exec Telegram", false, Some("omarchy-launch-app")),
+            "omarchy-launch-app -- sh -c 'exec Telegram'"
+        );
+        assert_eq!(
+            wrap_launch_command(
+                "omarchy-launch-app -- foot",
+                true,
+                Some("omarchy-launch-app")
+            ),
+            "omarchy-launch-app -- foot"
+        );
+    }
+
+    #[test]
     fn method_names_how_each_window_comes_back() {
         for (what, w, want) in method_cases() {
             assert_eq!(method(&w), want, "{what}");
@@ -5167,6 +5268,8 @@ mod tests {
             // The rule restore skipped by before `method` existed.
             let skip = if w.disabled {
                 Some("disabled")
+            } else if crate::capture::is_agent_desktop_window(&w) {
+                Some("nested agent desktop")
             } else if !crate::new_window::relaunched(&w) {
                 Some("shares a process with an earlier window")
             } else if w.shell_command().is_none() {
