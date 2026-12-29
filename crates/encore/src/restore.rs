@@ -3,6 +3,9 @@
 //! Each window is launched through Hyprland's `exec` dispatcher with inline
 //! window rules (`exec [workspace 3 silent; float; ...] cmd`), so Hyprland
 //! itself places the window when it maps. That avoids racing on window events.
+//! On Omarchy the command is wrapped with `omarchy-launch-app` so the app
+//! runs in its own `app-graphical.slice` scope instead of inside
+//! `omarchy-hyprland.service`.
 //!
 //! Exec rules only reach windows whose process carries the launch's
 //! `HL_EXEC_RULE_TOKEN` (or, failing that, its pid). An app that hands the
@@ -42,7 +45,7 @@
 
 use crate::browser::BrowserWindow;
 use crate::hypr::{self, Client};
-use crate::model::{Layout, MonitorInfo, WindowEntry};
+use crate::model::{shell_quote, Layout, MonitorInfo, WindowEntry};
 use crate::tiling::{self, Rect};
 use anyhow::Result;
 use std::collections::HashSet;
@@ -1373,6 +1376,54 @@ impl Method {
             Method::Replay => "replays the recorded command line",
         }
     }
+}
+
+/// Look up `name` on `PATH`.
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path).find_map(|dir| {
+        let candidate = dir.join(name);
+        candidate.is_file().then_some(candidate)
+    })
+}
+
+fn omarchy_launch_app_path() -> Option<PathBuf> {
+    static CACHE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| find_in_path("omarchy-launch-app"))
+        .clone()
+}
+
+fn already_scoped(cmd: &str) -> bool {
+    cmd.split_whitespace().any(|w| {
+        let base = w.trim_matches('\'').rsplit('/').next().unwrap_or(w);
+        base == "omarchy-launch-app" || base == "systemd-run"
+    })
+}
+
+/// Wrap a restore command with `launcher` (`omarchy-launch-app`) when set.
+/// Terminals get `OOMPolicy=continue`, matching Omarchy's own terminal
+/// launcher. Commands that already start a scope are left alone.
+pub fn wrap_launch_command(cmd: &str, terminal: bool, launcher: Option<&str>) -> String {
+    let Some(launcher) = launcher.filter(|l| !l.is_empty()) else {
+        return cmd.to_string();
+    };
+    if already_scoped(cmd) {
+        return cmd.to_string();
+    }
+    let mut out = shell_quote(launcher);
+    if terminal {
+        out.push_str(" -p OOMPolicy=continue");
+    }
+    out.push_str(" -- sh -c ");
+    out.push_str(&shell_quote(cmd));
+    out
+}
+
+/// [`wrap_launch_command`] using `omarchy-launch-app` when it is on `PATH`.
+pub fn scoped_launch_command(cmd: &str, terminal: bool) -> String {
+    let launcher = omarchy_launch_app_path();
+    wrap_launch_command(cmd, terminal, launcher.as_ref().and_then(|p| p.to_str()))
 }
 
 /// How restore brings `w` back. Restore skips a window by
@@ -2841,6 +2892,7 @@ fn restore_inner(
             total,
             label: label(w),
         });
+        cmd = scoped_launch_command(&cmd, w.launch.terminal.is_some());
         if opts.dry_run {
             if !opts.quiet_dry_run {
                 println!("exec [{rules}] {cmd}");
@@ -5152,6 +5204,34 @@ mod tests {
                 Method::Terminal { foreground: false },
             ),
         ]
+    }
+
+    #[test]
+    fn wrap_launch_command_scopes_omarchy_apps() {
+        assert_eq!(
+            wrap_launch_command("exec Telegram", false, None),
+            "exec Telegram"
+        );
+        assert_eq!(
+            wrap_launch_command(
+                "cd /home/u && exec foot",
+                true,
+                Some("omarchy-launch-app")
+            ),
+            "omarchy-launch-app -p OOMPolicy=continue -- sh -c 'cd /home/u && exec foot'"
+        );
+        assert_eq!(
+            wrap_launch_command("exec Telegram", false, Some("omarchy-launch-app")),
+            "omarchy-launch-app -- sh -c 'exec Telegram'"
+        );
+        assert_eq!(
+            wrap_launch_command(
+                "omarchy-launch-app -- foot",
+                true,
+                Some("omarchy-launch-app")
+            ),
+            "omarchy-launch-app -- foot"
+        );
     }
 
     #[test]
