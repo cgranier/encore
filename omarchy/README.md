@@ -22,18 +22,20 @@ encore-setup
 The widget sits cleanly on your bar as an icon-only button (`󰕮`):
 - **Hover**: shows the active restored layout, latest autosave time & window count, saved/backup counts, and watcher status.
 - **Left-click**: opens the `PopupCard` showing:
-  - Live watcher/restore status badge & active monitor profile (`󰍹 eDP-1`, etc.)
+  - Live watcher/restore status & active monitor profile (`󰍹 eDP-1`, etc.)
   - Crash-recovery banner when `last-skipped` exists
-  - 1-click **`󰕌 Switch back`** button whenever a `previous` context-switch snapshot exists
-  - Your saved & autosave layouts with mini app-icon strips and workspace counts — **click a row** to restore missing windows, or click its inline **`󰯍 Switch`** pill to context-switch
-  - Collapsible **Backups** (`last-1..3`) for 1-click rollback
-  - Quick **Save…** and **Open Encore** buttons
+  - Consolidated **Latest autosave** row (with explicit restore button) and **`󰕌 Switch back`** (`B`) whenever a `previous` snapshot exists
+  - Saved layouts with mini app-icon badges, **Restore**, **Switch →** (with inline `Keep / Open / Close` & Busy Guard review), and **New WS** (`E`) on single-workspace templates
+  - Collapsible **Backups** (`last-1..3`) with inline restore preview
+  - Quick **`+ Save…`**, **`✦ Agent`**, and **`Open Encore ↗`** footer + **`•••`** overflow menu (Settings, Bar icon Monochrome/Colored toggle, Keyboard shortcuts `?`, Update check, and two-step Delete previous snapshot)
 - **Right-click**: opens `encore-ui`.
+- **Keyboard summon (IPC)**: bind `omarchy-shell encore toggle` (or `open` / `close`) in Hyprland to open the quick switcher without clicking the bar.
 
 Widget settings can be customized via `omarchy bar set`:
 
 ```bash
-omarchy bar set cgranier.encore clickBehavior menu        # left-click opens encore-menu instead of PopupCard
+omarchy bar set cgranier.encore clickBehavior menu        # left-click opens encore-menu instead of KeyboardPanel
+omarchy bar set cgranier.encore coloredIcon true          # use two-tone Encore brand mark instead of monochrome bar icon
 omarchy bar set cgranier.encore uiCommand encore-ui       # command run on right-click
 omarchy bar set cgranier.encore menuCommand encore-menu   # menu wrapper command
 omarchy bar set cgranier.encore refreshIntervalSec 15     # polling interval in seconds
