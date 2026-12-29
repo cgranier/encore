@@ -1315,6 +1315,8 @@ pub enum Method {
     SharedProcess,
     /// Not launched: nothing recorded to run.
     NoCommand,
+    /// Not launched: Omarchy's nested agent desktop compositor.
+    AgentDesktop,
     /// The user's `launch.command`, as it is.
     Override,
     /// The app's desktop entry (`launch.desktop` marked `relaunch`).
@@ -1342,6 +1344,7 @@ impl Method {
                 Some("shares a process with an earlier window")
             }
             Method::NoCommand => Some("no launch command recorded"),
+            Method::AgentDesktop => Some("nested agent desktop"),
             _ => None,
         }
     }
@@ -1359,6 +1362,7 @@ impl Method {
                 "not launched: shares a process with an earlier window, and the app has no new-window command"
             }
             Method::NoCommand => "not launched: no launch command recorded",
+            Method::AgentDesktop => "not launched: nested agent desktop",
             Method::Override => "runs your command override",
             Method::DesktopEntry => "relaunched through its desktop entry",
             Method::NewWindow => "asks the app for a new window once its first window is up",
@@ -1382,6 +1386,9 @@ impl Method {
 pub fn method(w: &WindowEntry) -> Method {
     if w.disabled {
         return Method::Disabled;
+    }
+    if crate::capture::is_agent_desktop_window(w) {
+        return Method::AgentDesktop;
     }
     if !crate::new_window::relaunched(w) {
         return match w.launch.browser {
@@ -2435,6 +2442,8 @@ fn restore_inner(
                 outcomes[idx].state = WindowOutcomeState::Skipped;
                 outcomes[idx].skip_reason = Some(if w.disabled {
                     "disabled".into()
+                } else if matches!(method(w), Method::AgentDesktop) {
+                    "agent_desktop".into()
                 } else if w.secondary && w.launch.new_window.is_none() {
                     "shared_process".into()
                 } else {
@@ -5043,6 +5052,18 @@ mod tests {
         vec![
             ("plain", entry("kitty", "", 1, "1"), Method::Replay),
             (
+                "nested agent desktop",
+                with(entry("aquamarine", "", 0, "special:agent"), &|w| {
+                    w.launch.argv = vec![
+                        "Hyprland".into(),
+                        "-c".into(),
+                        "/usr/share/omarchy/default/computer/omarchy_computer/desktop.lua"
+                            .into(),
+                    ];
+                }),
+                Method::AgentDesktop,
+            ),
+            (
                 "no argv",
                 with(entry("foo", "", 1, "1"), &|w| w.launch.argv.clear()),
                 Method::NoCommand,
@@ -5167,6 +5188,8 @@ mod tests {
             // The rule restore skipped by before `method` existed.
             let skip = if w.disabled {
                 Some("disabled")
+            } else if crate::capture::is_agent_desktop_window(&w) {
+                Some("nested agent desktop")
             } else if !crate::new_window::relaunched(&w) {
                 Some("shares a process with an earlier window")
             } else if w.shell_command().is_none() {
