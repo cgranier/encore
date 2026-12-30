@@ -405,7 +405,10 @@ impl Watcher {
 /// A window restore would relaunch (see [`crate::new_window::relaunched`]
 /// for the secondary windows that are).
 pub fn launchable(w: &WindowEntry) -> bool {
-    crate::new_window::relaunched(w) && !w.disabled && w.launch.shell_command().is_some()
+    crate::new_window::relaunched(w)
+        && !w.disabled
+        && !crate::capture::is_agent_desktop_window(w)
+        && w.launch.shell_command().is_some()
 }
 
 pub fn launchable_count(l: &Layout) -> usize {

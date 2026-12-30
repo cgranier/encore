@@ -86,6 +86,10 @@ pub const DEFAULT_IGNORE_CLASSES: &[&str] = &[
     "org.gnome.NautilusPreviewer",
     "folio-chooser",
     "folio-preview",
+    // Nested Hyprland that draws Omarchy's agent desktop. Restoring it
+    // without Omarchy's private bus and without unsetting NOTIFY_SOCKET
+    // can stop the person's session (see capture::is_agent_desktop_window).
+    "aquamarine",
 ];
 
 /// Transient popup window titles never worth reopening after reboot.
@@ -418,6 +422,7 @@ mod tests {
         assert!(cfg.is_ignored("WebcamOverlay-small"));
         assert!(cfg.is_ignored("chrome-ping.omacom.io__-Default"));
         assert!(cfg.is_ignored("hyprland-share-picker"));
+        assert!(cfg.is_ignored("aquamarine"));
         assert!(cfg.is_ignored("org.omarchy.update"));
         assert!(!cfg.is_ignored("org.omarchy.agent"));
         assert!(cfg.is_terminal("org.omarchy.agent"));

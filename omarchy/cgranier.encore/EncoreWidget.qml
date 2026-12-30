@@ -1,8 +1,10 @@
 import QtQuick
+import QtQuick.Controls as QQC
 import Quickshell.Io
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
+import qs.Ui as Ui
 
 // Encore on the bar: 3-tile Encore mark icon with subtle state indicators.
 // Hover shows active layout, autosave, watcher status, and layout counts.
@@ -23,6 +25,7 @@ BarWidget {
   readonly property int refreshSeconds: Math.max(5, Number(setting("refreshIntervalSec", 15)) || 15)
   readonly property int hoverDuration: typeof Style.duration === "function" ? Style.duration(150) : 150
   readonly property int enterDuration: typeof Style.duration === "function" ? Style.duration(180) : 180
+  readonly property int pressDuration: typeof Style.duration === "function" ? Style.duration(90) : 90
 
   // Theme-adaptive semantic colors (safe across dark & light Omarchy themes).
   readonly property bool isLightPopup: (
@@ -66,6 +69,11 @@ BarWidget {
   property bool updateAvailable: false
   property bool updateChecking: false
   property bool updateCheckedThisOpen: false
+  property bool manualUpdateCheck: false
+
+  // Floating inline toast state (overlays cleanly without shifting layout)
+  property string toastText: ""
+  property bool toastError: false
 
   // Active sub-panel inside popup: "list" | "switchReview" | "menu" | "help"
   property string activePanel: "list"
@@ -142,6 +150,7 @@ BarWidget {
     } else {
       root.updateCheckedThisOpen = false
       root.confirmDeletePrevious = false
+      root.clearToast()
       root.cancelSwitchReview()
       root.activePanel = "list"
     }
@@ -563,12 +572,25 @@ BarWidget {
     deletePrevProc.running = true
   }
 
+  function showToast(msg, isError) {
+    root.toastText = plain(msg)
+    root.toastError = Boolean(isError)
+    toastClearTimer.restart()
+  }
+
+  function clearToast() {
+    toastClearTimer.stop()
+    root.toastText = ""
+    root.toastError = false
+  }
+
   function toggleColoredIcon() {
     var next = !root.coloredIcon
     root.coloredIconOverride = next ? 1 : 0
     if (root.bar) {
       root.bar.run("omarchy bar set cgranier.encore coloredIcon " + (next ? "true" : "false") + " --json")
     }
+    root.showToast(next ? strings.t("toast.iconColored") : strings.t("toast.iconMono"), false)
   }
 
   function openUi(args) {
@@ -587,16 +609,26 @@ BarWidget {
   }
 
   function parseUpdateText(text) {
+    var wasManual = root.manualUpdateCheck
+    root.manualUpdateCheck = false
     root.updateChecking = false
     try {
       var parsed = JSON.parse(String(text || ""))
       root.applyUpdateJson(parsed)
+      if (wasManual && root.popupOpen) {
+        if (root.updateAvailable && root.latestVersion !== "") {
+          root.showToast(strings.t("toast.updateAvailable").arg(root.latestVersion), false)
+        } else if (root.currentVersion !== "") {
+          root.showToast(strings.t("toast.upToDate").arg(root.currentVersion), false)
+        }
+      }
     } catch (e) {}
   }
 
   function checkUpdate(force) {
     if (updateProc.running) return
     root.updateChecking = true
+    root.manualUpdateCheck = Boolean(force)
     updateProc.command = force
       ? [root.encoreCommand, "check-update", "--force", "--json"]
       : [root.encoreCommand, "check-update", "--json"]
@@ -659,6 +691,31 @@ BarWidget {
     }
   }
 
+  // Keyboard-summonable IPC: `omarchy-shell encore toggle|open|close`
+  ShellIpc {
+    enabled: true
+    target: "encore"
+
+    function open(): void {
+      root.popupOpen = true
+      root.refresh()
+    }
+    function close(): void {
+      root.popupOpen = false
+    }
+    function toggle(): void {
+      root.popupOpen = !root.popupOpen
+      if (root.popupOpen) root.refresh()
+    }
+  }
+
+  Timer {
+    id: toastClearTimer
+    interval: 3200
+    repeat: false
+    onTriggered: root.clearToast()
+  }
+
   Process {
     id: deletePrevProc
     onExited: function(exitCode) {
@@ -666,6 +723,9 @@ BarWidget {
       root.confirmDeletePrevious = false
       if (exitCode === 0) {
         root.activePanel = "list"
+        root.showToast(strings.t("toast.previousDeleted"), false)
+      } else {
+        root.showToast(strings.t("toast.previousDeleteFailed"), true)
       }
       root.refresh()
     }
@@ -1080,6 +1140,11 @@ BarWidget {
                   keyScope.forceActiveFocus()
                 }
               }
+
+              Ui.PanelToolTip {
+                visible: menuBtnMouse.containsMouse
+                text: strings.t("menu.tooltip")
+              }
             }
           }
         }
@@ -1308,6 +1373,11 @@ BarWidget {
                 cursorShape: Qt.PointingHandCursor
                 onClicked: root.runRestore("last")
               }
+
+              Ui.PanelToolTip {
+                visible: latestRestoreMouse.containsMouse
+                text: strings.t("autosave.restoreTooltip")
+              }
             }
           }
         }
@@ -1491,6 +1561,11 @@ BarWidget {
                 }
               }
             }
+
+            Ui.PanelToolTip {
+              visible: searchMouse.containsMouse
+              text: strings.t("filter.tooltip")
+            }
           }
         }
 
@@ -1551,6 +1626,11 @@ BarWidget {
                 root.clampSelection()
               }
             }
+
+            Ui.PanelToolTip {
+              visible: clearFilterMouse.containsMouse
+              text: strings.t("filter.clearTooltip")
+            }
           }
         }
 
@@ -1564,6 +1644,8 @@ BarWidget {
           clip: true
           boundsBehavior: Flickable.StopAtBounds
           interactive: contentHeight > height
+
+          QQC.ScrollBar.vertical: QQC.ScrollBar { policy: QQC.ScrollBar.AsNeeded }
 
           function ensureSelectedVisible() {
             if (contentHeight <= height) return
@@ -1943,18 +2025,31 @@ BarWidget {
                           }
                         }
 
-                        // Filled warm-accent Switch → pill
+                        // Filled warm-accent Switch → pill with subtle top sheen + tactile press
                         Rectangle {
                           radius: Style.space(6)
                           anchors.verticalCenter: parent.verticalCenter
+                          clip: true
                           color: switchBtnMouse.containsMouse
                             ? Qt.lighter(Commons.Color.accent, 1.08)
                             : Commons.Color.accent
                           implicitWidth: switchBtnLbl.implicitWidth + Style.space(18)
                           implicitHeight: Style.space(26)
+                          scale: switchBtnMouse.pressed ? 0.98 : 1.0
 
                           Behavior on color {
                             ColorAnimation { duration: root.hoverDuration; easing.type: Easing.OutCubic }
+                          }
+                          Behavior on scale {
+                            NumberAnimation { duration: root.pressDuration; easing.type: Easing.OutCubic }
+                          }
+
+                          Rectangle {
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.top: parent.top
+                            height: 1
+                            color: "#33ffffff"
                           }
 
                           Text {
@@ -2379,14 +2474,27 @@ BarWidget {
               && root.switchPreviewData !== null
               && root.switchPreviewData.busyCount === 0
             radius: Style.space(7)
+            clip: true
             color: confirmRevMouse.containsMouse
               ? Qt.lighter(Commons.Color.accent, 1.08)
               : Commons.Color.accent
             implicitWidth: confirmRevLbl.implicitWidth + Style.space(22)
             implicitHeight: Style.space(32)
+            scale: confirmRevMouse.pressed ? 0.98 : 1.0
 
             Behavior on color {
               ColorAnimation { duration: root.hoverDuration; easing.type: Easing.OutCubic }
+            }
+            Behavior on scale {
+              NumberAnimation { duration: root.pressDuration; easing.type: Easing.OutCubic }
+            }
+
+            Rectangle {
+              anchors.left: parent.left
+              anchors.right: parent.right
+              anchors.top: parent.top
+              height: 1
+              color: "#33ffffff"
             }
 
             Text {
@@ -2419,11 +2527,28 @@ BarWidget {
             visible: !root.switchPreviewLoading
               && (root.switchPreviewError !== "" || (root.switchPreviewData !== null && root.switchPreviewData.busyCount > 0))
             radius: Style.space(7)
+            clip: true
             color: openMgrRevMouse.containsMouse
               ? Qt.lighter(Commons.Color.accent, 1.08)
               : Commons.Color.accent
             implicitWidth: openMgrRevLbl.implicitWidth + Style.space(20)
             implicitHeight: Style.space(32)
+            scale: openMgrRevMouse.pressed ? 0.98 : 1.0
+
+            Behavior on color {
+              ColorAnimation { duration: root.hoverDuration; easing.type: Easing.OutCubic }
+            }
+            Behavior on scale {
+              NumberAnimation { duration: root.pressDuration; easing.type: Easing.OutCubic }
+            }
+
+            Rectangle {
+              anchors.left: parent.left
+              anchors.right: parent.right
+              anchors.top: parent.top
+              height: 1
+              color: "#33ffffff"
+            }
 
             Text {
               id: openMgrRevLbl
@@ -2926,6 +3051,78 @@ BarWidget {
             cursorShape: Qt.PointingHandCursor
             onClicked: root.openUi("")
           }
+        }
+      }
+    }
+
+    // Floating inline toast card (overlays cleanly above footer without shifting layout)
+    Rectangle {
+      id: toastCard
+      z: 20
+      visible: root.toastText.length > 0
+      anchors.left: parent.left
+      anchors.right: parent.right
+      anchors.bottom: parent.bottom
+      anchors.bottomMargin: Style.space(38)
+      radius: Style.space(7)
+      color: Commons.Color.popups.background
+      border.width: 1
+      border.color: root.toastError
+        ? Qt.alpha(Commons.Color.urgent, 0.55)
+        : Qt.alpha(Commons.Color.accent, 0.45)
+      clip: true
+      implicitHeight: toastBodyText.implicitHeight + Style.space(16)
+
+      Rectangle {
+        anchors.left: parent.left
+        anchors.top: parent.top
+        anchors.bottom: parent.bottom
+        width: Style.space(3)
+        color: root.toastError ? Commons.Color.urgent : Commons.Color.accent
+      }
+
+      Text {
+        id: toastBodyText
+        anchors.left: parent.left
+        anchors.right: toastCloseBtn.left
+        anchors.verticalCenter: parent.verticalCenter
+        anchors.leftMargin: Style.space(12)
+        anchors.rightMargin: Style.space(6)
+        textFormat: Text.PlainText
+        text: root.toastText
+        color: root.toastError ? Commons.Color.urgent : Commons.Color.popups.text
+        font.family: Style.font.family
+        font.pixelSize: Style.font.caption
+        wrapMode: Text.Wrap
+      }
+
+      Rectangle {
+        id: toastCloseBtn
+        anchors.right: parent.right
+        anchors.rightMargin: Style.space(6)
+        anchors.verticalCenter: parent.verticalCenter
+        width: Style.space(20)
+        height: Style.space(20)
+        radius: Style.space(4)
+        color: toastCloseMouse.containsMouse ? Qt.alpha(Commons.Color.popups.text, 0.14) : "transparent"
+
+        Text {
+          anchors.centerIn: parent
+          textFormat: Text.PlainText
+          text: "×"
+          color: toastCloseMouse.containsMouse
+            ? Commons.Color.popups.text
+            : Qt.alpha(Commons.Color.popups.text, 0.65)
+          font.family: Style.font.family
+          font.pixelSize: Style.font.caption
+        }
+
+        MouseArea {
+          id: toastCloseMouse
+          anchors.fill: parent
+          hoverEnabled: true
+          cursorShape: Qt.PointingHandCursor
+          onClicked: root.clearToast()
         }
       }
     }
