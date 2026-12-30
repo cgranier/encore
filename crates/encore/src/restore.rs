@@ -3,6 +3,10 @@
 //! Each window is launched through Hyprland's `exec` dispatcher with inline
 //! window rules (`exec [workspace 3 silent; float; ...] cmd`), so Hyprland
 //! itself places the window when it maps. That avoids racing on window events.
+//! When `omarchy-launch-app` is on `PATH`, the command is wrapped with it
+//! so the app runs in its own `app-graphical.slice` scope instead of inside
+//! the compositor unit. If that helper is missing but `app-graphical.slice`
+//! exists, restore falls back to `systemd-run --user --scope`.
 //!
 //! Exec rules only reach windows whose process carries the launch's
 //! `HL_EXEC_RULE_TOKEN` (or, failing that, its pid). An app that hands the
@@ -42,12 +46,12 @@
 
 use crate::browser::BrowserWindow;
 use crate::hypr::{self, Client};
-use crate::model::{Layout, MonitorInfo, WindowEntry};
+use crate::model::{shell_quote, Layout, MonitorInfo, WindowEntry};
 use crate::tiling::{self, Rect};
 use anyhow::Result;
 use std::collections::HashSet;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -1377,6 +1381,127 @@ impl Method {
             Method::Replay => "replays the recorded command line",
         }
     }
+}
+
+/// Look up `name` on `PATH`.
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path).find_map(|dir| {
+        let candidate = dir.join(name);
+        candidate.is_file().then_some(candidate)
+    })
+}
+
+fn omarchy_launch_app_path() -> Option<PathBuf> {
+    static CACHE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| find_in_path("omarchy-launch-app"))
+        .clone()
+}
+
+fn systemd_run_path() -> Option<PathBuf> {
+    static CACHE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| find_in_path("systemd-run")).clone()
+}
+
+fn current_uid() -> Option<u32> {
+    let status = fs::read_to_string("/proc/self/status").ok()?;
+    status.lines().find_map(|line| {
+        line.strip_prefix("Uid:")?
+            .split_whitespace()
+            .next()?
+            .parse()
+            .ok()
+    })
+}
+
+fn app_graphical_slice_exists() -> bool {
+    static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHE.get_or_init(|| {
+        let Some(uid) = current_uid() else {
+            return false;
+        };
+        Path::new(&format!(
+            "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/app-graphical.slice"
+        ))
+        .is_dir()
+    })
+}
+
+fn already_scoped(cmd: &str) -> bool {
+    cmd.split_whitespace().any(|w| {
+        let base = w.trim_matches('\'').rsplit('/').next().unwrap_or(w);
+        base == "omarchy-launch-app" || base == "systemd-run"
+    })
+}
+
+/// The command run inside the new scope: drop the compositor unit's notify
+/// socket, then run the restore command. `HL_EXEC_RULE_TOKEN` stays set.
+fn scoped_inner_command(cmd: &str) -> String {
+    format!(
+        "env -u NOTIFY_SOCKET -u INVOCATION_ID sh -c {}",
+        shell_quote(cmd)
+    )
+}
+
+/// How restore puts an app in `app-graphical.slice`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScopeLaunch<'a> {
+    /// Omarchy's `omarchy-launch-app`, when that helper is on `PATH`.
+    OmarchyApp(&'a str),
+    /// Direct `systemd-run --user --scope` fallback (Omarchy 4.6 / uwsm).
+    SystemdRun(&'a str),
+}
+
+/// Wrap a restore command so it starts in its own graphical app scope.
+/// Terminals get `OOMPolicy=continue`, matching Omarchy's own terminal
+/// launcher. Commands that already start a scope are left alone.
+pub fn wrap_launch_command(cmd: &str, terminal: bool, launcher: Option<ScopeLaunch<'_>>) -> String {
+    let Some(launcher) = launcher else {
+        return cmd.to_string();
+    };
+    if already_scoped(cmd) {
+        return cmd.to_string();
+    }
+    let inner = scoped_inner_command(cmd);
+    match launcher {
+        ScopeLaunch::OmarchyApp(path) if !path.is_empty() => {
+            let mut out = shell_quote(path);
+            if terminal {
+                out.push_str(" -p OOMPolicy=continue");
+            }
+            out.push_str(" -- ");
+            out.push_str(&inner);
+            out
+        }
+        ScopeLaunch::SystemdRun(path) if !path.is_empty() => {
+            let mut out = shell_quote(path);
+            out.push_str(
+                " --user --scope --slice=app-graphical.slice --quiet --collect --same-dir",
+            );
+            if terminal {
+                out.push_str(" -p OOMPolicy=continue");
+            }
+            out.push_str(" -- ");
+            out.push_str(&inner);
+            out
+        }
+        _ => cmd.to_string(),
+    }
+}
+
+/// [`wrap_launch_command`] preferring `omarchy-launch-app`, then
+/// `systemd-run --scope` when `app-graphical.slice` exists.
+pub fn scoped_launch_command(cmd: &str, terminal: bool) -> String {
+    if let Some(path) = omarchy_launch_app_path() {
+        return wrap_launch_command(cmd, terminal, path.to_str().map(ScopeLaunch::OmarchyApp));
+    }
+    if app_graphical_slice_exists() {
+        if let Some(path) = systemd_run_path() {
+            return wrap_launch_command(cmd, terminal, path.to_str().map(ScopeLaunch::SystemdRun));
+        }
+    }
+    cmd.to_string()
 }
 
 /// How restore brings `w` back. Restore skips a window by
@@ -2850,6 +2975,7 @@ fn restore_inner(
             total,
             label: label(w),
         });
+        cmd = scoped_launch_command(&cmd, w.launch.terminal.is_some());
         if opts.dry_run {
             if !opts.quiet_dry_run {
                 println!("exec [{rules}] {cmd}");
@@ -5173,6 +5299,54 @@ mod tests {
                 Method::Terminal { foreground: false },
             ),
         ]
+    }
+
+    #[test]
+    fn wrap_launch_command_scopes_omarchy_apps() {
+        assert_eq!(
+            wrap_launch_command("exec Telegram", false, None),
+            "exec Telegram"
+        );
+        assert_eq!(
+            wrap_launch_command(
+                "cd /home/u && exec foot",
+                true,
+                Some(ScopeLaunch::OmarchyApp("omarchy-launch-app"))
+            ),
+            "omarchy-launch-app -p OOMPolicy=continue -- env -u NOTIFY_SOCKET -u INVOCATION_ID sh -c 'cd /home/u && exec foot'"
+        );
+        assert_eq!(
+            wrap_launch_command(
+                "exec Telegram",
+                false,
+                Some(ScopeLaunch::OmarchyApp("omarchy-launch-app"))
+            ),
+            "omarchy-launch-app -- env -u NOTIFY_SOCKET -u INVOCATION_ID sh -c 'exec Telegram'"
+        );
+        assert_eq!(
+            wrap_launch_command(
+                "systemd-run --user --scope --slice=app-graphical.slice --quiet -- foot",
+                true,
+                Some(ScopeLaunch::SystemdRun("systemd-run"))
+            ),
+            "systemd-run --user --scope --slice=app-graphical.slice --quiet -- foot"
+        );
+        assert_eq!(
+            wrap_launch_command(
+                "cd /home/u && exec foot",
+                true,
+                Some(ScopeLaunch::SystemdRun("systemd-run"))
+            ),
+            "systemd-run --user --scope --slice=app-graphical.slice --quiet --collect --same-dir -p OOMPolicy=continue -- env -u NOTIFY_SOCKET -u INVOCATION_ID sh -c 'cd /home/u && exec foot'"
+        );
+        assert_eq!(
+            wrap_launch_command(
+                "omarchy-launch-app -- foot",
+                true,
+                Some(ScopeLaunch::OmarchyApp("omarchy-launch-app"))
+            ),
+            "omarchy-launch-app -- foot"
+        );
     }
 
     #[test]
