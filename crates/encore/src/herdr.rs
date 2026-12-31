@@ -377,8 +377,152 @@ pub fn detect_grok_session_id(pid: i32) -> Option<String> {
     parse_grok_active_sessions(&text, pid)
 }
 
+/// Inode numbers of the files `pids` hold locks on, from `/proc/locks`:
+/// `66: POSIX  ADVISORY  READ 3974 00:1e:19962867 1073741826 1073742335`.
+/// Lines marked `->` are waiters and hold nothing.
+pub fn locked_inodes(locks: &str, pids: &[i32]) -> Vec<u64> {
+    let mut inodes = Vec::new();
+    for line in locks.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.get(1) == Some(&"->") {
+            continue;
+        }
+        let Some(at) = fields.iter().position(|f| f.matches(':').count() == 2) else {
+            continue;
+        };
+        let pid = at.checked_sub(1).and_then(|i| fields[i].parse::<i32>().ok());
+        let inode = fields[at].rsplit(':').next().and_then(|n| n.parse().ok());
+        if let (Some(pid), Some(inode)) = (pid, inode) {
+            if pids.contains(&pid) && !inodes.contains(&inode) {
+                inodes.push(inode);
+            }
+        }
+    }
+    inodes
+}
+
+/// A Cursor CLI chat that a running process has open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CursorChat {
+    pub id: String,
+    /// Directory the chat belongs to. Cursor files chats by directory, and
+    /// resuming an id from anywhere else opens an empty chat.
+    pub cwd: Option<String>,
+}
+
+/// Find the chat under `chats` (`<config>/chats/<md5 of cwd>/<id>/store.db`)
+/// whose database is one of `inodes`. Subagent chats and chats without a
+/// conversation are skipped; of several, the most recently updated wins.
+pub fn cursor_chat_from_inodes(chats: &Path, inodes: &[u64]) -> Option<CursorChat> {
+    use std::os::unix::fs::MetadataExt;
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Meta {
+        has_conversation: Option<bool>,
+        #[serde(default)]
+        is_subagent: bool,
+        #[serde(default)]
+        updated_at_ms: u64,
+        cwd: Option<String>,
+    }
+
+    let subdirs = |dir: &Path| {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+    };
+    let mut best: Option<(u64, CursorChat)> = None;
+    for dir in subdirs(chats).flat_map(|project| subdirs(&project)) {
+        // Only the inode is compared: on btrfs the device in `/proc/locks`
+        // differs from the one `stat` reports.
+        let Some(db) = ["store.db", "store.db-shm"]
+            .iter()
+            .filter_map(|f| std::fs::metadata(dir.join(f)).ok())
+            .find(|m| inodes.contains(&m.ino()))
+        else {
+            continue;
+        };
+        let Some(id) = dir.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !looks_like_uuid(id) {
+            continue;
+        }
+        // Older releases write no `meta.json`.
+        let meta: Option<Meta> = std::fs::read_to_string(dir.join("meta.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok());
+        let (updated, cwd) = match meta {
+            Some(m) if m.is_subagent || m.has_conversation == Some(false) => continue,
+            Some(m) => (m.updated_at_ms, m.cwd.filter(|c| Path::new(c).is_absolute())),
+            None => (db.mtime().max(0) as u64 * 1000, None),
+        };
+        if best.as_ref().is_none_or(|(t, _)| updated > *t) {
+            best = Some((
+                updated,
+                CursorChat {
+                    id: id.to_string(),
+                    cwd,
+                },
+            ));
+        }
+    }
+    best.map(|(_, chat)| chat)
+}
+
+/// Directories the Cursor CLI may keep its chats in, in the order it picks
+/// them: `$CURSOR_CONFIG_DIR`, `$XDG_CONFIG_HOME/cursor`, `~/.cursor`.
+fn cursor_config_dirs(pid: i32) -> Vec<std::path::PathBuf> {
+    let var = |key: &str| {
+        read_proc_env_var(pid, key)
+            .or_else(|| std::env::var(key).ok())
+            .filter(|v| !v.trim().is_empty())
+            .map(std::path::PathBuf::from)
+    };
+    let mut dirs = Vec::new();
+    dirs.extend(var("CURSOR_CONFIG_DIR"));
+    dirs.extend(var("XDG_CONFIG_HOME").map(|d| d.join("cursor")));
+    dirs.extend(var("HOME").map(|h| h.join(".cursor")));
+    dirs
+}
+
+/// Find the chat a running `cursor-agent` has open. The CLI hides its
+/// `/proc/<pid>/fd`, environment and working directory, but SQLite keeps a
+/// lock on the open chat's database and `/proc/locks` still shows it.
+pub fn detect_cursor_chat(pid: i32) -> Option<CursorChat> {
+    if pid <= 0 {
+        return None;
+    }
+    let mut pids = vec![pid];
+    // After switching teams the CLI relaunches itself as a child process on
+    // the same terminal. Agents started by a tool call get their own.
+    let parent = crate::capture::read_proc(pid)?;
+    for child in crate::capture::read_children(pid) {
+        if child.stat.pgrp == parent.stat.pgrp
+            && child
+                .argv
+                .iter()
+                .take(5)
+                .any(|a| a.ends_with("/index.js") && a.contains("cursor"))
+        {
+            pids.push(child.stat.pid);
+        }
+    }
+    let inodes = locked_inodes(&std::fs::read_to_string("/proc/locks").ok()?, &pids);
+    if inodes.is_empty() {
+        return None;
+    }
+    cursor_config_dirs(pid)
+        .iter()
+        .find_map(|d| cursor_chat_from_inodes(&d.join("chats"), &inodes))
+}
+
 /// Best-effort live session ID lookup for supported CLI coding agents (`agy`,
-/// `claude`, `codex`, `grok`) by inspecting the running process's open state.
+/// `claude`, `codex`, `grok`, `cursor-agent`) by inspecting the running
+/// process's open state.
 pub fn detect_agent_session_id(
     program: &str,
     status_app: Option<&str>,
@@ -394,6 +538,8 @@ pub fn detect_agent_session_id(
         detect_codex_session_id(pid)
     } else if norm == "grok" || norm == "grok-cli" || app == "grok" {
         detect_grok_session_id(pid)
+    } else if norm == "cursor-agent" || app == "cursor" || app == "cursor-agent" {
+        detect_cursor_chat(pid).map(|c| c.id)
     } else {
         None
     }
@@ -491,6 +637,18 @@ pub fn build_resume_command_with_session(
             return Some(format!("grok --resume {}", shell_quote(&sid)));
         }
         return Some("grok --continue".into());
+    }
+
+    // Cursor CLI (`cursor-agent`). Without a known chat it opens a new one:
+    // `--continue` exits when the directory has no earlier chat.
+    if norm == "cursor-agent" || app == "cursor" || app == "cursor-agent" {
+        if let Some(sid) = live_id
+            .map(str::to_string)
+            .or_else(|| flag_value(argv, &["--resume"]).filter(|id| looks_like_uuid(id)))
+        {
+            return Some(format!("cursor-agent --resume {}", shell_quote(&sid)));
+        }
+        return Some("cursor-agent".into());
     }
 
     // Pi coding agent (`pi`)
@@ -665,8 +823,24 @@ pub fn capture_panes(
         } else {
             None
         };
+        let prog_name = if crate::agent::is_cursor_process(&fg.argv) {
+            "cursor-agent"
+        } else {
+            prog_name
+        };
         let status_app = detail.status.as_ref().and_then(|s| s.app.as_deref());
-        let detected_session = detect_agent_session_id(prog_name, status_app, fg.pid);
+        let is_cursor =
+            prog_name == "cursor-agent" || matches!(status_app, Some("cursor" | "cursor-agent"));
+        let cursor_chat = if is_cursor {
+            detect_cursor_chat(fg.pid)
+        } else {
+            None
+        };
+        let detected_session = if is_cursor {
+            cursor_chat.as_ref().map(|c| c.id.clone())
+        } else {
+            detect_agent_session_id(prog_name, status_app, fg.pid)
+        };
         let Some(resume_command) = build_resume_command_with_session(
             prog_name,
             status_app,
@@ -682,7 +856,11 @@ pub fn capture_panes(
         panes.push(HerdrPane {
             address: detail.address,
             where_label: detail.labels.where_label.or(entry.where_label),
-            cwd: fg.cwd.or(detail.cwd).or(entry.cwd),
+            cwd: cursor_chat
+                .and_then(|c| c.cwd)
+                .or(fg.cwd)
+                .or(detail.cwd)
+                .or(entry.cwd),
             program: prog_name.to_string(),
             resume_command,
             disabled: false,
@@ -1136,6 +1314,79 @@ mod tests {
             )
             .as_deref(),
             Some("pi --continue")
+        );
+    }
+
+    #[test]
+    fn finds_cursor_chat_from_database_locks() {
+        use std::os::unix::fs::MetadataExt;
+
+        let locks = "1: POSIX  ADVISORY  READ 3974 00:1e:19962867 1073741826 1073742335\n\
+                     1: -> POSIX  ADVISORY  WRITE 3974 00:1e:555 0 EOF\n\
+                     2: FLOCK  ADVISORY  WRITE 77 00:1e:42 0 EOF\n\
+                     3: POSIX  ADVISORY  READ 3974 00:1e:19962867 128 128\n";
+        assert_eq!(locked_inodes(locks, &[3974]), vec![19962867]);
+        assert!(locked_inodes(locks, &[5]).is_empty());
+
+        let root = std::env::temp_dir().join(format!("encore-cursor-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let chat = |id: &str, meta: Option<&str>| {
+            let dir = root.join("bec8cdb56624ece851c1e0b5a9281647").join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("store.db"), "").unwrap();
+            if let Some(meta) = meta {
+                std::fs::write(dir.join("meta.json"), meta).unwrap();
+            }
+            std::fs::metadata(dir.join("store.db")).unwrap().ino()
+        };
+        let main = "07fed231-11f9-45f1-b969-dc07f7a06871";
+        let old = "fa4c1293-3f6b-42fb-9ba7-59693d33bc91";
+        let main_ino = chat(
+            main,
+            Some(r#"{"hasConversation":true,"updatedAtMs":200,"cwd":"/home/u/Work"}"#),
+        );
+        let sub_ino = chat(
+            "11111111-2222-4333-8444-555555555555",
+            Some(r#"{"hasConversation":true,"isSubagent":true,"updatedAtMs":300}"#),
+        );
+        let empty_ino = chat(
+            "22222222-2222-4333-8444-555555555555",
+            Some(r#"{"hasConversation":false,"updatedAtMs":300}"#),
+        );
+        let old_ino = chat(old, None);
+
+        assert_eq!(
+            cursor_chat_from_inodes(&root, &[sub_ino, main_ino, empty_ino]),
+            Some(CursorChat {
+                id: main.into(),
+                cwd: Some("/home/u/Work".into()),
+            })
+        );
+        assert_eq!(cursor_chat_from_inodes(&root, &[sub_ino, empty_ino]), None);
+        assert_eq!(
+            cursor_chat_from_inodes(&root, &[old_ino]).map(|c| c.id),
+            Some(old.to_string())
+        );
+        let _ = std::fs::remove_dir_all(&root);
+
+        let cfg = Config::default();
+        let argv = v(&["cursor-agent", "--yolo", "fix the build"]);
+        assert_eq!(
+            build_resume_command_with_session(
+                "cursor-agent",
+                None,
+                &argv,
+                1,
+                &cfg,
+                &[],
+                None,
+                Some(main),
+            ),
+            Some(format!("cursor-agent --resume {main}"))
+        );
+        assert_eq!(
+            build_resume_command("cursor-agent", None, &argv, 1, &cfg, &[], None).as_deref(),
+            Some("cursor-agent")
         );
     }
 

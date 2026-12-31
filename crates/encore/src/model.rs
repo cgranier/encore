@@ -412,15 +412,35 @@ impl Launch {
             return n.argv.clone();
         }
         if let Some(t) = &self.terminal {
+            // Layouts saved by older versions still carry an agent's initial
+            // prompt, which must not run again.
             let run = t
                 .foreground
                 .as_ref()
                 .filter(|_| t.relaunch_foreground)
-                .map(|f| f.argv.as_slice());
-            return terminal::relaunch_argv(t.kind, &self.argv, t.shell_cwd.as_deref(), run);
+                .map(|f| {
+                    crate::agent::rewrite_process_argv(&f.argv, None)
+                        .unwrap_or_else(|| f.argv.clone())
+                });
+            let argv = terminal::rewrite_agent_argv(t.kind, &self.argv, None, false);
+            return terminal::relaunch_argv(
+                t.kind,
+                argv.as_deref().unwrap_or(&self.argv),
+                t.shell_cwd.as_deref(),
+                run.as_deref(),
+            );
         }
         if let Some(b) = &self.browser {
             return browser::relaunch_argv(&self.argv, b);
+        }
+        // A terminal under a class that is not configured as one.
+        if let Some(program) = self.argv.first() {
+            let kind = terminal::TerminalKind::from_program(&[program]);
+            if kind != terminal::TerminalKind::Other {
+                if let Some(argv) = terminal::rewrite_agent_argv(kind, &self.argv, None, false) {
+                    return argv;
+                }
+            }
         }
         self.argv.clone()
     }
@@ -546,6 +566,43 @@ mod tests {
             w.launch.shell_command().as_deref(),
             Some("cd /home/u && exec alacritty --working-directory=/home/u")
         );
+    }
+
+    #[test]
+    fn saved_agent_prompt_is_not_replayed() {
+        let mut launch = Launch {
+            argv: [
+                "foot",
+                "-e",
+                "cursor-agent",
+                "--yolo",
+                "agent",
+                "--",
+                "fix it",
+            ]
+            .map(String::from)
+            .to_vec(),
+            ..Default::default()
+        };
+        assert_eq!(
+            launch.shell_command().unwrap(),
+            "foot -e cursor-agent --yolo"
+        );
+        launch.terminal = Some(TerminalHint {
+            kind: TerminalKind::Foot,
+            shell_cwd: None,
+            shell: Some("cursor-agent".into()),
+            foreground: None,
+            relaunch_foreground: false,
+            multiplexer: None,
+        });
+        assert_eq!(
+            launch.shell_command().unwrap(),
+            "foot -e cursor-agent --yolo"
+        );
+        // A command the user wrote for this window runs as written.
+        launch.command = Some("foot claude 'check mail'".into());
+        assert_eq!(launch.shell_command().unwrap(), "foot claude 'check mail'");
     }
 
     #[test]

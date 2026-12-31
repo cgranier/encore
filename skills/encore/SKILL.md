@@ -100,7 +100,8 @@ encore status --json | jq '.restore_transaction' # check late-arrival reconcilia
   - Check `journalctl --user -u encore-watch.service -n 50` for `system suspending` / `system resumed from sleep` / reflow lines.
 - **Herdr panes don't resume after reboot**:
   - Verify `hc server status` reports running, `restore_herdr_sessions = true`, and panes are local (`hc ls --json` addresses without `/`). Encore intentionally never touches remote machine panes.
-  - For `agy`, `claude`, `codex`, and `grok`, Encore reads live process state (`/proc/<pid>/fd` locks/rollouts/events and session files, respecting Omarchy account homes) so each pane resumes with its exact `--resume <id>` / `codex resume <id>`.
+  - For `agy`, `claude`, `codex`, `grok`, and `cursor-agent`, Encore reads live process state (`/proc/<pid>/fd` locks/rollouts/events, `/proc/locks` for `cursor-agent`, and session files, respecting Omarchy account homes) so each pane resumes with its exact `--resume <id>` / `codex resume <id>`.
+- **Agent windows reopen without their prompt**: expected. Encore drops the one-off prompt an agent was launched with and resumes the live conversation when it can identify one. To run a prompt on every login, use `omarchy agent resume set --every-login --prompt "…"`, or set a custom launch `command` on the window.
 - **Bar widget or menu entry missing**:
   - Run `encore-setup` (idempotent; backs up `~/.config/omarchy/extensions/omarchy-menu.jsonc` before merging), then re-run `encore doctor`.
 
