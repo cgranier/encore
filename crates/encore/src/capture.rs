@@ -177,9 +177,46 @@ fn read_zellij_env(pid: i32) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Build the terminal hint for one window of terminal process `pid`, plus an
-/// optional `(agent_name, session_id)` if the terminal was launched directly
-/// into a coding agent (e.g. via Omarchy's Agents widget / `omarchy-agent`).
+/// The coding agent running in a terminal.
+#[derive(Debug, Default)]
+struct LiveAgent {
+    /// `(agent_name, session_id)` of its open conversation.
+    session: Option<(String, String)>,
+    /// Directory the conversation has to be reopened in.
+    cwd: Option<String>,
+    /// Whether the process is the Cursor CLI, whatever name it runs under.
+    cursor: bool,
+}
+
+impl LiveAgent {
+    fn detect(proc: &Proc) -> Self {
+        if crate::agent::is_cursor_process(&proc.argv) {
+            let chat = crate::herdr::detect_cursor_chat(proc.stat.pid);
+            return Self {
+                cwd: chat.as_ref().and_then(|c| c.cwd.clone()),
+                session: chat.map(|c| ("cursor-agent".to_string(), c.id)),
+                cursor: true,
+            };
+        }
+        Self {
+            session: proc.names().iter().find_map(|n| {
+                crate::herdr::detect_agent_session_id(n, None, proc.stat.pid)
+                    .map(|sid| ((*n).to_string(), sid))
+            }),
+            ..Self::default()
+        }
+    }
+
+    fn live(&self) -> Option<crate::agent::LiveSession<'_>> {
+        self.session
+            .as_ref()
+            .map(|(agent, id)| crate::agent::LiveSession { agent, id })
+    }
+}
+
+/// Build the terminal hint for one window of terminal process `pid`, plus
+/// the coding agent found in it if the terminal was launched directly
+/// into one (e.g. via Omarchy's Agents widget / `omarchy-agent`).
 fn terminal_hint(
     pid: i32,
     kind: TerminalKind,
@@ -188,7 +225,7 @@ fn terminal_hint(
     tmux_cache: &mut Option<Vec<(i32, String)>>,
     claimed: &mut HashSet<i32>,
     runs_direct_cmd: bool,
-) -> (TerminalHint, Option<(String, String)>) {
+) -> (TerminalHint, LiveAgent) {
     let children = read_children(pid);
     let shells = terminal::shells(&children);
     let candidates: Vec<Vec<Proc>> = shells
@@ -216,7 +253,7 @@ fn terminal_hint(
         .and_then(|i| foregrounds[i]);
     let mut tmux_slice: &[(i32, String)] = &[];
     let mut zellij_env: Option<String> = None;
-    let mut agent_session: Option<String> = None;
+    let mut agent = LiveAgent::default();
     if let Some(fg) = foreground {
         let names = fg.names();
         if names
@@ -230,29 +267,39 @@ fn terminal_hint(
         {
             zellij_env = read_zellij_env(fg.stat.pid);
         } else if cfg.may_relaunch(&names) {
-            agent_session = names
-                .iter()
-                .find_map(|n| crate::herdr::detect_agent_session_id(n, None, fg.stat.pid));
+            agent = LiveAgent::detect(fg);
         }
     }
     // When a terminal was launched directly into a coding agent (such as
     // `omarchy-launch-tui --app-id=org.omarchy.agent agy`), the agent itself
     // is the PTY session leader (`shell`) or its direct foreground child.
-    let mut direct_agent: Option<(String, String)> = None;
+    let mut direct_agent = LiveAgent::default();
     if runs_direct_cmd {
         for proc in shell.into_iter().chain(foreground.into_iter()) {
-            let names = proc.names();
-            if let Some((name, sid)) = names.iter().find_map(|n| {
-                crate::herdr::detect_agent_session_id(n, None, proc.stat.pid)
-                    .map(|sid| ((*n).to_string(), sid))
-            }) {
-                direct_agent = Some((name, sid));
+            let found = LiveAgent::detect(proc);
+            direct_agent.cursor |= found.cursor;
+            if found.session.is_some() {
+                direct_agent.session = found.session;
+                direct_agent.cwd = found.cwd;
                 break;
             }
         }
     }
     let mut hint = build_hint_with_mux(kind, shell, foreground, cfg, tmux_slice, zellij_env.as_deref());
-    if let (Some(sid), Some(fg)) = (agent_session, hint.foreground.as_mut()) {
+    if direct_agent.cwd.is_some() {
+        hint.shell_cwd = direct_agent.cwd.clone();
+    }
+    let agent_session = agent.session.clone().map(|(_, sid)| sid);
+    if hint.relaunch_foreground && (agent.cursor || agent_session.is_none()) {
+        if let Some(fg) = hint.foreground.as_mut() {
+            if let Some(argv) = crate::agent::rewrite_process_argv(&fg.argv, agent.live()) {
+                fg.argv = argv;
+            }
+        }
+        if !runs_direct_cmd && agent.cwd.is_some() {
+            hint.shell_cwd = agent.cwd;
+        }
+    } else if let (Some(sid), Some(fg)) = (agent_session, hint.foreground.as_mut()) {
         if hint.relaunch_foreground {
             let norm = terminal::unwrap_program_name(&fg.name).to_ascii_lowercase();
             if norm == "agy" {
@@ -646,7 +693,7 @@ pub fn snapshot_with(name: &str, cfg: &Config) -> Result<Layout> {
         let mut terminal_rewritten: Option<Vec<String>> = None;
         if !is_packaged && (cfg.is_terminal(&c.class) || cfg.is_terminal(&c.initial_class)) {
             let kind = TerminalKind::from_program(&program_names);
-            let runs_direct_cmd = terminal::runs_command(kind, &launch.argv);
+            let runs_direct_cmd = terminal::has_command(kind, &launch.argv);
             let claimed = claimed_shells.entry(c.pid).or_default();
             let (hint, direct_agent) = terminal_hint(
                 c.pid,
@@ -657,9 +704,13 @@ pub fn snapshot_with(name: &str, cfg: &Config) -> Result<Layout> {
                 claimed,
                 runs_direct_cmd,
             );
-            if let Some((agent_name, sid)) = direct_agent {
-                terminal_rewritten =
-                    terminal::rewrite_direct_agent_resume_argv(&launch.argv, &agent_name, &sid);
+            if runs_direct_cmd {
+                terminal_rewritten = terminal::rewrite_agent_argv(
+                    kind,
+                    &launch.argv,
+                    direct_agent.live(),
+                    direct_agent.cursor,
+                );
             }
             launch.terminal = Some(hint);
         } else if !is_packaged && browser::is_chromium_browser(&program_names) {

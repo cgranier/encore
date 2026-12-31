@@ -373,7 +373,11 @@ pub fn launch_agent(custom_prompt: Option<&str>) -> Result<()> {
     } else if cmd_exists("codex") {
         Some(vec!["codex".into(), prompt.into()])
     } else if cmd_exists("opencode") {
-        Some(vec!["opencode".into(), prompt.into()])
+        Some(vec![
+            "opencode".into(),
+            "--prompt".into(),
+            prompt.into(),
+        ])
     } else {
         None
     };

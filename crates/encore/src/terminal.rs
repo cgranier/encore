@@ -220,6 +220,37 @@ pub fn runs_command(kind: TerminalKind, argv: &[String]) -> bool {
     argv.len() > 1 && !split_args(kind, &argv[1..], false).command.is_empty()
 }
 
+/// Index in `argv` of the command a terminal was started with, after any
+/// `-e` or `--` marker.
+fn command_start(kind: TerminalKind, argv: &[String]) -> Option<usize> {
+    if argv.len() < 2 {
+        return None;
+    }
+    if kind == TerminalKind::Other {
+        return argv[1..]
+            .iter()
+            .position(|a| a == "-e" || a == "--")
+            .map(|i| i + 2)
+            .filter(|&i| i < argv.len());
+    }
+    let command = split_args(kind, &argv[1..], false).command;
+    let first = *command.first()?;
+    let mut start = argv.len() - command.len();
+    if first.starts_with("--command=") {
+        return None;
+    }
+    if first.starts_with('-') {
+        start += 1;
+    }
+    (start < argv.len()).then_some(start)
+}
+
+/// Whether `argv` starts a command, including terminals of unknown kind
+/// that take one after `-e` or `--`.
+pub fn has_command(kind: TerminalKind, argv: &[String]) -> bool {
+    command_start(kind, argv).is_some()
+}
+
 /// Rewrite a terminal's direct-launch `argv` (such as Omarchy's
 /// `omarchy-launch-tui --app-id=org.omarchy.agent -e sh -c '... exec "$@"' _ "◆ Antigravity" agy`
 /// or `ghostty -e claude`) so restoring the window resumes the live coding agent
@@ -232,110 +263,25 @@ pub fn rewrite_direct_agent_resume_argv(
     if argv.len() < 2 || session_id.trim().is_empty() {
         return None;
     }
-    let target = unwrap_program_name(agent_name).to_ascii_lowercase();
-    if !matches!(target.as_str(), "agy" | "claude" | "codex" | "grok" | "grok-cli") {
-        return None;
-    }
-    // Check if the terminal launched `omarchy-agent` directly (e.g. `--inline`)
-    // vs launching the agent binary (`agy`, `claude`, `codex`, `grok`).
-    // `omarchy-launch-tui` puts a window title before the command, usually the
-    // agent's own name, so start looking after it.
-    let start = argv
-        .windows(2)
-        .position(|w| w[0].ends_with("shift; exec \"$@\"") && w[1] == "_")
-        .map_or(1, |i| i + 3);
-    let idx = argv
-        .iter()
-        .enumerate()
-        .skip(start)
-        // Not the program: `CODEX_HOME=/x/codex`, `--working-directory=/x/codex`.
-        .filter(|(_, tok)| !tok.contains('='))
-        .find_map(|(i, tok)| {
-            let norm = unwrap_program_name(tok).to_ascii_lowercase();
-            if norm == "omarchy-agent" || norm == target {
-                Some((i, norm))
-            } else {
-                None
-            }
-        })?;
+    let kind = TerminalKind::from_program(&[&argv[0]]);
+    let live = crate::agent::LiveSession {
+        agent: agent_name,
+        id: session_id,
+    };
+    rewrite_agent_argv(kind, argv, Some(live), false)
+}
 
-    let (pos, matched) = idx;
-    let mut out: Vec<String> = argv[..=pos].to_vec();
-    let tail = &argv[pos + 1..];
-    // What follows `--` is the prompt the agent was started with. The session
-    // already has it: sending it again would run the task a second time.
-    let tail = tail
-        .iter()
-        .position(|a| a == "--")
-        .map_or(tail, |i| &tail[..i]);
-
-    if matched == "omarchy-agent" {
-        let mut i = 0;
-        while i < tail.len() {
-            let a = tail[i].as_str();
-            if a == "--session" || a == "--prompt" {
-                i += 2;
-                continue;
-            }
-            if a.starts_with("--session=") || a == "--continue" {
-                i += 1;
-                continue;
-            }
-            out.push(tail[i].clone());
-            i += 1;
-        }
-        out.push("--session".into());
-        out.push(session_id.to_string());
-        return Some(out);
-    }
-
-    if matched == "codex" {
-        let mut rest = Vec::new();
-        let mut i = 0;
-        while i < tail.len() {
-            let a = tail[i].as_str();
-            if a == "resume" {
-                i += 2;
-                continue;
-            }
-            if a == "--continue" {
-                i += 1;
-                continue;
-            }
-            rest.push(tail[i].clone());
-            i += 1;
-        }
-        out.push("resume".into());
-        out.push(session_id.to_string());
-        out.extend(rest);
-        return Some(out);
-    }
-
-    // `agy`, `claude`, `grok` / `grok-cli`
-    let mut i = 0;
-    while i < tail.len() {
-        let a = tail[i].as_str();
-        let (flag, has_value) = match a.split_once('=') {
-            Some((flag, _)) => (flag, true),
-            None => (a, false),
-        };
-        if matches!(flag, "--resume" | "-r")
-            || (matched == "agy"
-                && matches!(flag, "--conversation" | "--prompt-interactive" | "-i"))
-        {
-            i += if has_value { 1 } else { 2 };
-            continue;
-        }
-        if a == "--continue" || a == "-c" {
-            i += 1;
-            continue;
-        }
-        out.push(tail[i].clone());
-        i += 1;
-    }
-    out.push("--resume".into());
-    out.push(session_id.to_string());
-    Some(out)
+/// Rewrite the coding agent a terminal was started with so that relaunching
+/// it drops the initial prompt and reopens `live` when known (see
+/// [`crate::agent`]). `None` when there is nothing to change.
+pub fn rewrite_agent_argv(
+    kind: TerminalKind,
+    argv: &[String],
+    live: Option<crate::agent::LiveSession<'_>>,
+    cursor_alias: bool,
+) -> Option<Vec<String>> {
+    let start = command_start(kind, argv)?;
+    crate::agent::rewrite_with(argv, start, live, cursor_alias)
 }
 
 /// The argv that reopens a terminal in `dir`, optionally running `run` inside
