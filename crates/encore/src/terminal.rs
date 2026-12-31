@@ -317,18 +317,21 @@ pub fn relaunch_argv(
     // Ghostty's `gtk-single-instance=true` (whether passed on CLI or set in
     // `~/.config/ghostty/config`) hands off over D-Bus, ignoring per-window
     // `--working-directory` and bypassing Hyprland's inline exec workspace rules.
-    // Force a dedicated instance on restore so every window honors its saved
-    // cwd, command, and target workspace/monitor.
+    // Its systemd/D-Bus service also passes `--initial-window=false` so the
+    // background daemon starts headless. Force a dedicated instance with
+    // `--initial-window=true` on restore so every window opens and honors its
+    // saved cwd, command, and target workspace/monitor.
     if kind == TerminalKind::Ghostty {
         let mut stripped = Vec::with_capacity(options.len());
         let mut i = 0;
         while i < options.len() {
             let o = options[i].as_str();
-            if o == "--gtk-single-instance" {
-                i += 2;
+            if o == "--gtk-single-instance" || o == "--initial-window" {
+                let has_sep_value = options.get(i + 1).is_some_and(|v| !v.starts_with('-'));
+                i += if has_sep_value { 2 } else { 1 };
                 continue;
             }
-            if o.starts_with("--gtk-single-instance=") {
+            if o.starts_with("--gtk-single-instance=") || o.starts_with("--initial-window=") {
                 i += 1;
                 continue;
             }
@@ -337,6 +340,7 @@ pub fn relaunch_argv(
         }
         options = stripped;
         options.push("--gtk-single-instance=false".into());
+        options.push("--initial-window=true".into());
     }
     let mut out = vec![program];
     if kind == TerminalKind::WezTerm
@@ -853,6 +857,7 @@ mod tests {
                 "ghostty",
                 "--font-size=12",
                 "--gtk-single-instance=false",
+                "--initial-window=true",
                 "--working-directory=/w",
                 "-e",
                 "nvim"
@@ -868,9 +873,59 @@ mod tests {
             v(&[
                 "ghostty",
                 "--gtk-single-instance=false",
+                "--initial-window=true",
                 "--working-directory=/w",
                 "-e",
                 "top"
+            ])
+        );
+        // Ghostty's systemd / D-Bus background service passes
+        // `--gtk-single-instance=true --initial-window=false`; restored
+        // standalone windows must drop `--initial-window=false` and force
+        // `--initial-window=true` so the window actually opens (#26).
+        for service_argv in [
+            &[
+                "/usr/bin/ghostty",
+                "--gtk-single-instance=true",
+                "--initial-window=false",
+            ][..],
+            &[
+                "/usr/bin/ghostty",
+                "--gtk-single-instance",
+                "true",
+                "--initial-window",
+                "false",
+            ],
+            &[
+                "/usr/bin/ghostty",
+                "--gtk-single-instance",
+                "--initial-window",
+            ],
+        ] {
+            assert_eq!(
+                relaunch_argv(TerminalKind::Ghostty, &v(service_argv), Some("/w"), None),
+                v(&[
+                    "/usr/bin/ghostty",
+                    "--gtk-single-instance=false",
+                    "--initial-window=true",
+                    "--working-directory=/w",
+                ])
+            );
+        }
+        // Bare boolean `--initial-window` must not swallow the next `--flag`.
+        assert_eq!(
+            relaunch_argv(
+                TerminalKind::Ghostty,
+                &v(&["ghostty", "--initial-window", "--font-size=14"]),
+                Some("/w"),
+                None,
+            ),
+            v(&[
+                "ghostty",
+                "--font-size=14",
+                "--gtk-single-instance=false",
+                "--initial-window=true",
+                "--working-directory=/w",
             ])
         );
     }
