@@ -588,7 +588,7 @@ fn rewrite_omarchy_agent(args: &[String], live: Option<(&Spec, &str)>) -> Vec<St
         };
         let stale =
             id.is_some() && (a == "--session" || a == "--continue" || a.starts_with("--session="));
-        if a != "--prompt" && !stale {
+        if a != "--prompt" && !a.starts_with("--prompt=") && !stale {
             out.extend_from_slice(&args[i..end]);
         }
         i = end;
@@ -1101,6 +1101,11 @@ mod tests {
         );
         check(
             &["omarchy-agent", "--inline", "--prompt", PROMPT],
+            live("claude", "s1"),
+            &["omarchy-agent", "--inline", "--session", "s1"],
+        );
+        check(
+            &["omarchy-agent", "--inline", &format!("--prompt={PROMPT}")],
             live("claude", "s1"),
             &["omarchy-agent", "--inline", "--session", "s1"],
         );
