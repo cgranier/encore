@@ -238,10 +238,18 @@ pub fn rewrite_direct_agent_resume_argv(
     }
     // Check if the terminal launched `omarchy-agent` directly (e.g. `--inline`)
     // vs launching the agent binary (`agy`, `claude`, `codex`, `grok`).
+    // `omarchy-launch-tui` puts a window title before the command, usually the
+    // agent's own name, so start looking after it.
+    let start = argv
+        .windows(2)
+        .position(|w| w[0].ends_with("shift; exec \"$@\"") && w[1] == "_")
+        .map_or(1, |i| i + 3);
     let idx = argv
         .iter()
         .enumerate()
-        .skip(1)
+        .skip(start)
+        // Not the program: `CODEX_HOME=/x/codex`, `--working-directory=/x/codex`.
+        .filter(|(_, tok)| !tok.contains('='))
         .find_map(|(i, tok)| {
             let norm = unwrap_program_name(tok).to_ascii_lowercase();
             if norm == "omarchy-agent" || norm == target {
@@ -254,12 +262,18 @@ pub fn rewrite_direct_agent_resume_argv(
     let (pos, matched) = idx;
     let mut out: Vec<String> = argv[..=pos].to_vec();
     let tail = &argv[pos + 1..];
+    // What follows `--` is the prompt the agent was started with. The session
+    // already has it: sending it again would run the task a second time.
+    let tail = tail
+        .iter()
+        .position(|a| a == "--")
+        .map_or(tail, |i| &tail[..i]);
 
     if matched == "omarchy-agent" {
         let mut i = 0;
         while i < tail.len() {
             let a = tail[i].as_str();
-            if a == "--session" {
+            if a == "--session" || a == "--prompt" {
                 i += 2;
                 continue;
             }
@@ -301,11 +315,18 @@ pub fn rewrite_direct_agent_resume_argv(
     let mut i = 0;
     while i < tail.len() {
         let a = tail[i].as_str();
-        if a == "--resume" || a == "-r" {
-            i += 2;
+        let (flag, has_value) = match a.split_once('=') {
+            Some((flag, _)) => (flag, true),
+            None => (a, false),
+        };
+        if matches!(flag, "--resume" | "-r")
+            || (matched == "agy"
+                && matches!(flag, "--conversation" | "--prompt-interactive" | "-i"))
+        {
+            i += if has_value { 1 } else { 2 };
             continue;
         }
-        if a.starts_with("--resume=") || a == "--continue" || a == "-c" {
+        if a == "--continue" || a == "-c" {
             i += 1;
             continue;
         }
@@ -1213,5 +1234,55 @@ mod tests {
                 "new-sid",
             ]))
         );
+    }
+
+    #[test]
+    fn agent_resume_skips_the_window_title_and_the_original_prompt() {
+        // The command lines `omarchy agent` builds on Omarchy 4.6.3.
+        let tui = |title: &str, cmd: &[&str]| {
+            let mut argv = v(&[
+                "foot",
+                "--app-id=org.omarchy.agent",
+                "-e",
+                "sh",
+                "-c",
+                "printf \"\\033]2;%s\\007\" \"$1\"; shift; exec \"$@\"",
+                "_",
+                title,
+            ]);
+            argv.extend(v(cmd));
+            argv
+        };
+        for (agent, title, cmd, want) in [
+            (
+                "codex",
+                "codex",
+                &["env", "CODEX_HOME=/x/codex", "codex", "--approve-for-me"][..],
+                &["env", "CODEX_HOME=/x/codex", "codex", "resume", "sid", "--approve-for-me"][..],
+            ),
+            (
+                "claude",
+                "claude",
+                &["claude", "--permission-mode", "auto", "--", "Make a theme"],
+                &["claude", "--permission-mode", "auto", "--resume", "sid"],
+            ),
+            (
+                "agy",
+                "◆ Antigravity",
+                &["agy", "--conversation", "old", "--prompt-interactive", "Make a theme"],
+                &["agy", "--resume", "sid"],
+            ),
+            (
+                "claude",
+                "omarchy-agent",
+                &["omarchy-agent", "--inline", "--prompt", "Make a theme"],
+                &["omarchy-agent", "--inline", "--session", "sid"],
+            ),
+        ] {
+            assert_eq!(
+                rewrite_direct_agent_resume_argv(&tui(title, cmd), agent, "sid"),
+                Some(tui(title, want))
+            );
+        }
     }
 }
