@@ -11,6 +11,7 @@
 
 use crate::desktop::DesktopLaunch;
 use crate::model::{LaunchStrategy, WindowEntry};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
@@ -134,10 +135,23 @@ pub fn resolve_executable(
     }
 }
 
+/// A relative program path (`build/bin/app`) names a file under the window's
+/// working directory, because the launch command `cd`s there before `exec`.
+/// Bare names are left for the `PATH` search.
+fn anchor_program<'a>(program: &'a str, cwd: Option<&str>) -> Cow<'a, str> {
+    match cwd {
+        Some(cwd) if program.contains('/') && Path::new(program).is_relative() => {
+            Cow::Owned(Path::new(cwd).join(program).to_string_lossy().into_owned())
+        }
+        _ => Cow::Borrowed(program),
+    }
+}
+
 /// Whether `desktop`'s executable resolves to a distinct file from `argv0`
 /// (e.g., `/usr/bin/ebook-viewer` wrapper vs `/opt/calibre/bin/ebook-viewer`).
 pub fn desktop_launcher_distinct(
     argv0: Option<&str>,
+    cwd: Option<&str>,
     desktop: Option<&DesktopLaunch>,
     env_override: Option<&BTreeMap<String, String>>,
 ) -> bool {
@@ -147,7 +161,8 @@ pub fn desktop_launcher_distinct(
     let Some(d0) = d.argv.first().map(String::as_str) else {
         return false;
     };
-    let ResolveResult::Found(pa) = resolve_executable(a0, env_override) else {
+    let a0 = anchor_program(a0, cwd);
+    let ResolveResult::Found(pa) = resolve_executable(&a0, env_override) else {
         return false;
     };
     let ResolveResult::Found(pd) = resolve_executable(d0, None) else {
@@ -420,7 +435,8 @@ pub fn check_launch(w: &WindowEntry) -> Result<(), PreflightError> {
             let Some(program) = argv.first().map(String::as_str) else {
                 return Ok(());
             };
-            check_program_with_env(program, &w.launch.env)
+            let program = anchor_program(program, w.launch.effective_cwd());
+            check_program_with_env(&program, &w.launch.env)
         }
     }
 }
@@ -515,6 +531,48 @@ mod tests {
     }
 
     #[test]
+    fn relative_program_resolves_against_launch_cwd() {
+        let dir = tmp_dir("relative");
+        fs::create_dir_all(dir.join("build/bin")).unwrap();
+        let app = dir.join("build/bin/app");
+        fs::write(&app, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&app, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut w: WindowEntry = serde_json::from_value(serde_json::json!({
+            "class": "app", "initial_class": "app", "title": "App",
+            "workspace_id": 1, "workspace_name": "1", "monitor": "DP-1",
+            "floating": false, "pinned": false, "fullscreen": 0,
+            "at": [0, 0], "size": [800, 600], "pid": 1,
+            "launch": { "argv": ["build/bin/app"], "cwd": dir.to_str().unwrap() }
+        }))
+        .unwrap();
+        assert_eq!(check_launch(&w), Ok(()));
+        let desktop = DesktopLaunch {
+            kind: DesktopKind::Class,
+            id: Some("app".into()),
+            file: None,
+            argv: vec!["/bin/sh".into()],
+            cwd: None,
+            terminal: false,
+            relaunch: false,
+        };
+        assert!(desktop_launcher_distinct(
+            Some("build/bin/app"),
+            w.launch.effective_cwd(),
+            Some(&desktop),
+            None,
+        ));
+
+        w.launch.cwd = Some(dir.join("elsewhere").to_string_lossy().into_owned());
+        assert_eq!(
+            check_launch(&w).unwrap_err().category(),
+            "executable_not_found"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn distinct_desktop_launcher_compares_resolved_paths() {
         let dir = tmp_dir("distinct");
         let wrapper = dir.join("wrapper-viewer");
@@ -535,11 +593,13 @@ mod tests {
         };
         assert!(desktop_launcher_distinct(
             Some(inner.to_str().unwrap()),
+            None,
             Some(&desktop),
             None
         ));
         assert!(!desktop_launcher_distinct(
             Some(wrapper.to_str().unwrap()),
+            None,
             Some(&desktop),
             None
         ));
@@ -668,6 +728,7 @@ mod tests {
         assert_eq!(err.missing_libs(), &["libencore_fixture_missing.so"]);
         assert!(desktop_launcher_distinct(
             w.launch.argv.first().map(String::as_str),
+            None,
             w.launch.desktop.as_ref(),
             Some(&w.launch.env),
         ));

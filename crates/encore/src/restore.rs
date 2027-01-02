@@ -2489,6 +2489,7 @@ fn init_window_outcome(entry_index: usize, w: &WindowEntry) -> WindowOutcome {
     let argv0 = w.launch.argv.first().map(String::as_str);
     let distinct = crate::preflight::desktop_launcher_distinct(
         argv0,
+        w.launch.effective_cwd(),
         w.launch.desktop.as_ref(),
         Some(&w.launch.env),
     );
